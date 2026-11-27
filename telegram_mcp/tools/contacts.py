@@ -761,6 +761,27 @@ async def send_contact(
         )
 
 
+async def _resolve_alias_target(target, client):
+    if isinstance(target, str) and target.strip().isdigit():
+        # An unsigned number can identify either a phone or a peer.
+        found = []
+        for candidate in (int(target.strip()), target.strip()):
+            try:
+                found.append(await resolve_entity(candidate, client))
+            except (ValueError, *_PEER_ERRORS):
+                continue
+        if not found:
+            raise ValueError("Target not found")
+        if len({get_marked_id(item) for item in found}) > 1:
+            return None
+        return found[0]
+    if isinstance(target, str):
+        value = target.strip()
+        if value.startswith("-") and value[1:].isdigit():
+            target = int(value)
+    return await resolve_entity(target, client)
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Set Contact Alias", openWorldHint=True))
 @with_account(readonly=False)
 async def set_contact_alias(
@@ -827,8 +848,17 @@ async def set_contact_alias(
             target = chat_id
 
         try:
-            entity = await resolve_entity(target, cl)
-        except AliasNeedsUser:
+            entity = await _resolve_alias_target(target, cl)
+            if entity is None:
+                return format_tool_result(
+                    {
+                        "saved": False,
+                        "reason": "ambiguous_target",
+                        "detail": "The number matches different contacts as an ID and phone. "
+                        "Use a username or a phone number with +.",
+                    }
+                )
+        except (AliasNeedsUser, ValueError):
             # Never re-emit an ask instruction from the save path: the agent would
             # ask a second question and could re-target the alias mid-loop.
             return format_tool_result(
