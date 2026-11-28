@@ -168,9 +168,15 @@ The cache lives in `TELEGRAM_TRANSCRIPT_CACHE_DIR` (default `data/transcripts` i
   - `get_folder_snapshot` captures folder definitions/order, including title entities, display fields, flags, stable peer IDs and ordered pins, without access hashes or chat contents. Its private-folder `definition` objects can be passed as restoration patches; shared invites and account/chat state are outside this snapshot's scope.
   - `update_folder(folder_id, patch, expected_revision?)` edits an existing private folder in place, preserving omitted fields. Peer lists replace only the specified list; `[]` clears it. For example, `{"title": "Projects", "exclude_archived": false}` renames the folder and allows archived chats through its rules without unarchiving anything. Save a snapshot before editing and use its `revision` to reject stale plans. Shared/system folders are refused; avoid concurrent folder editors because Telegram has no atomic compare-and-swap.
 
+- **Statistics:** read the Statistics page Telegram shows to admins of a channel or supergroup, and the statistics of a single channel post (see below).
+
 - **Events:** wait for incoming messages with debounce (`wait_for_new_message`, `wait_for_settled_message`), optionally for one chat only via `chat_id` — without it any unrelated conversation wakes the wait — or enable the opt-in incoming event feed for callback-style delivery (see below). Integrators that follow chats (such as chat bridges) use the per-message event log instead (see below).
 
 All tool results that include Telegram user-controlled content are sanitized and, where practical, returned as structured JSON.
+
+### Channel statistics
+
+`get_channel_stats(chat_id, graphs=None, account=None)` returns what Telegram's Statistics page shows to admins of a channel or supergroup: current and previous-period values (for a channel: followers, views/shares/reactions per post and per story, and the share of followers with notifications on; for a supergroup: members, messages, viewers and posters), the counters of a channel's recent posts and stories (`forwards` counts forwards to public channels) or a supergroup's top posters, admins and inviters, and graphs as `{"type", "x", "series": [{"name", "values"}]}`, where timestamp axes are UTC and `percentage`/`stacked` are passed through. By default a channel gets the `growth`, `followers` (joined/left), `mute` and `interactions` graphs, a supergroup `growth`, `members` and `messages`; name others in `graphs` (`available_graphs` lists them) or pass `[]` for none. A graph Telegram cannot deliver comes back as `{"error": ...}` without failing the call. `get_message_stats(chat_id, message_id, account=None)` returns one channel post's views over time and reactions by emoji. Both are read-only, respect the chat allowlist and blocklist, and need an admin who can view the chat's statistics, which Telegram offers only for large enough chats. Requests go to the chat's statistics datacenter (`stats_dc`).
 
 ### Reusing custom emoji
 
