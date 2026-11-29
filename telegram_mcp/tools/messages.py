@@ -1181,6 +1181,15 @@ def _first_sent_message_id(result) -> Optional[int]:
     return None
 
 
+def append_first_sent_message_id(result_text: str, result) -> str:
+    """Append the new message's id the way send_file does: "MessageIDs: [id]", null if unknown.
+
+    For tools that send one message with a raw request (create_poll, send_contact).
+    """
+    ids = [_first_sent_message_id(result)]
+    return f"{result_text}\nMessageIDs: {json.dumps(ids, ensure_ascii=False)}"
+
+
 def _sent_result(sent) -> str:
     """Result text of a successful send, naming the new message's id when known.
 
@@ -3653,6 +3662,8 @@ async def create_poll(
 ) -> str:
     """
     Create a poll in a chat using Telegram's native poll feature.
+    On success, the status line is followed by MessageIDs with the sent message's ID
+    (null when Telegram's answer does not name it).
 
     Args:
         chat_id: The ID or username of the chat to send the poll to.
@@ -3768,7 +3779,7 @@ async def create_poll(
             close_date=close_date_obj,
         )
 
-        await cl(
+        result = await cl(
             functions.messages.SendMediaRequest(
                 peer=entity,
                 media=InputMediaPoll(poll=poll),
@@ -3780,7 +3791,9 @@ async def create_poll(
             )
         )
 
-        return f"Poll created successfully in chat {chat_id}."
+        return append_first_sent_message_id(
+            f"Poll created successfully in chat {chat_id}.", result
+        )
     except Exception as e:
         return log_and_format_error(
             "create_poll",

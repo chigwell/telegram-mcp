@@ -824,6 +824,8 @@ async def send_voice(
 ) -> str:
     """
     Send a voice message to a chat. File must be an OGG/OPUS voice note.
+    On success, the status line is followed by MessageIDs with the sent message's ID
+    (null when Telegram's answer does not name it).
 
     Args:
         chat_id: The chat ID or username.
@@ -854,10 +856,10 @@ async def send_voice(
             return "Voice file must be .ogg or .opus format."
 
         entity = await resolve_entity(chat_id, cl)
-        await cl.send_file(
+        sent = await cl.send_file(
             entity, str(safe_path), voice_note=True, reply_to=topic_id, silent=silent
         )
-        return f"Voice message sent to chat {chat_id} from {safe_path}."
+        return _append_message_ids(f"Voice message sent to chat {chat_id} from {safe_path}.", sent)
     except Exception as e:
         return log_and_format_error(
             "send_voice",
@@ -1084,6 +1086,8 @@ async def send_gif(
 ) -> str:
     """
     Send a GIF to a chat by Telegram GIF document ID (not a file path).
+    On success, the status line is followed by MessageIDs with the sent message's ID
+    (null when Telegram's answer does not name it).
 
     Args:
         chat_id: The chat ID or username.
@@ -1107,8 +1111,8 @@ async def send_gif(
                 f"GIF {gif_id} is unknown to this session. Run get_gif_search "
                 "first and use an ID from its result."
             )
-        await cl.send_file(entity, gif, reply_to=topic_id, silent=silent)
-        return f"GIF sent to chat {chat_id}."
+        sent = await cl.send_file(entity, gif, reply_to=topic_id, silent=silent)
+        return _append_message_ids(f"GIF sent to chat {chat_id}.", sent)
     except Exception as e:
         return log_and_format_error(
             "send_gif",
