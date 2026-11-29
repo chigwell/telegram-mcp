@@ -11,6 +11,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData, ToolAnnotations
+from telethon.sessions import MemorySession, SQLiteSession
 from telethon.tl.types import Channel, Chat, PeerUser, User
 
 import main
@@ -1829,6 +1830,27 @@ def test_resolve_session_path_special_cases():
     assert runtime._resolve_session_path(":memory:") == ":memory:"
     abs_path = os.path.abspath("some/path/my_session.session")
     assert runtime._resolve_session_path(abs_path) == abs_path
+
+
+def test_build_client_keeps_memory_session_in_memory(tmp_path, monkeypatch):
+    """':memory:' must not turn into a ':memory:.session' file; Windows cannot create one."""
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client(":memory:", "default")
+
+    assert type(client.session) is MemorySession
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_build_client_named_session_is_still_a_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client("named", "default")
+    try:
+        assert type(client.session) is SQLiteSession
+        assert client.session.filename.endswith("named.session")
+    finally:
+        client.session.close()
 
 
 def test_resolve_session_path_resolves_existing_in_project_root(tmp_path, monkeypatch):

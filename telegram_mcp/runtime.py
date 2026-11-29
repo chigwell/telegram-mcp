@@ -39,7 +39,7 @@ from pythonjsonlogger.json import JsonFormatter
 from telethon import TelegramClient, functions, types, utils
 from telethon.errors import AuthKeyDuplicatedError, FloodWaitError, BotMethodInvalidError, RPCError
 from telethon.errors.rpcerrorlist import rpc_errors_dict
-from telethon.sessions import StringSession
+from telethon.sessions import MemorySession, StringSession
 from telethon.tl.types import (
     User,
     Chat,
@@ -731,6 +731,11 @@ def _build_client(session: Any, label: str) -> TelegramClient:
     """Construct a ``TelegramClient`` honoring per-label proxy and flood sleep configuration."""
     if isinstance(session, str):
         session = _resolve_session_path(session)
+        if session == ":memory:":
+            # Telethon's SQLiteSession appends ".session" to the name, so ":memory:"
+            # would become a ":memory:.session" file in the working directory, a
+            # name Windows cannot create at all. Keep it in memory, as it reads.
+            session = MemorySession()
     proxy, connection = _build_proxy_for_label(label)
     kwargs: dict[str, Any] = {}
     if proxy is not None:
