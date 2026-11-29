@@ -1186,6 +1186,7 @@ async def send_scheduled_message(
     message: str,
     schedule_date: Union[str, int],
     parse_mode: Optional[str] = None,
+    topic_id: Optional[int] = None,
     account: Optional[str] = None,
     silent: bool = False,
 ) -> str:
@@ -1197,6 +1198,8 @@ async def send_scheduled_message(
         schedule_date: When to send the message. Either an ISO-8601 string
             (e.g. "2026-05-01T14:30:00" or "2026-05-01T14:30:00Z") or a Unix
             timestamp (int). Naive datetimes are treated as UTC.
+        topic_id: Optional forum topic ID (from list_topics); 1 is General. The
+            message is scheduled in that topic in a forum-enabled community/supergroup.
         silent: Send without a notification sound when the scheduled message is delivered.
         parse_mode: Optional formatting mode. Use 'html' for HTML tags (<b>, <i>,
             <code>, <pre>, <a href="...">), 'md' or 'markdown' for Markdown (**bold**,
@@ -1219,6 +1222,8 @@ async def send_scheduled_message(
 
         entity = await resolve_entity(chat_id, cl)
         kwargs = {"schedule": dt, "silent": silent}
+        if topic_id:
+            kwargs["reply_to"] = topic_id
         if parse_mode is not None:
             # Omitted parse_mode keeps Telethon's client default (Markdown) for
             # backward compatibility; 'plain' maps to None, which disables parsing.
@@ -1244,7 +1249,11 @@ async def send_scheduled_message(
         )
     except Exception as e:
         return log_and_format_error(
-            "send_scheduled_message", e, chat_id=chat_id, schedule_date=str(schedule_date)
+            "send_scheduled_message",
+            e,
+            chat_id=chat_id,
+            schedule_date=str(schedule_date),
+            topic_id=topic_id,
         )
 
 
@@ -3584,6 +3593,7 @@ async def create_poll(
     quiz_mode: bool = False,
     public_votes: bool = True,
     close_date: Optional[str] = None,
+    topic_id: Optional[int] = None,
     account: Optional[str] = None,
 ) -> str:
     """
@@ -3598,6 +3608,8 @@ async def create_poll(
         quiz_mode: Whether this is a quiz (has correct answer).
         public_votes: Whether votes are public.
         close_date: Optional close date in ISO format (YYYY-MM-DD HH:MM:SS).
+        topic_id: Optional forum topic ID (from list_topics); 1 is General. Creates
+            the poll in that topic in a forum-enabled community/supergroup.
         account: Account name to use (optional).
     """
     try:
@@ -3707,13 +3719,21 @@ async def create_poll(
                 media=InputMediaPoll(poll=poll),
                 message="",
                 random_id=random.randint(0, 2**63 - 1),
+                reply_to=(
+                    types.InputReplyToMessage(reply_to_msg_id=topic_id) if topic_id else None
+                ),
             )
         )
 
         return f"Poll created successfully in chat {chat_id}."
     except Exception as e:
         return log_and_format_error(
-            "create_poll", e, chat_id=chat_id, question=question, options=options
+            "create_poll",
+            e,
+            chat_id=chat_id,
+            question=question,
+            options=options,
+            topic_id=topic_id,
         )
 
 

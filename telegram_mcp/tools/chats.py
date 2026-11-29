@@ -258,8 +258,8 @@ async def list_topics(
     Retrieve forum topics from a supergroup with the forum feature enabled.
 
     Note for LLM: Send into a topic by passing Topic ID as topic_id to send_file /
-    send_album / send_voice / send_sticker / send_gif, or as message_id to
-    reply_to_message for text.
+    send_album / send_voice / send_sticker / send_gif / create_poll / send_contact /
+    send_scheduled_message, or as message_id to reply_to_message for text.
 
     Args:
         chat_id: The forum-enabled supergroup ID or username.
