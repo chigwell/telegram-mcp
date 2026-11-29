@@ -38,8 +38,9 @@ def _reset_chat_allowlist_global_state(monkeypatch):
 
 
 class FakeDialog:
-    def __init__(self, entity, unread_count=0, archived=False):
+    def __init__(self, entity, unread_count=0, archived=False, name=None):
         self.entity = entity
+        self.name = name if name is not None else getattr(entity, "title", None)
         self.unread_count = unread_count
         self.archived = archived
         self.dialog = SimpleNamespace(
@@ -327,6 +328,90 @@ async def test_validate_id_blocks_batch_from_and_to_chats(monkeypatch):
     res_blocked = await sample_forward(from_chat_id=-100111111111, to_chat_id=-100999999999)
     assert "restricted by privacy policy" in res_blocked
     assert "-100999999999" in res_blocked
+
+
+# Issue #431: a chat named by its dialog title
+DEV_NEWS_ID = -1001234567890
+
+
+def _titled_dialogs(monkeypatch, *dialogs):
+    """Serve ``dialogs`` from the only account; no username resolves."""
+    monkeypatch.setattr(runtime, "clients", {"main": FakeAllowlistClient(dialogs=list(dialogs))})
+
+    async def _connected(client=None):
+        return None
+
+    async def _no_username(identifier, client=None):
+        raise ValueError(f'No user has "{identifier}" as username')
+
+    monkeypatch.setattr(runtime, "ensure_connected", _connected)
+    monkeypatch.setattr(runtime, "resolve_entity", _no_username)
+
+
+@validate_id("chat_id")
+async def _read_chat(chat_id: Union[int, str], account: Optional[str] = None):
+    return f"read:{chat_id}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "dev news", "  DEV   News "])
+async def test_validate_id_resolves_an_allowlisted_chat_by_its_title(
+    monkeypatch, tmp_path, reference
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    title = "Dev_News" if "_" in reference else "Dev News"
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, title, "devnews")))
+
+    assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "Dev News"])
+async def test_validate_id_asks_the_user_when_a_title_is_ambiguous(
+    monkeypatch, tmp_path, reference
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", f"{DEV_NEWS_ID}, -1009876543210")
+    _titled_dialogs(
+        monkeypatch,
+        FakeDialog(_typed_channel(1234567890, reference)),
+        FakeDialog(_typed_channel(9876543210, reference)),
+    )
+
+    payload = json.loads(await _read_chat(chat_id=reference))
+    assert payload["error"] == "unknown_contact"
+    assert payload["reference"] == reference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["No_Such_Chat", "Dev_New", "Dev New"])
+async def test_validate_id_asks_the_user_about_an_unidentified_reference(
+    monkeypatch, tmp_path, reference
+):
+    # A near miss is never used, and a chat never identified is not reported as
+    # blocked by the allowlist.
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, "Dev_News")))
+
+    payload = json.loads(await _read_chat(chat_id=reference))
+    assert payload["error"] == "unknown_contact"
+    assert payload["reference"] == reference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["Other_Chat", "Other Chat"])
+async def test_validate_id_denies_a_titled_chat_outside_the_allowlist(
+    monkeypatch, tmp_path, title
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(5555555555, title)))
+
+    denied = await _read_chat(chat_id=title)
+    assert "restricted by privacy policy" in denied
+    assert "read:" not in denied
 
 
 # ==============================================================================

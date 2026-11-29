@@ -40,6 +40,9 @@ class FakeParticipants:
 
         return participants()
 
+    async def get_dialogs(self):
+        return []
+
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
@@ -52,6 +55,7 @@ def client(monkeypatch, tmp_path):
         selected.connections += 1
 
     monkeypatch.setattr(groups, "ensure_connected", connected)
+    monkeypatch.setattr(runtime, "ensure_connected", connected)
     return client
 
 

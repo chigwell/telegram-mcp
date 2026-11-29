@@ -1904,7 +1904,7 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
 
                 param_value = kwargs[param_name]
 
-                def validate_single_id(value, p_name):
+                async def validate_single_id(value, p_name):
                     # Handle integer IDs
                     if isinstance(value, int):
                         if not (-(2**63) <= value <= 2**63 - 1):
@@ -1937,6 +1937,11 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
                                 return AliasID(resolved, value), None
                             if is_handle_like(value):
                                 return value, None
+                            if p_name in CHAT_PARAM_NAMES:
+                                account = kwargs.get("account")
+                                titled = await match_dialog_title(value, account)
+                                if titled is not None:
+                                    return AliasID(titled, value), None
                             # Unknown or ambiguous reference: hand the agent an
                             # instruction to ask the user instead of a dead end.
                             return None, alias_ask_payload(value)
@@ -1950,7 +1955,7 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
                 if isinstance(param_value, list):
                     validated_list = []
                     for item in param_value:
-                        validated_item, error_msg = validate_single_id(item, param_name)
+                        validated_item, error_msg = await validate_single_id(item, param_name)
                         if error_msg:
                             return error_result(
                                 log_and_format_error(
@@ -1964,7 +1969,7 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
                         validated_list.append(validated_item)
                     kwargs[param_name] = validated_list
                 else:
-                    validated_value, error_msg = validate_single_id(param_value, param_name)
+                    validated_value, error_msg = await validate_single_id(param_value, param_name)
                     if error_msg:
                         return error_result(
                             log_and_format_error(
@@ -1980,21 +1985,30 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
                 if param_name in CHAT_PARAM_NAMES:
                     target = kwargs[param_name]
                     items = target if isinstance(target, list) else [target]
-                    for item in items:
+                    for index, item in enumerate(items):
+                        err = None
                         if _chat_policy_action.get() is None and is_chat_blocked(item):
                             err = check_chat_access(item)
                         elif is_chat_allowlist_enabled() and not is_chat_allowed(item):
                             entity = None
                             if isinstance(item, str):
+                                account = kwargs.get("account")
                                 try:
-                                    cl = get_client(kwargs.get("account"))
-                                    if cl:
-                                        entity = await resolve_entity(item, cl)
-                                except Exception:
-                                    pass
-                            err = check_chat_access(item, entity)
-                        else:
-                            err = None
+                                    entity = await resolve_entity(item, get_client(account))
+                                except (ValueError, *_PEER_ERRORS):
+                                    # Not a username: a handle-like title such as
+                                    # "Dev_News" names the chat as well.
+                                    titled = await match_dialog_title(item, account)
+                                    if titled is None:
+                                        err = alias_ask_payload(item)
+                                    else:
+                                        item = AliasID(titled, item)
+                                        if isinstance(target, list):
+                                            target[index] = item
+                                        else:
+                                            kwargs[param_name] = item
+                            if err is None:
+                                err = check_chat_access(item, entity)
                         if err is None and not topic_aware:
                             topics = await _topic_limit_for_param(item, kwargs.get("account"))
                             if topics is not None:
@@ -2664,6 +2678,27 @@ def _marked_id_candidates(identifier: Union[int, str]) -> list[int]:
         -1000000000000 - identifier,
         -identifier,
     ]
+
+
+async def match_dialog_title(reference: str, account: Optional[str] = None) -> Optional[int]:
+    """Marked ID of the one dialog titled exactly ``reference``, else None.
+
+    Case and runs of whitespace are ignored and nothing looser counts: a near miss
+    could name a different chat. Two dialogs with the title also give None, so the
+    caller asks the user instead of choosing.
+    """
+    try:
+        client = get_client(account)
+    except ValueError:
+        return None  # No account to look in; the caller asks the user.
+    await ensure_connected(client)
+    wanted = " ".join(reference.split()).casefold()
+    matches = {
+        get_marked_id(dialog.entity)
+        for dialog in await client.get_dialogs()
+        if " ".join((dialog.name or "").split()).casefold() == wanted
+    }
+    return matches.pop() if len(matches) == 1 else None
 
 
 def alias_failure(original: Any, identifier: Any) -> Optional[AliasNeedsUser]:
