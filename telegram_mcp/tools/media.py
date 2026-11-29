@@ -250,6 +250,14 @@ class _DownloadLimitExceeded(Exception):
     """Stop an in-progress media download once it exceeds the configured limit."""
 
 
+def _apply_file_name(send_kwargs: dict, file_name: Optional[str]) -> None:
+    """Add a DocumentAttributeFilename so Telegram shows file_name instead of the path's."""
+    if file_name:
+        send_kwargs["attributes"] = list(send_kwargs.get("attributes") or []) + [
+            types.DocumentAttributeFilename(file_name)
+        ]
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Send File", openWorldHint=True, destructiveHint=True))
 @with_account(readonly=False)
 @validate_id("chat_id")
@@ -266,6 +274,7 @@ async def send_file(
     ctx: Optional[Context] = None,
     account: Optional[str] = None,
     silent: bool = False,
+    file_name: Optional[str] = None,
 ) -> str:
     """
     Send a file to a chat.
@@ -303,9 +312,14 @@ async def send_file(
             each fallback emoji in the caption becomes that custom emoji; a fallback
             that is not in the caption is an error. Plain-text captions only — leave
             parse_mode unset.
+        file_name: Optional file name shown in Telegram (single file only) instead of the
+            name taken from file_path. Telegram itself rewrites names longer than about
+            64 bytes (spaces become "_", brackets are dropped); shorter names are kept.
     """
     try:
         if isinstance(file_path, list):
+            if file_name:
+                return "file_name applies to a single file, not to a media group."
             return await _send_album(
                 chat_id=chat_id,
                 file_paths=file_path,
@@ -344,6 +358,7 @@ async def send_file(
             video_attributes = _video_send_attributes(str(safe_path))
             if video_attributes is not None:
                 send_kwargs["attributes"] = [video_attributes]
+        _apply_file_name(send_kwargs, file_name)
         sent = await cl.send_file(
             entity,
             str(safe_path),
