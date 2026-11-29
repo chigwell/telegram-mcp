@@ -706,6 +706,7 @@ async def send_contact(
     first_name: str,
     last_name: str = "",
     vcard: str = "",
+    topic_id: Optional[int] = None,
     account: Optional[str] = None,
 ) -> str:
     """
@@ -716,6 +717,8 @@ async def send_contact(
         first_name: Contact's first name.
         last_name: Contact's last name (optional).
         vcard: Additional vCard data (optional).
+        topic_id: Optional forum topic ID (from list_topics); 1 is General. Sends
+            into that topic in a forum-enabled community/supergroup.
     """
     try:
         cl = get_client(account)
@@ -735,11 +738,16 @@ async def send_contact(
                 ),
                 message="",
                 random_id=random.randint(0, 2**63 - 1),
+                reply_to=(
+                    types.InputReplyToMessage(reply_to_msg_id=topic_id) if topic_id else None
+                ),
             )
         )
         return f"Contact sent to chat {chat_id}."
     except Exception as e:
-        return log_and_format_error("send_contact", e, chat_id=chat_id, phone_number=phone_number)
+        return log_and_format_error(
+            "send_contact", e, chat_id=chat_id, phone_number=phone_number, topic_id=topic_id
+        )
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Set Contact Alias", openWorldHint=True))
