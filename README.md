@@ -1184,3 +1184,33 @@ Maintained by [@chigwell](https://github.com/chigwell) and [@l1v0n1](https://git
 <a href="https://github.com/chigwell/telegram-mcp/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=chigwell/telegram-mcp" />
 </a>
+
+### Optional proactive connection recovery
+
+For long-running MCP servers, enable background connection
+verification with:
+
+    TELEGRAM_CONNECTION_CHECK_INTERVAL=60
+
+The value is the interval in seconds. It defaults to disabled
+when unset or zero. Positive values below 30 seconds are
+raised to 30 seconds.
+
+The server checks existing Telegram clients and uses its
+normal reconnection mechanism when necessary, even when no
+MCP requests are being made.
+
+Failed background checks use exponential backoff up to five
+minutes, or the configured interval if it is longer.
+After recovery, the normal interval resumes.
+
+Each background check uses a 60-second asyncio timeout.
+Cancellation waits for an in-progress disconnect to finish
+before releasing the reconnect lock.
+
+An explicit AuthKeyDuplicatedError stops background checks
+for that account and logs that manual re-authorization is
+required. Other authorization failures remain retryable.
+
+This option does not create additional Telegram sessions.
+It is independent of TELEGRAM_CATCH_UP_INTERVAL.
