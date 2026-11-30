@@ -1210,12 +1210,45 @@ _RECONNECT_TIMEOUT: float = 30.0  # seconds before a reconnect attempt is abando
 _RECONNECT_FAILURE_TTL: float = 30.0  # seconds a failed reconnect result is replayed to waiters
 
 
+class TelegramSessionUnusableError(RuntimeError):
+    """The current session requires manual re-authorization."""
+
+
+async def _disconnect_for_reconnect(cl: TelegramClient):
+    """Keep the reconnect lock held until disconnect completes.
+
+    Telethon shields its internal disconnect task. Cancelling
+    the caller must not let another reconnect overlap it.
+    """
+    pending = asyncio.ensure_future(cl.disconnect())
+
+    try:
+        await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+
+        if pending.done() and not pending.cancelled():
+            try:
+                pending.result()
+            except Exception:
+                pass
+
+        raise
+
+
 async def _force_reconnect(cl: TelegramClient):
     """Force disconnect + reconnect regardless of is_connected() state."""
     reconnect_logger = logging.getLogger("telegram_mcp")
     reconnect_logger.warning("Forcing reconnect...")
+    _last_conn_verified.pop(id(cl), None)
     try:
-        await cl.disconnect()
+        await _disconnect_for_reconnect(cl)
     except Exception:
         pass
     try:
@@ -1224,7 +1257,7 @@ async def _force_reconnect(cl: TelegramClient):
         # Telegram permanently invalidates an auth key used from two IPs at
         # once, so retrying here can never succeed — surface it instead of
         # letting the caller sit in a reconnect loop.
-        raise RuntimeError(
+        raise TelegramSessionUnusableError(
             "Telegram session is no longer usable: the same session string was "
             "used by another client at the same time (AuthKeyDuplicatedError). "
             "Give each concurrent client its own session via "
@@ -1239,19 +1272,19 @@ async def _force_reconnect(cl: TelegramClient):
         # cl.start() would prompt via blocking input(): it stalls the event loop
         # and, over stdio, reads protocol frames as a phone number.
         try:
-            await cl.disconnect()
+            await _disconnect_for_reconnect(cl)
         except Exception:
             pass
         raise RuntimeError(
             "Telegram session is not authorized after reconnect. Re-authorize it "
             "outside the server (session_string_generator.py) and restart."
         )
-    _last_conn_verified[id(cl)] = time.time()
     # Telegram does not push again the updates that arrived while the connection was
     # down, and a fresh connection gets no getDifference of its own: without this, a
     # message received during the outage reaches the event handlers (incoming feed,
     # wait_for_events) only after Telethon's 15-minute no-updates timeout, if at all.
     await cl.catch_up()
+    _last_conn_verified[id(cl)] = time.time()
     reconnect_logger.warning("Forced reconnect successful")
 
 
