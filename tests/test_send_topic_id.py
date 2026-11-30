@@ -84,7 +84,7 @@ async def test_create_poll_into_topic(monkeypatch):
         chat_id=-1001234567890, question="Lunch?", options=["Yes", "No"], topic_id=TOPIC
     )
 
-    assert result == "Poll created successfully in chat -1001234567890."
+    assert result.startswith("Poll created successfully in chat -1001234567890.")
     assert len(sent) == 1
     _assert_topic_reply(sent[0])
     assert isinstance(sent[0].media, types.InputMediaPoll)
@@ -107,7 +107,7 @@ async def test_send_contact_into_topic(monkeypatch):
         chat_id=-1001234567890, phone_number="+10000000000", first_name="Ann", topic_id=TOPIC
     )
 
-    assert result == "Contact sent to chat -1001234567890."
+    assert result.startswith("Contact sent to chat -1001234567890.")
     assert len(sent) == 1
     _assert_topic_reply(sent[0])
     assert isinstance(sent[0].media, types.InputMediaContact)

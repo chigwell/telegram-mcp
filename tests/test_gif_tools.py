@@ -12,6 +12,7 @@ from telegram_mcp.tools import media
 NOW = datetime(2026, 10, 16, 9, 0, tzinfo=timezone.utc)
 FRIEND = types.User(id=101, first_name="Ivan", access_hash=1)
 GIF_ID = 5390871221226233431
+SENT_ID = 900
 
 
 def gif_document(document_id=GIF_ID):
@@ -56,7 +57,21 @@ class GifServer(TelegramClient):
         if isinstance(request, functions.messages.GetSavedGifsRequest):
             return types.messages.SavedGifs(hash=1, gifs=self.saved)
         if isinstance(request, functions.messages.SendMediaRequest):
-            return types.Updates(updates=[], users=[], chats=[], date=NOW, seq=0)
+            # What Telegram answers to a sent GIF: the new id for the request's random_id,
+            # then the message itself.
+            sent = types.Message(
+                id=SENT_ID, date=NOW, peer_id=types.PeerUser(FRIEND.id), message="", out=True
+            )
+            return types.Updates(
+                updates=[
+                    types.UpdateMessageID(id=SENT_ID, random_id=request.random_id),
+                    types.UpdateNewMessage(message=sent, pts=1, pts_count=1),
+                ],
+                users=[FRIEND],
+                chats=[],
+                date=NOW,
+                seq=0,
+            )
         raise AssertionError(f"unexpected request {type(request).__name__}")
 
 
@@ -99,7 +114,7 @@ async def test_send_gif_sends_a_gif_found_by_the_search(server):
 
     result = await media.send_gif(chat_id=101, gif_id=GIF_ID, silent=True)
 
-    assert result == "GIF sent to chat 101."
+    assert result == f"GIF sent to chat 101.\nMessageIDs: [{SENT_ID}]"
     sent = [r for r in server.requests if isinstance(r, functions.messages.SendMediaRequest)]
     assert len(sent) == 1
     assert sent[0].silent is True
@@ -111,7 +126,9 @@ async def test_send_gif_sends_a_gif_found_by_the_search(server):
 async def test_send_gif_finds_a_saved_gif(server):
     server.saved = [gif_document(42)]
 
-    assert await media.send_gif(chat_id=101, gif_id=42) == "GIF sent to chat 101."
+    result = await media.send_gif(chat_id=101, gif_id=42)
+
+    assert result == f"GIF sent to chat 101.\nMessageIDs: [{SENT_ID}]"
 
 
 @pytest.mark.asyncio

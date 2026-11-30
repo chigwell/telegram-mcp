@@ -822,7 +822,7 @@ before and after. `mark_as_read` remains available for marking an entire chat.
 
 File-path and media tools (`send_file`, `edit_message_media`, `download_media`, `upload_file`, `send_voice`, `send_sticker`, `set_profile_photo`, `edit_chat_photo`, and `send_album`) are registered and supported, but remain strictly disabled by default until allowed roots are configured (safe-by-default to prevent unauthorized file access).
 
-`send_file` and `send_album` keep their existing success line and append `MessageIDs: [...]` when Telethon returns the sent messages. Album IDs follow the same order as `file_paths`; a `null` entry means Telethon could not map that position to a message ID. Pass a known ID to `edit_message_media` to replace that item.
+`send_file`, `send_album`, `send_voice`, `send_gif`, `create_poll` and `send_contact` keep their existing success line and append `MessageIDs: [...]` when Telethon returns the sent messages. Album IDs follow the same order as `file_paths`; a `null` entry means Telethon could not map that position to a message ID. Pass a known ID to `edit_message_media` to replace that item.
 
 Pass `include_metadata=true` to `download_media` for a JSON result with
 `path`, `original_filename`, `size_bytes`, and `sha256`. The original filename
