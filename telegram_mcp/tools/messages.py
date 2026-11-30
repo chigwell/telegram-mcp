@@ -3659,6 +3659,7 @@ async def create_poll(
     close_date: Optional[str] = None,
     topic_id: Optional[int] = None,
     account: Optional[str] = None,
+    silent: bool = False,
 ) -> str:
     """
     Create a poll in a chat using Telegram's native poll feature.
@@ -3677,6 +3678,7 @@ async def create_poll(
         topic_id: Optional forum topic ID (from list_topics); 1 is General. Creates
             the poll in that topic in a forum-enabled community/supergroup.
         account: Account name to use (optional).
+        silent: Send without a notification sound (default False).
     """
     try:
         # Validate question
@@ -3788,6 +3790,7 @@ async def create_poll(
                 reply_to=(
                     types.InputReplyToMessage(reply_to_msg_id=topic_id) if topic_id else None
                 ),
+                silent=silent,
             )
         )
 
@@ -3802,6 +3805,7 @@ async def create_poll(
             question=question,
             options=options,
             topic_id=topic_id,
+            silent=silent,
         )
 
 
