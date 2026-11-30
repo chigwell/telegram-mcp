@@ -533,6 +533,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
     """
     try:
         cl = get_client(account)
+        await ensure_connected(cl)
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
         target_folder = None

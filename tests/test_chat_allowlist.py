@@ -913,6 +913,7 @@ async def test_get_folder_hides_unallowed_chats(monkeypatch):
 
     monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "101")
     monkeypatch.setattr(folders, "get_client", lambda account=None: FolderClient())
+    monkeypatch.setattr(folders, "ensure_connected", _connected)
     monkeypatch.setattr(folders, "resolve_entity", fake_resolve)
 
     res = json.loads(await folders.get_folder(folder_id=2, account=None))
@@ -920,3 +921,62 @@ async def test_get_folder_hides_unallowed_chats(monkeypatch):
     assert [c["id"] for c in res["included_chats"]] == [101]
     assert res["pinned_chats"] == []
     assert res["excluded_chats"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_reconnects_disconnected_client(monkeypatch):
+    """Folder retrieval must recover a disconnected Telegram client."""
+    from telethon.tl.types import DialogFilter, TextWithEntities
+
+    folder = DialogFilter(
+        id=2,
+        title=TextWithEntities(text="Test", entities=[]),
+        pinned_peers=[],
+        include_peers=[],
+        exclude_peers=[],
+    )
+
+    class DisconnectedFolderClient:
+        def __init__(self):
+            self.connected = False
+            self.calls = []
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.calls.append("disconnect")
+            self.connected = False
+
+        async def connect(self):
+            self.calls.append("connect")
+            self.connected = True
+
+        async def is_user_authorized(self):
+            return True
+
+        async def catch_up(self):
+            pass
+
+        async def __call__(self, request):
+            self.calls.append("request")
+
+            if not self.connected:
+                raise ConnectionError("Telegram client disconnected")
+
+            assert isinstance(request, functions.messages.GetDialogFiltersRequest)
+
+            return SimpleNamespace(filters=[folder])
+
+    client = DisconnectedFolderClient()
+
+    monkeypatch.setattr(runtime, "_last_conn_verified", {})
+    monkeypatch.setattr(runtime, "_conn_locks", {})
+    monkeypatch.setattr(runtime, "_last_reconnect_failure", {})
+    monkeypatch.setattr(folders, "get_client", lambda account=None: client)
+
+    result = await folders.get_folder(folder_id=2, account=None)
+
+    assert client.connected, "get_folder must recover disconnected Telegram client"
+    assert client.calls == ["disconnect", "connect", "request"]
+    assert json.loads(result)["id"] == 2
