@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Optional, Union
 
 import pytest
+from telethon.errors.rpcerrorlist import UsernameInvalidError
 from telethon.tl import functions, types
 from telethon.tl.types import Channel, Chat, User
 
@@ -362,6 +363,25 @@ async def test_validate_id_resolves_an_allowlisted_chat_by_its_title(
     monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
     title = "Dev_News" if "_" in reference else "Dev News"
     _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, title, "devnews")))
+
+    assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "  dEV_nEWS  "])
+async def test_validate_id_resolves_a_title_telegram_rejects_as_a_username(
+    monkeypatch, tmp_path, reference
+):
+    # Seen live: Telegram answers USERNAME_INVALID, not USERNAME_NOT_OCCUPIED, for some
+    # handle-like titles, and Telethon turns only the latter into ValueError.
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, "Dev_News", "devnews")))
+
+    async def _invalid_username(identifier, client=None):
+        raise UsernameInvalidError(functions.contacts.ResolveUsernameRequest(identifier))
+
+    monkeypatch.setattr(runtime, "resolve_entity", _invalid_username)
 
     assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
 

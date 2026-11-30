@@ -2000,9 +2000,15 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
                                 account = kwargs.get("account")
                                 try:
                                     entity = await resolve_entity(item, get_client(account))
-                                except (ValueError, *_PEER_ERRORS):
+                                except (
+                                    ValueError,
+                                    telethon.errors.rpcerrorlist.UsernameInvalidError,
+                                    *_PEER_ERRORS,
+                                ):
                                     # Not a username: a handle-like title such as
-                                    # "Dev_News" names the chat as well.
+                                    # "Dev_News" names the chat as well. Telegram may
+                                    # answer USERNAME_INVALID for one, which Telethon
+                                    # does not turn into ValueError.
                                     titled = await match_dialog_title(item, account)
                                     if titled is None:
                                         err = alias_ask_payload(item)
