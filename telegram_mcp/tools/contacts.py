@@ -709,6 +709,7 @@ async def send_contact(
     vcard: str = "",
     topic_id: Optional[int] = None,
     account: Optional[str] = None,
+    silent: bool = False,
 ) -> str:
     """
     Send a contact to a chat.
@@ -722,6 +723,7 @@ async def send_contact(
         vcard: Additional vCard data (optional).
         topic_id: Optional forum topic ID (from list_topics); 1 is General. Sends
             into that topic in a forum-enabled community/supergroup.
+        silent: Send without a notification sound (default False).
     """
     try:
         cl = get_client(account)
@@ -744,12 +746,18 @@ async def send_contact(
                 reply_to=(
                     types.InputReplyToMessage(reply_to_msg_id=topic_id) if topic_id else None
                 ),
+                silent=silent,
             )
         )
         return append_first_sent_message_id(f"Contact sent to chat {chat_id}.", result)
     except Exception as e:
         return log_and_format_error(
-            "send_contact", e, chat_id=chat_id, phone_number=phone_number, topic_id=topic_id
+            "send_contact",
+            e,
+            chat_id=chat_id,
+            phone_number=phone_number,
+            topic_id=topic_id,
+            silent=silent,
         )
 
 
