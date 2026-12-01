@@ -2039,8 +2039,9 @@ async def get_send_as(chat_id: Union[int, str], account: Optional[str] = None) -
     """List Telegram's allowed send-as peers for this destination where supported.
 
     Returns peer IDs, names and premium_required; does not change the saved sender.
-    Use a returned ID as forward_message.send_as, or save it as the chat's default
-    sender with set_default_send_as. Names are untrusted user content.
+    Use a returned ID as send_as in forward_message or forward_messages, or save it
+    as the chat's default sender with set_default_send_as. Names are untrusted user
+    content.
     """
     try:
         cl = get_client(account)
@@ -2271,6 +2272,8 @@ async def forward_messages(
     account: Optional[str] = None,
     silent: bool = False,
     topic_id: Optional[int] = None,
+    send_as: Optional[Union[int, str]] = None,
+    drop_author: bool = False,
 ) -> str:
     """
     Forward a BATCH of messages from a source chat to a destination chat in
@@ -2294,8 +2297,19 @@ async def forward_messages(
         account: Optional account label for multi-account mode.
         silent: Send without a notification sound (default False).
         topic_id: Optional positive forum topic ID (from list_topics) in the destination
-            chat to forward the batch into. The result then also lists the destination
-            message IDs Telegram returned for this request.
+            chat to forward the batch into.
+        send_as: Sender ID or username allowed for this destination. Discover
+            choices with get_send_as. Omission keeps Telegram's saved default,
+            which is not necessarily your user identity.
+        drop_author: Hide forward attribution (default False), retaining media
+            and captions. Does not bypass Telegram's forwarding restrictions.
+
+    Telegram validates sender and topic permissions; errors never fall back to
+    another sender or topic.
+
+    When topic_id, send_as or drop_author is used, the result also lists the
+    destination message IDs Telegram returned for this request, or says that
+    none were returned.
     """
     try:
         if not message_ids:
@@ -2309,12 +2323,15 @@ async def forward_messages(
         if is_chat_blocked(from_chat_id, from_entity):
             raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
         to_entity = await resolve_entity(to_chat_id, cl)
-        if topic_id is not None:
+        if topic_id is not None or send_as is not None or drop_author:
+            sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
             request = functions.messages.ForwardMessagesRequest(
                 from_peer=from_entity,
                 id=list(message_ids),
                 to_peer=to_entity,
                 top_msg_id=topic_id,
+                send_as=sender,
+                drop_author=drop_author,
                 silent=silent,
             )
             result = await cl(request)
@@ -2329,9 +2346,10 @@ async def forward_messages(
                 for random_id in request.random_id
                 if random_id in returned_ids
             ]
+            topic_note = f" (topic {topic_id})" if topic_id is not None else ""
             return (
                 f"{len(message_ids)} messages forwarded from {from_chat_id} "
-                f"to {to_chat_id} (topic {topic_id}). "
+                f"to {to_chat_id}{topic_note}. "
                 f"Destination message IDs: {destination_ids or 'not returned by Telegram'}."
             )
         await cl.forward_messages(to_entity, list(message_ids), from_entity, silent=silent)
@@ -2347,6 +2365,8 @@ async def forward_messages(
             to_chat_id=to_chat_id,
             silent=silent,
             topic_id=topic_id,
+            send_as=send_as,
+            drop_author=drop_author,
         )
 
 
