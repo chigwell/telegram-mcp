@@ -35,12 +35,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pulls="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")"
-          number="$(jq -r --arg sha "$GITHUB_SHA" '
+          select_merge='
             flatten
             | map(select(.merged_at and .base.ref == "main" and .merge_commit_sha == $sha))
             | first.number // empty
-          ' <<< "$pulls")"
+          '
+          pulls="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")"
+          number="$(jq -r --arg sha "$GITHUB_SHA" "$select_merge" <<< "$pulls")"
+          if [[ -z "$number" ]]; then
+            echo "Checking closed pull requests on main for merge commit $GITHUB_SHA."
+            pulls="$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=closed -f base=main -f sort=updated -f direction=desc -F per_page=100)"
+            number="$(jq -r --arg sha "$GITHUB_SHA" "$select_merge" <<< "$pulls")"
+          fi
           echo "number=$number" >> "$GITHUB_OUTPUT"
 
   release:
