@@ -68,6 +68,9 @@ target-version = ['py311']
 # flake8 config lives in .flake8 (flake8 does not read pyproject.toml)
 
 [dependency-groups]
+docs = [
+    "mkdocs==1.6.1",
+]
 dev = [
     "black>=25.9.0",
     "flake8>=7.3.0",

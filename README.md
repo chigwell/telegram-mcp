@@ -9,6 +9,8 @@
 
 A Telegram integration for Claude, Cursor, and other MCP-compatible clients. It exposes Telegram account, chat, message, contact, media, folder, and admin operations through the [Model Context Protocol](https://modelcontextprotocol.io/) using [Telethon](https://docs.telethon.dev/).
 
+[Documentation and MCP tool reference](https://docs.telegram-mcp.com/)
+
 ## 🤖 MCP in Action
 
 Basic Telegram MCP usage in Claude:
@@ -1101,6 +1103,14 @@ Run formatting checks:
 uv run black --check .
 uv run flake8 .
 ```
+
+Build the documentation locally:
+
+```bash
+uv run --locked --no-dev --group docs python scripts/build_docs.py
+```
+
+The site is written to `site/`. GitHub Actions runs the same build for pull requests. After a merge to `main` passes CI, the release workflow tags a commit with matching package and bundle versions, generates GitHub release notes, and publishes documentation for that tag to Cloudflare Pages. The version commit is attached to the release tag. Rerun failed jobs to resume a failed release or deployment.
 
 ## Security Notes
 
