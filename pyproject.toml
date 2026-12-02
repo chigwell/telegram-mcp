@@ -70,6 +70,8 @@ target-version = ['py311']
 [dependency-groups]
 docs = [
     "mkdocs==1.6.1",
+    "mkdocs-shadcn==0.13.0",
+    "pygments>=2.20",
 ]
 dev = [
     "black>=25.9.0",

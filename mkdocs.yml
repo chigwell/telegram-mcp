@@ -5,12 +5,25 @@ repo_name: chigwell/telegram-mcp
 repo_url: https://github.com/chigwell/telegram-mcp
 
 theme:
-  name: mkdocs
-  color_mode: auto
-  user_color_mode_toggle: true
+  name: shadcn
+  custom_dir: docs_theme
+  show_stargazers: false
+  hide_source_files: true
+
+plugins:
+  - search
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - codehilite:
+      guess_lang: false
+
+extra_css:
+  - styles/telegram.css
 
 nav:
-  - Overview: index.md
+  - index.md
   - Getting started: getting-started.md
   - Configuration: configuration.md
   - MCP tools: reference/index.md
