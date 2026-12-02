@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from inspect import cleandoc
 import json
 import os
 from pathlib import Path
@@ -50,7 +51,11 @@ def render_tool(tool: dict[str, Any]) -> str:
     name = tool["name"]
     schema = tool["inputSchema"]
     required = set(schema.get("required", []))
-    sections = [f"# `{name}`", tool.get("description", "").strip()]
+    sections = [
+        f"# `{name}`",
+        "[← All MCP tools](index.md)",
+        cleandoc(tool.get("description", "")),
+    ]
 
     annotations = tool.get("annotations", {})
     hints = (
@@ -107,7 +112,7 @@ def write_reference(docs: Path, tools: list[dict[str, Any]], tag: str, commit: s
         if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
             raise ValueError(f"Unexpected MCP tool name: {name!r}")
         (reference / f"{name}.md").write_text(render_tool(tool), encoding="utf-8")
-        description = next(iter(tool.get("description", "").splitlines()), "")
+        description = cleandoc(tool.get("description", "")).partition("\n")[0]
         index.append(f"- [`{name}`]({name}.md) {description}")
     (reference / "index.md").write_text("\n".join(index) + "\n", encoding="utf-8")
     (reference / "tools.json").write_text(
@@ -128,9 +133,10 @@ def main() -> None:
 
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     tools = asyncio.run(tool_metadata())
-    with TemporaryDirectory(prefix="telegram-mcp-docs-") as temporary:
+    with TemporaryDirectory(prefix=".docs-build-", dir=ROOT) as temporary:
         staging = Path(temporary)
         shutil.copytree(ROOT / "docs", staging / "docs")
+        shutil.copytree(ROOT / "docs_theme", staging / "docs_theme")
         shutil.copyfile(ROOT / "mkdocs.yml", staging / "mkdocs.yml")
         write_reference(staging / "docs", tools, args.tag, commit)
         subprocess.run(
