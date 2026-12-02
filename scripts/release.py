@@ -1,4 +1,4 @@
-"""Publish a GitHub Release whose tag contains matching package metadata."""
+"""Update release metadata on main and publish a GitHub Release at that commit."""
 
 import json
 import os
@@ -22,6 +22,10 @@ def next_tag(tag: str) -> str:
     if patch >= 99:
         return f"v{major}.{minor + 1}.0"
     return f"v{major}.{minor}.{patch + 1}"
+
+
+def release_title(tag: str) -> str:
+    return f"chore(release): bump version to {tag[1:]}"
 
 
 def git(*args: str) -> str:
@@ -62,6 +66,10 @@ def update_versions(version: str) -> None:
     project_file.write_text(updated, encoding="utf-8")
     manifest_file.write_text(manifest, encoding="utf-8")
     subprocess.run(["uv", "lock", "--quiet"], check=True)
+    lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+    package = next(item for item in lock["package"] if item["name"] == "telegram-mcp")
+    if package["version"] != version:
+        raise ValueError(f"The package version in uv.lock does not match {version}.")
 
 
 def publish_release(tag: str, previous: str | None) -> None:
@@ -96,7 +104,8 @@ def main() -> None:
     source = os.environ["GITHUB_SHA"]
     if git("rev-parse", "HEAD") != source:
         raise RuntimeError("Expected a checkout of the tested main commit.")
-    if not is_ancestor(source, "origin/main"):
+    main_commit = git("rev-parse", "origin/main")
+    if not is_ancestor(source, main_commit):
         raise RuntimeError("The tested commit must be reachable from main.")
 
     tags = sorted(
@@ -108,23 +117,28 @@ def main() -> None:
     latest = tags[-1]
     latest_commit = git("rev-parse", f"{latest}^{{commit}}")
     if is_ancestor(source, latest_commit):
-        # A retry can resume after the tag push succeeded and the Release call failed.
+        # Resume a Release call after the version commit and tag were pushed.
         parents_and_subject = git("show", "-s", "--format=%P%n%s", latest_commit)
-        if parents_and_subject != f"{source}\nchore(release): {latest}":
+        if parents_and_subject != f"{source}\n{release_title(latest)}" or not is_ancestor(
+            latest_commit, main_commit
+        ):
             print(f"The tested source is already covered by {latest}.")
             return
         tag = latest
         previous = tags[-2] if len(tags) > 1 else None
         release_commit = latest_commit
     else:
+        if source != main_commit:
+            print(f"Skipping {source} because main has advanced to {main_commit}.")
+            return
         tag = next_tag(latest)
         previous = latest
         update_versions(tag[1:])
         git("add", "--", "pyproject.toml", "uv.lock", "manifest.json")
-        git("commit", "-m", f"chore(release): {tag}")
+        git("commit", "-m", release_title(tag), "-m", "[skip ci]")
         release_commit = git("rev-parse", "HEAD")
         git("tag", "-a", tag, release_commit, "-m", tag)
-        git("push", "origin", f"refs/tags/{tag}")
+        git("push", "--atomic", "origin", f"{release_commit}:refs/heads/main", f"refs/tags/{tag}")
 
     published_project = tomllib.loads(git("show", f"{release_commit}:pyproject.toml"))
     if published_project["project"]["version"] != tag[1:]:
