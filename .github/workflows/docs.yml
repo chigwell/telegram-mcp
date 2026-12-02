@@ -29,10 +29,17 @@ jobs:
         with:
           python-version: '3.11'
       - uses: astral-sh/setup-uv@v5
+      - name: Fetch published GitHub releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq 'flatten | map(select(.draft == false and .published_at != null) | {tag_name, name, published_at, prerelease})' > "$RUNNER_TEMP/releases.json"
       - name: Export MCP tools and build HTML
         env:
           RELEASE_TAG: ${{ inputs.tag }}
-        run: uv run --locked --no-dev --group docs python scripts/build_docs.py --tag "$RELEASE_TAG"
+        run: uv run --locked --python 3.11 --no-dev --group docs python scripts/build_docs.py --tag "$RELEASE_TAG" --releases "$RUNNER_TEMP/releases.json"
       - uses: actions/upload-artifact@v4
         with:
           name: docs-site

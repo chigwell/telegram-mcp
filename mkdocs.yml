@@ -27,9 +27,11 @@ nav:
   - Getting started: getting-started.md
   - Configuration: configuration.md
   - MCP tools: reference/index.md
+  - Releases: releases/index.md
 
 not_in_nav: |
   /reference/*
+  /releases/page-*.md
 
 validation:
   links:

@@ -26,7 +26,6 @@ screenshots/
 skills/
 Dockerfile
 docker-compose.yml
-poetry.lock
 requirements.txt
 .pre-commit-config.yaml
 *.mcpb
