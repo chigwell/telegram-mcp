@@ -33,9 +33,22 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq 'flatten | map(select(.draft == false and .published_at != null) | {tag_name, name, published_at, prerelease})' > "$RUNNER_TEMP/releases.json"
+          gh api graphql --paginate --slurp \
+            -f owner="$GITHUB_REPOSITORY_OWNER" -f name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner: String!, $name: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+                  nodes { tag_name: tagName name published_at: publishedAt draft: isDraft prerelease: isPrerelease }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }' | jq -e --arg tag "$RELEASE_TAG" '
+              [.[] | .data.repository.releases.nodes[] | select(.draft == false and .published_at != null)]
+              | if $tag == "" or any(.[]; .tag_name == $tag) then .
+                else error("Published release is missing from GitHub release history: \($tag)") end
+            ' > "$RUNNER_TEMP/releases.json"
       - name: Export MCP tools and build HTML
         env:
           RELEASE_TAG: ${{ inputs.tag }}
