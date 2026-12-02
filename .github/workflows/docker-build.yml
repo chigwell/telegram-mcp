@@ -29,7 +29,8 @@ jobs:
           tags: telegram-mcp:latest,telegram-mcp:ci
           load: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # PR runs can use the cache from main. Only main pushes publish it.
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max,ignore-error=true' || '' }}
 
       - name: Build and test development target
         uses: docker/build-push-action@v6
