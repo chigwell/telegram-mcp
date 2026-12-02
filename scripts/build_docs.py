@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from html import escape
 from inspect import cleandoc
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -124,9 +126,42 @@ def write_reference(docs: Path, tools: list[dict[str, Any]], tag: str, commit: s
     )
 
 
+def write_releases(docs: Path, releases: list[dict[str, Any]]) -> None:
+    directory = docs / "releases"
+    directory.mkdir()
+    releases = sorted(releases, key=lambda release: release["published_at"], reverse=True)
+    page_size = 15
+    pages = [releases[i : i + page_size] for i in range(0, len(releases), page_size)] or [[]]
+    names = ["index.md", *(f"page-{i}.md" for i in range(2, len(pages) + 1))]
+    github = "https://github.com/chigwell/telegram-mcp/releases"
+    for index, page in enumerate(pages):
+        lines = ["# Releases", "", f"[View releases on GitHub]({github})", ""]
+        if page:
+            lines.append("<ul>")
+            for release in page:
+                tag = release["tag_name"]
+                title = escape(release.get("name") or tag)
+                label = (
+                    f"<code>{escape(tag)}</code> · "
+                    if release.get("name") not in (None, "", tag)
+                    else ""
+                )
+                date = escape(release["published_at"][:10])
+                status = " · Pre-release" if release["prerelease"] else ""
+                url = f"{github}/tag/{quote(tag, safe='')}"
+                lines.append(f'<li><a href="{url}">{title}</a> · {label}{date}{status}</li>')
+            lines.extend(["</ul>", "", f"Page {index + 1} of {len(pages)}", ""])
+            if index:
+                lines.append(f"[← Newer releases]({names[index - 1]})")
+            if index + 1 < len(pages):
+                lines.append(f"[Older releases →]({names[index + 1]})")
+        (directory / names[index]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default="", help="GitHub Release tag for the site.")
+    parser.add_argument("--releases", type=Path, help="JSON list of published GitHub releases.")
     args = parser.parse_args()
     if args.tag and not re.fullmatch(r"v\d+\.\d+\.\d+", args.tag):
         parser.error("--tag must have the form vMAJOR.MINOR.PATCH")
@@ -139,6 +174,8 @@ def main() -> None:
         shutil.copytree(ROOT / "docs_theme", staging / "docs_theme")
         shutil.copyfile(ROOT / "mkdocs.yml", staging / "mkdocs.yml")
         write_reference(staging / "docs", tools, args.tag, commit)
+        releases = json.loads(args.releases.read_text(encoding="utf-8")) if args.releases else []
+        write_releases(staging / "docs", releases)
         subprocess.run(
             [
                 sys.executable,
