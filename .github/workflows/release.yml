@@ -48,20 +48,22 @@ jobs:
     if: needs.merged-pr.outputs.number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
     permissions:
       contents: write
     outputs:
       tag: ${{ steps.publish.outputs.tag }}
       commit: ${{ steps.publish.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_BOT_SSH_KEY }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: astral-sh/setup-uv@v5
-      - name: Tag the versioned source and generate release notes
+      - name: Update main, tag the release and generate release notes
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}

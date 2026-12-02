@@ -1110,7 +1110,7 @@ Build the documentation locally:
 uv run --locked --no-dev --group docs python scripts/build_docs.py
 ```
 
-The site is written to `site/`. GitHub Actions runs the same build for pull requests. After a merge to `main` passes CI, the release workflow tags a commit with matching package and bundle versions, generates GitHub release notes, and publishes documentation for that tag to Cloudflare Pages. The version commit is attached to the release tag. Rerun failed jobs to resume a failed release or deployment.
+The site is written to `site/`. GitHub Actions runs the same build for pull requests. After the latest merge to `main` passes CI, the release workflow updates the package manifest, lockfile and bundle manifest. It pushes the version commit to `main` and creates the matching tag in the same Git push. GitHub generates the release notes and CI publishes the documentation for that tag to Cloudflare Pages. Rerun failed jobs to resume a failed release or deployment.
 
 ## Security Notes
 
