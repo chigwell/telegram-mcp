@@ -266,3 +266,34 @@ async def test_schedule_date_in_the_past_is_rejected(tmp_path, monkeypatch, tool
 
     assert result.startswith("schedule_date must be in the future")
     assert client.sent is None
+
+
+@pytest.mark.asyncio
+async def test_send_file_can_deliver_large_document_to_resolved_peer(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    archive = tmp_path / "site.tar.gz"
+    with archive.open("wb") as stream:
+        stream.truncate(52 * 1024 * 1024)
+
+    peer = object()
+    uploaded = object()
+    client = _DummyClient()
+    client.upload_file = AsyncMock(return_value=uploaded)
+
+    async def send_file(entity, file_handle, **kwargs):
+        if entity is not peer or file_handle is not uploaded:
+            raise ValueError("Telegram requires the resolved peer and uploaded document")
+        client.sent = kwargs
+
+    client.send_file = send_file
+    monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [tmp_path])
+    monkeypatch.setattr(media, "get_client", lambda account=None: client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value=object()))
+    monkeypatch.setattr(media, "resolve_input_entity", AsyncMock(return_value=peer))
+
+    result = await media.send_file("me", str(archive), caption="site", force_document=True)
+
+    assert result.startswith("File sent to chat")
+    assert client.sent["caption"] == "site"
+    assert client.sent["force_document"] is True
