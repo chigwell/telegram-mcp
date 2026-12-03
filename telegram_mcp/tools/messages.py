@@ -34,6 +34,21 @@ SEND_AS_PREMIUM_REQUIRED = (
 )
 
 
+def _numeric_chat_id(raw_id: Union[int, str]) -> Union[int, str]:
+    """A numeric string as int, the way @validate_id converts it for other tools.
+
+    The export tools skip @validate_id to report access refusals per chat, so they
+    convert here: Telethon looks a str up as a username or phone and would not find
+    the chat behind "123456789".
+    """
+    if isinstance(raw_id, str):
+        try:
+            return int(raw_id)
+        except ValueError:
+            pass
+    return raw_id
+
+
 def get_media_label(msg) -> str:
     """Short label of attached media for a message, or "" if none.
 
@@ -4361,6 +4376,7 @@ async def export_unread_messages(
         stats = {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0}
 
         for raw_id in chat_ids:
+            raw_id = _numeric_chat_id(raw_id)
             entity = await resolve_entity(raw_id, cl)
             if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
                 if not is_chat_allowed(raw_id, entity):
@@ -4540,6 +4556,7 @@ async def export_chat_history(
         chat_list = chat_id if isinstance(chat_id, list) else [chat_id]
 
         for raw_id in chat_list:
+            raw_id = _numeric_chat_id(raw_id)
             entity = await resolve_entity(raw_id, cl)
             if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
                 if not is_chat_allowed(raw_id, entity):
