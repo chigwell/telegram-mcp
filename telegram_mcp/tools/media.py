@@ -352,7 +352,14 @@ async def send_file(
         )
         if path_error:
             return path_error
-        entity = await resolve_entity(chat_id, cl)
+        source = str(safe_path)
+        large_document = force_document and safe_path.stat().st_size > 10 * 1024 * 1024
+        if large_document:
+            entity = await resolve_input_entity(chat_id, cl)
+            # Use the largest Telegram upload part to reduce round trips.
+            source = await cl.upload_file(source, part_size_kb=512)
+        else:
+            entity = await resolve_entity(chat_id, cl)
         send_kwargs: dict = _force_document_kwargs(force_document)
         if not force_document:
             video_attributes = _video_send_attributes(str(safe_path))
@@ -361,7 +368,7 @@ async def send_file(
         _apply_file_name(send_kwargs, file_name)
         sent = await cl.send_file(
             entity,
-            str(safe_path),
+            source,
             caption=caption,
             reply_to=topic_id,
             schedule=dt,
