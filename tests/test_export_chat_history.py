@@ -237,3 +237,27 @@ async def test_export_chat_history_multiple_chats(monkeypatch, tmp_path):
         data = json.load(f)
     assert "2001" in data["chats"]
     assert "2002" in data["chats"]
+
+
+@pytest.mark.asyncio
+async def test_export_chat_history_passes_numeric_string_id_to_resolver_as_int(
+    monkeypatch, tmp_path
+):
+    # A numeric chat_id sent as a string must reach resolve_entity as an int:
+    # Telethon treats a str as a username/phone and fails to find the chat.
+    client = FakeChatHistoryClient(messages_by_chat={1008: [_fake_message(1)]})
+    _patch_export(monkeypatch, client, tmp_path)
+    seen = []
+
+    async def strict_resolve(raw_id, cl):
+        seen.append(raw_id)
+        return SimpleNamespace(id=raw_id, title="Chat")
+
+    monkeypatch.setattr(messages, "resolve_entity", strict_resolve)
+
+    res = _summary(
+        await messages.export_chat_history(chat_id="1008", output_path=str(tmp_path / "s.json"))
+    )
+
+    assert seen == [1008]
+    assert res["messages_exported"] == 1

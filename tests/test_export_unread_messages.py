@@ -339,3 +339,28 @@ async def test_export_relative_path_resolves_under_first_root(tmp_path, monkeypa
     out = tmp_path / "exports" / "out.json"
     assert out.exists()
     assert summary["output_path"] == str(out.resolve())
+
+
+@pytest.mark.asyncio
+async def test_export_passes_numeric_string_ids_to_resolver_as_int(tmp_path, monkeypatch):
+    # Numeric chat_ids sent as strings must reach resolve_entity as ints:
+    # Telethon treats a str as a username/phone and fails to find the chat.
+    chat_id = -100123
+    client = FakeExportClient(dialogs=[_dialog(chat_id, unread_count=0)])
+    _patch_export(monkeypatch, client, tmp_path)
+    seen = []
+
+    async def strict_resolve(raw_id, cl):
+        seen.append(raw_id)
+        return SimpleNamespace(id=raw_id)
+
+    monkeypatch.setattr(messages, "resolve_entity", strict_resolve)
+
+    summary = _summary(
+        await messages.export_unread_messages(
+            chat_ids=[str(chat_id)], output_path=str(tmp_path / "out.json")
+        )
+    )
+
+    assert seen and all(value == chat_id and isinstance(value, int) for value in seen)
+    assert summary["chats_processed"] == 1
