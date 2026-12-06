@@ -24,7 +24,8 @@ import logging
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, TypedDict, Union
+from typing import Any, Dict, Optional, Tuple, Union
+from typing_extensions import TypedDict
 
 from telethon import events as _events
 from telethon import utils

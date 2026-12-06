@@ -896,7 +896,10 @@ def test_batch_mcp_schema_declares_checkpoint_item_fields():
     item = schema["properties"]["checkpoints"]["items"]
     assert item["$ref"] == "#/$defs/MessageCheckpoint"
     item_schema = schema["$defs"]["MessageCheckpoint"]
-    assert item_schema["properties"]["chat_id"]["anyOf"]
+    assert {
+        alternative["type"]
+        for alternative in item_schema["properties"]["chat_id"]["anyOf"]
+    } == {"integer", "string"}
     assert item_schema["properties"]["after_id"]["type"] == "integer"
     assert set(item_schema["required"]) == {"chat_id", "after_id"}
 

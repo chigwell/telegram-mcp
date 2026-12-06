@@ -2736,6 +2736,7 @@ dependencies = [
     { name = "python-json-logger" },
     { name = "qrcode" },
     { name = "telethon" },
+    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -2777,6 +2778,7 @@ requires-dist = [
     { name = "python-socks", marker = "extra == 'proxy'", specifier = ">=2.4.3" },
     { name = "qrcode", specifier = ">=8.2" },
     { name = "telethon", specifier = ">=1.45.0" },
+    { name = "typing-extensions", specifier = ">=4.14.1" },
 ]
 provides-extras = ["proxy", "whisper"]
 
