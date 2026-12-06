@@ -75,6 +75,7 @@ from telegram_mcp.floodgate import (
     FloodCircuitBreaker,
     RateLimitSpec,
     TelegramOperationSuspendedError,
+    TelegramRateLimitedError,
     TelegramRateLimitGate,
 )
 from telegram_mcp.singleton import try_lock_exclusive
@@ -963,7 +964,15 @@ def _floodgate():
         # bucket at the calibrated 20/60s (auth.resolveUsername escalates to
         # 15-18h bans; see telegram_mcp/floodgate/rate_limiter.py).
         _floodgate_gate = TelegramRateLimitGate(
-            category_limits={"resolve_guard": RateLimitSpec(max_calls=20, window_sec=60.0)}
+            category_limits={
+                "resolve_guard": RateLimitSpec(
+                    max_calls=20,
+                    window_sec=60.0,
+                    sustained_max_calls=60,
+                    sustained_window_sec=3600.0,
+                )
+            },
+            flood_backoff=True,
         )
         _floodgate_breaker = FloodCircuitBreaker()
     return _floodgate_gate, _floodgate_breaker
@@ -1011,7 +1020,16 @@ def _floodgate_rate_limited_message(tool_name: str, retry_after: float) -> str:
     )
 
 
-def _floodgate_report_flood(tool_name: str, seconds: float) -> None:
+def _record_breaker_flood(breaker: Any, operation: str, label: str, seconds: float) -> None:
+    try:
+        breaker.record_flood(operation, label, retry_after_sec=seconds)
+    except TypeError:
+        breaker.record_flood(operation, label)
+
+
+def _floodgate_report_flood(
+    tool_name: str, seconds: float, *, error: Optional[Exception] = None
+) -> None:
     """Feed a real FloodWaitError into the gate backoff and the breaker."""
     # Flag this completion before any guard: settle must treat the
     # FloodWait-shaped reply as a flood, never as a success.
@@ -1023,8 +1041,14 @@ def _floodgate_report_flood(tool_name: str, seconds: float) -> None:
         return
     try:
         gate, breaker = _floodgate()
-        gate.note_flood(label, seconds)  # inert unless flood_backoff is enabled
-        breaker.record_flood(tool_name, label)
+        gate.note_flood(label, seconds)
+        _record_breaker_flood(breaker, tool_name, label, seconds)
+        req = getattr(error, "request", None) if error is not None else None
+        if (
+            isinstance(req, functions.contacts.ResolveUsernameRequest)
+            and tool_name != "resolve_username"
+        ):
+            _record_breaker_flood(breaker, "resolve_username", label, seconds)
     except Exception:
         pass
 
@@ -1134,6 +1158,8 @@ def with_account(readonly=False, *, returns_chat_data=False):
                             if redaction and redaction[0]:
                                 return "Action response omitted because the chat is blocklisted."
                             return result
+                        except TelegramRateLimitedError as exc:
+                            return log_and_format_error(fn.__name__, exc)
                         finally:
                             _floodgate_settle(fn.__name__, gate_label, result)
 
@@ -1167,6 +1193,9 @@ def with_account(readonly=False, *, returns_chat_data=False):
                             result = None
                             try:
                                 result = await fn(*args, **kw)
+                                failed = False
+                            except TelegramRateLimitedError as exc:
+                                result = log_and_format_error(fn.__name__, exc)
                                 failed = False
                             except ToolError as error:
                                 result = str(error)
@@ -1827,6 +1856,9 @@ def log_and_format_error(
     # verbatim and never log the user's nickname at ERROR level.
     if isinstance(error, AliasNeedsUser):
         return error.payload
+    if isinstance(error, TelegramRateLimitedError):
+        logger.warning("Floodgate defers internal operation; returning a rate-limit reply.")
+        return _floodgate_rate_limited_message(function_name, error.retry_after_sec)
     if isinstance(error, ChatAccessDeniedError) and not user_message:
         user_message = (
             "Access to chat is restricted by privacy policy (TELEGRAM_BLOCKED_CHAT_IDS)."
@@ -1858,7 +1890,7 @@ def log_and_format_error(
         seconds = getattr(error, "seconds", None) or 0
         # Real Telegram evidence: feed the reactive circuit breaker (and the
         # gate's adaptive backoff, when enabled) before formatting the reply.
-        _floodgate_report_flood(function_name, seconds)
+        _floodgate_report_flood(function_name, seconds, error=error)
         logger.warning("Telegram FloodWait; retry only after the reported delay.")
         if user_message:
             return user_message
@@ -2760,6 +2792,62 @@ def alias_failure(original: Any, identifier: Any) -> Optional[AliasNeedsUser]:
     )
 
 
+def _is_username_lookup(identifier: Union[int, str]) -> bool:
+    """True when identifier will trigger a username lookup rather than ID/phone."""
+    if not isinstance(identifier, str):
+        return False
+    if identifier.lower() in ("me", "self") or utils.parse_phone(identifier):
+        return False
+    username, is_invite = utils.parse_username(identifier)
+    return bool(username and not is_invite)
+
+
+async def _get_cached_input_peer(client: Any, identifier: Union[int, str]) -> Any:
+    session = getattr(client, "session", None)
+    get_cached = getattr(session, "get_input_entity", None)
+    if not callable(get_cached):
+        return None
+    try:
+        res = get_cached(identifier)
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+    except ValueError:
+        return None
+
+
+def _check_resolve_floodgate() -> None:
+    if not _get_floodgate_enabled():
+        return
+    label = _CURRENT_ACCOUNT.get()
+    if not label:
+        return
+    gate, breaker = _floodgate()
+    breaker.check("resolve_username", label)
+    wait = gate.try_acquire(label, "resolve_guard")
+    if wait:
+        raise TelegramRateLimitedError(label, "resolve_guard", wait)
+
+
+async def _call_resolver_for_identifier(
+    getter: str, get: Any, client: Any, identifier: Union[int, str]
+) -> Any:
+    is_username = _is_username_lookup(identifier)
+    if getter == "get_entity" and is_username:
+        cached_peer = await _get_cached_input_peer(client, identifier)
+        if cached_peer is not None:
+            try:
+                return await get(cached_peer)
+            except (ValueError, RPCError) as err:
+                if _is_flood_wait(err):
+                    raise
+    if is_username:
+        has_cached = await _get_cached_input_peer(client, identifier) is not None
+        if not has_cached:
+            _check_resolve_floodgate()
+    return await get(identifier)
+
+
 async def _resolve_with_retries(
     getter: str, identifier: Union[int, str], client, label: str, try_marked: bool = True
 ):
@@ -2774,7 +2862,7 @@ async def _resolve_with_retries(
     last_error = None
     try:
         try:
-            return await get(identifier)
+            return await _call_resolver_for_identifier(getter, get, client, identifier)
         except ValueError as error:
             last_error = error
             try:
@@ -2782,13 +2870,13 @@ async def _resolve_with_retries(
             except (BotMethodInvalidError, Exception):
                 pass
             try:
-                return await get(identifier)
+                return await _call_resolver_for_identifier(getter, get, client, identifier)
             except ValueError as error:
                 last_error = error
     except ConnectionError:
         await ensure_connected(client)
         try:
-            return await get(identifier)
+            return await _call_resolver_for_identifier(getter, get, client, identifier)
         except ValueError as error:
             last_error = error
             try:
@@ -2796,7 +2884,7 @@ async def _resolve_with_retries(
             except (BotMethodInvalidError, Exception):
                 pass
             try:
-                return await get(identifier)
+                return await _call_resolver_for_identifier(getter, get, client, identifier)
             except ValueError as error:
                 last_error = error
 
