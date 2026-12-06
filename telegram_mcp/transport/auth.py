@@ -12,8 +12,6 @@ from mcp.server.auth.provider import AccessToken
 from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 
-STATIC_PRINCIPAL = "telegram-mcp-owner"
-
 
 class StaticTokenVerifier:
     def __init__(self, token):
@@ -22,22 +20,26 @@ class StaticTokenVerifier:
                 "TELEGRAM_MCP_HTTP_TOKEN must contain at least 32 printable ASCII characters"
             )
         self.token = token
+        # Persist only an opaque, purpose-specific identity for this credential.
+        binding = hmac.digest(token.encode(), b"telegram-mcp/webhook-owner/v1", "sha256")
+        self.principal = "telegram-mcp-owner-" + binding.hex()
 
     async def verify_token(self, token):
         if not hmac.compare_digest(token.encode(), self.token.encode()):
             return None
         return AccessToken(
-            token=token, client_id=STATIC_PRINCIPAL, subject=STATIC_PRINCIPAL, scopes=[]
+            token=token, client_id=self.principal, subject=self.principal, scopes=[]
         )
 
 
 def principal(request):
-    user = request.scope.get("user") if request else None
-    if not isinstance(user, AuthenticatedUser) or not getattr(
-        request.app.state, "telegram_static_auth", False
-    ):
+    if request is None:
         return None
-    return STATIC_PRINCIPAL
+    user = request.scope.get("user")
+    owner = getattr(request.app.state, "telegram_static_principal", None)
+    if not isinstance(user, AuthenticatedUser) or user.access_token.subject != owner:
+        return None
+    return owner
 
 
 def with_http_auth(app, server, paths):
@@ -49,7 +51,7 @@ def with_http_auth(app, server, paths):
             "Configure either static HTTP authentication or SDK authentication, not both"
         )
     verifier = StaticTokenVerifier(token)
-    app.state.telegram_static_auth = True
+    app.state.telegram_static_principal = verifier.principal
     app.user_middleware.insert(
         0, Middleware(AuthenticationMiddleware, backend=BearerAuthBackend(verifier))
     )

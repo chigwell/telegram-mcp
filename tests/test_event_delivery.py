@@ -1,6 +1,7 @@
 """Current Events beta boundaries: cursors, filtering, HTTP auth and routing."""
 
 import asyncio
+import json
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -435,10 +436,8 @@ async def test_gap_active_advances_before_first_unread_event(monkeypatch):
         request_ctx.reset(token)
 
 
-def test_static_token_rotation_preserves_webhook_owner(monkeypatch, tmp_path):
+def test_webhooks_are_restored_only_for_the_current_bearer_token(monkeypatch, tmp_path):
     from telegram_mcp import event_webhooks as hooks
-    from telegram_mcp.transport.auth import STATIC_PRINCIPAL
-    import json
 
     async def callback(url, subscription, delivery_id, body, signing_secrets):
         data = json.loads(body)
@@ -447,21 +446,31 @@ def test_static_token_rotation_preserves_webhook_owner(monkeypatch, tmp_path):
     path = tmp_path / "telegram-mcp" / "subscriptions.json"
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(hooks, "post_webhook", callback)
-    ids = []
-    for token in ("a" * 32, "b" * 32):
-        monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", token)
-        with TestClient(app(), base_url="http://localhost:8765") as client:
-            result = response_json(
-                rpc(client, "events/subscribe", params(), {"Authorization": "Bearer " + token})
-            )["result"]
-            ids.append(result["id"])
-            assert (
-                rpc(client, "tools/list", headers={"Authorization": "Bearer wrong"}).status_code
-                == 401
-            )
-    assert ids[0] == ids[1]
-    json.loads(path.read_text())
-    assert STATIC_PRINCIPAL in path.read_text()
+    original_token, new_token = "a" * 32, "b" * 32
+    original_headers = {"Authorization": "Bearer " + original_token}
+    monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", original_token)
+    with TestClient(app(), base_url="http://localhost:8765") as client:
+        result = response_json(rpc(client, "events/subscribe", params(), original_headers))
+        original_id = result["result"]["id"]
+    assert original_token not in path.read_text()
+
+    previous_state = json.loads(path.read_text())
+    previous_state["sub_" + "0" * 64] = {
+        **previous_state[original_id],
+        "principal": "telegram-mcp-owner",
+    }
+    path.write_text(json.dumps(previous_state))
+    with TestClient(app(), base_url="http://localhost:8765"):
+        assert set(json.loads(path.read_text())) == {original_id}
+
+    monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", new_token)
+    new_headers = {"Authorization": "Bearer " + new_token}
+    with TestClient(app(), base_url="http://localhost:8765") as client:
+        assert json.loads(path.read_text()) == {}
+        assert rpc(client, "tools/list", headers=original_headers).status_code == 401
+        result = response_json(rpc(client, "events/subscribe", params(), new_headers))
+        assert result["result"]["id"] != original_id
+    assert new_token not in path.read_text()
 
 
 @pytest.mark.asyncio

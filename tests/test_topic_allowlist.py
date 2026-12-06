@@ -315,10 +315,12 @@ def test_topic_helpers():
     assert not messages.in_allowed_topics(None, allowed)
     assert messages.in_allowed_topics(other, None)
 
-    assert messages.topic_thread_kwargs(None) == {}
-    assert messages.topic_thread_kwargs(allowed) == {"reply_to": IT}
-    assert messages.topic_thread_kwargs(frozenset({GENERAL})) == {}
-    assert messages.topic_thread_kwargs(frozenset({IT, OTHER})) == {}
+    forum = _forum()
+    assert messages.topic_thread_kwargs(forum, None) == {}
+    assert messages.topic_thread_kwargs(forum, allowed) == {"reply_to": IT}
+    assert messages.topic_thread_kwargs(forum, frozenset({GENERAL})) == {}
+    assert messages.topic_thread_kwargs(forum, frozenset({IT, OTHER})) == {}
+    assert messages.topic_thread_kwargs(SimpleNamespace(forum=False), allowed) == {}
 
 
 # --- reading tools -------------------------------------------------------------------
@@ -405,6 +407,48 @@ async def test_get_history_drops_other_topics_even_if_telegram_returns_them(monk
 
     _patch_tools(monkeypatch, messages, LeakyThreadClient([_msg(30, IT), _msg(31, OTHER)]))
     assert _texts(await messages.get_history(chat_id=CHAT)) == ["text of 30"]
+
+
+@pytest.mark.asyncio
+async def test_get_history_applies_policy_to_linked_replies(monkeypatch):
+    allowed_linked_chat = CHAT - 1
+    blocked_linked_chat = CHAT - 2
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", str(blocked_linked_chat))
+    original = _msg(40, IT)
+    allowed = _msg(41, IT)
+    allowed.peer_id = types.PeerChannel(CHANNEL_ID + 1)
+    blocked = _msg(42, IT)
+    blocked.peer_id = types.PeerChannel(CHANNEL_ID + 2)
+    _patch_tools(monkeypatch, messages, FakeForumClient([original, allowed, blocked]))
+
+    records = json.loads(await messages.get_history(chat_id=CHAT, topic_id=IT))["results"]
+
+    assert [record["text"] for record in records] == ["text of 41", "text of 40"]
+    assert records[0]["chat_id"] == allowed_linked_chat
+
+
+@pytest.mark.asyncio
+async def test_mark_topic_as_read_respects_the_read_status_policy(monkeypatch):
+    class NotificationClient:
+        def __init__(self):
+            self.acknowledged = []
+
+        async def __call__(self, request):
+            if isinstance(request, chats.GetForumTopicsRequest):
+                return SimpleNamespace(topics=[SimpleNamespace(id=IT, top_message=374)])
+            assert isinstance(request, functions.messages.ReadDiscussionRequest)
+            self.acknowledged.append(request.msg_id)
+            return True
+
+    client = NotificationClient()
+    _patch_tools(monkeypatch, chats, client)
+    monkeypatch.setenv("TELEGRAM_READ_STATUS_CHAT_IDS", str(CHAT - 1))
+    assert "TELEGRAM_READ_STATUS_CHAT_IDS" in await chats.mark_topic_as_read(CHAT, IT)
+    assert client.acknowledged == []
+
+    monkeypatch.setenv("TELEGRAM_READ_STATUS_CHAT_IDS", str(CHAT))
+    assert "Marked all messages as read" in await chats.mark_topic_as_read(CHAT, IT)
+    assert client.acknowledged == [IT]
 
 
 @pytest.mark.asyncio
