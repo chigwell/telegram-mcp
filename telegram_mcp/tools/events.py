@@ -659,7 +659,7 @@ async def get_messages_after(
             )
         limit = max(1, min(int(limit), _HISTORY_BATCH_MAX))
         allowed_topics = get_allowed_topics(chat_id, entity)
-        thread = topic_thread_kwargs(allowed_topics)
+        thread = topic_thread_kwargs(entity, allowed_topics)
         if after_id is not None:
             fetched = await cl.get_messages(
                 entity, limit=limit, min_id=int(after_id), reverse=True, **thread

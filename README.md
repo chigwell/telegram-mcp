@@ -268,6 +268,10 @@ The debounce tools above keep their private-only behaviour.
 The MCP Events standard requires authentication for webhook subscriptions.
 Set `TELEGRAM_MCP_HTTP_TOKEN` in the Telegram MCP server's environment; generate one with `python -c 'import secrets; print(secrets.token_urlsafe(32))'`.
 Configure the client to send the same value as `Authorization: Bearer <token>`.
+Webhook subscriptions persist across restarts with the same bearer token. After
+rotating the token, restart the server and subscribe again with the new token.
+Existing subscriptions created before credential-bound ownership also require
+resubscribing once after upgrading.
 Example for Claude Code with env substitution:
 
 ```json
@@ -944,6 +948,12 @@ When `TELEGRAM_ALLOWED_CHAT_IDS` is set:
 - **Incoming Events:** Notifications and debounce feeds only process events from allowed chats.
 
 If `TELEGRAM_ALLOWED_CHAT_IDS` is unset or empty, the server operates in unrestricted mode (default), preserving 100% backward compatibility.
+
+To limit read-status changes while allowing broader history access, set
+`TELEGRAM_READ_STATUS_CHAT_IDS` to a comma-separated list of marked numeric chat
+IDs. It applies to `mark_messages_read`, including dry runs, `mark_as_read`, and
+`mark_topic_as_read` across all accounts. An empty or invalid list disables these methods.
+Leaving it unset preserves the existing read-status behavior.
 
 ### Forum topics
 

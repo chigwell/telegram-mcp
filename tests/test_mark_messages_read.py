@@ -97,6 +97,7 @@ def client(request, monkeypatch):
 
     monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
     monkeypatch.delenv("TELEGRAM_BLOCKED_CHAT_IDS", raising=False)
+    monkeypatch.delenv("TELEGRAM_READ_STATUS_CHAT_IDS", raising=False)
     monkeypatch.setattr(messages, "get_client", lambda account=None: server)
     monkeypatch.setattr(messages, "resolve_entity", resolve)
     return server
@@ -122,6 +123,26 @@ async def test_marks_exact_range_and_checks_readback(client):
         "unread_after": 0,
     }
     assert [request.max_id for request in client.read_requests] == [18]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["", "@wrong_kind", "123"])
+async def test_read_status_policy_denies_both_tools_outside_scope(client, monkeypatch, policy):
+    monkeypatch.setenv("TELEGRAM_READ_STATUS_CHAT_IDS", policy)
+    with pytest.raises(ToolError, match="TELEGRAM_READ_STATUS_CHAT_IDS"):
+        await mark(client, 17, dry_run=True)
+    response = await messages.mark_as_read(chat_id=client.chat_id)
+    assert "TELEGRAM_READ_STATUS_CHAT_IDS" in response
+    assert client.dialog_reads == 0
+    assert not client.read_requests
+
+
+@pytest.mark.asyncio
+async def test_read_status_policy_preserves_approved_chat_operations(client, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_READ_STATUS_CHAT_IDS", str(client.chat_id))
+    assert (await mark(client, 17, dry_run=True))["status"] == "ready"
+    assert "Marked all messages as read" in await messages.mark_as_read(chat_id=client.chat_id)
+    assert client.cursor == 18
 
 
 @pytest.mark.asyncio

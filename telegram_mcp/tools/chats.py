@@ -376,6 +376,9 @@ async def mark_topic_as_read(
     try:
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
+        marked_chat_id = get_marked_id(entity)
+        if policy_error := read_status_policy_error(marked_chat_id):
+            return policy_error
 
         if not isinstance(entity, Channel) or not getattr(entity, "megagroup", False):
             return "The specified chat is not a supergroup."
@@ -397,6 +400,8 @@ async def mark_topic_as_read(
         if not top_message:
             return f"Topic {topic_id} has no top message."
 
+        if policy_error := read_status_policy_error(marked_chat_id):
+            return policy_error
         await cl(
             functions.messages.ReadDiscussionRequest(
                 peer=entity,
@@ -997,7 +1002,7 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
             # any: one thread is read directly, General or several topics from a short
             # window of the chat.
             allowed_topics = get_allowed_topics(chat_id, entity)
-            thread = topic_thread_kwargs(allowed_topics)
+            thread = topic_thread_kwargs(entity, allowed_topics)
             window = 1 if allowed_topics is None or thread else LAST_MESSAGE_TOPIC_WINDOW
             last_messages = [
                 msg

@@ -1623,6 +1623,21 @@ def is_chat_blocklist_enabled() -> bool:
     return bool(get_blocked_chat_ids())
 
 
+def read_status_policy_error(chat_id: int) -> Optional[str]:
+    raw = os.environ.get("TELEGRAM_READ_STATUS_CHAT_IDS")
+    if raw is None:
+        return None
+    entries = [entry.strip() for entry in raw.split(",")]
+    if not all(re.fullmatch(r"-?[0-9]{1,19}", entry) for entry in entries):
+        return "TELEGRAM_READ_STATUS_CHAT_IDS must contain marked numeric chat IDs."
+    allowed_ids = {int(entry) for entry in entries}
+    if any(not -(2**63) <= peer_id < 2**63 or peer_id == 0 for peer_id in allowed_ids):
+        return "TELEGRAM_READ_STATUS_CHAT_IDS contains an invalid chat ID."
+    if chat_id not in allowed_ids:
+        return "Read status is restricted by TELEGRAM_READ_STATUS_CHAT_IDS."
+    return None
+
+
 def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
     blocked = get_blocked_chat_ids()
     if not blocked:
@@ -1766,7 +1781,9 @@ class ErrorCategory(str, Enum):
 class ChatAccessDeniedError(Exception):
     """Exception raised when access to a chat is restricted by privacy policy."""
 
-    pass
+    def __init__(self, message, *, public_message=None):
+        super().__init__(message)
+        self.public_message = public_message
 
 
 def _is_flood_wait(error: Exception) -> bool:
@@ -1829,7 +1846,8 @@ def log_and_format_error(
         return error.payload
     if isinstance(error, ChatAccessDeniedError) and not user_message:
         user_message = (
-            "Access to chat is restricted by privacy policy (TELEGRAM_BLOCKED_CHAT_IDS)."
+            error.public_message
+            or "Access to chat is restricted by privacy policy (TELEGRAM_BLOCKED_CHAT_IDS)."
         )
 
     # Generate a consistent error code
@@ -1922,7 +1940,8 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, **kwargs):
-            if is_chat_blocklist_enabled() and args:
+            has_chat_policy = is_chat_blocklist_enabled() or is_chat_allowlist_enabled()
+            if has_chat_policy and args:
                 signature = inspect.signature(func)
                 bound = signature.bind_partial(*args, **kwargs)
                 if all(
@@ -2068,7 +2087,7 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
                                 )
                             )
 
-            if not is_chat_blocklist_enabled():
+            if not has_chat_policy:
                 return await func(*args, **kwargs)
 
             targets = []
@@ -2827,19 +2846,48 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
         # An id that came from a saved alias is exact; guessing marked variants of
         # it could deliver to a completely unrelated chat.
         from_alias = identifier is not original
-        entity = await _resolve_with_retries(
-            getter, identifier, client, label, try_marked=not from_alias
-        )
         targets = _chat_policy_targets.get()
-        if (
-            targets
-            and any(identifier == apply_alias(target) for target in targets)
-            and is_chat_blocked(identifier, entity)
-        ):
+        checked_target = any(identifier == apply_alias(target) for target in targets)
+        allowlist_applies = checked_target and is_chat_allowlist_enabled()
+        entity = await _resolve_with_retries(
+            getter,
+            identifier,
+            client,
+            label,
+            try_marked=not from_alias and not allowlist_applies,
+        )
+        if not checked_target:
+            return entity
+
+        policy_entity = entity
+        try:
+            resolved_id = utils.get_peer_id(entity)
+        except (TypeError, ValueError):
+            resolved_id = get_marked_id(entity)
+
+        # An InputPeer has an ID but carries no username. Resolve the same peer
+        # when a name-based rule is needed, and use only metadata for that ID.
+        named_rules = (get_effective_allowed_chat_ids() or set()) | get_blocked_chat_ids()
+        if getter == "get_input_entity" and any(isinstance(rule, str) for rule in named_rules):
+            policy_entity = await client.get_entity(entity)
+            if get_marked_id(policy_entity) != resolved_id:
+                message = "Telegram returned inconsistent peer identity."
+                raise ChatAccessDeniedError(message, public_message=message)
+
+        if is_chat_blocked(resolved_id, policy_entity) or is_chat_blocked(identifier):
             redaction = _chat_policy_action.get()
             if redaction is None:
-                raise ChatAccessDeniedError(check_chat_access(identifier, entity))
+                raise ChatAccessDeniedError(
+                    check_chat_access(resolved_id, policy_entity) or check_chat_access(identifier)
+                )
             redaction[0] = True
+        if allowlist_applies:
+            if isinstance(identifier, int) and resolved_id != identifier:
+                message = "Resolved Telegram peer does not match the allowed ID."
+                raise ChatAccessDeniedError(message, public_message=message)
+            if not is_chat_allowed(resolved_id, policy_entity):
+                message = "Access to the resolved chat is restricted by TELEGRAM_ALLOWED_CHAT_IDS."
+                raise ChatAccessDeniedError(message, public_message=message)
         return entity
     except (ValueError, *_PEER_ERRORS) as error:
         # An unknown or stale nickname is a question for the user, not a dead end:

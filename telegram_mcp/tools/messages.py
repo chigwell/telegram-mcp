@@ -290,7 +290,32 @@ def keep_allowed_topics(messages, topics: Optional[frozenset]):
     return [msg for msg in messages if in_allowed_topics(msg, topics)]
 
 
-def topic_thread_kwargs(topics: Optional[frozenset]) -> Dict[str, int]:
+def _history_message_source(msg, requested_chat):
+    """Authorize the actual peer of a history row, including linked comments."""
+    requested_id = get_marked_id(requested_chat)
+    try:
+        source_id = utils.get_peer_id(msg.peer_id)
+    except (AttributeError, TypeError, ValueError):
+        # Telegram messages have peer_id. Under policy, unidentified records
+        # must never be attributed to the requested peer.
+        if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+            return None
+        return requested_id
+    if source_id == requested_id:
+        return source_id
+    source_chat = getattr(msg, "chat", None)
+    if source_chat is not None and get_marked_id(source_chat) != source_id:
+        source_chat = None
+    if source_chat is None and any(isinstance(rule, str) for rule in get_blocked_chat_ids()):
+        return None
+    if not is_chat_allowed(source_id, source_chat):
+        return None
+    if not in_allowed_topics(msg, get_allowed_topics(source_id, source_chat)):
+        return None
+    return source_id
+
+
+def topic_thread_kwargs(entity, topics: Optional[frozenset]) -> Dict[str, int]:
     """Telethon kwargs that read the only allowed forum topic's thread server-side.
 
     A limit to one topic other than General reads that topic directly (reply_to makes
@@ -298,7 +323,8 @@ def topic_thread_kwargs(topics: Optional[frozenset]) -> Dict[str, int]:
     or several topics are read like the whole chat; callers filter with
     keep_allowed_topics either way.
     """
-    if topics is not None and len(topics) == 1:
+    # On broadcast channels reply_to can read a different peer's linked discussion.
+    if getattr(entity, "forum", False) and topics is not None and len(topics) == 1:
         (topic,) = topics
         if topic != GENERAL_TOPIC_ID:
             return {"reply_to": topic}
@@ -753,7 +779,10 @@ async def get_messages(
             messages = found
         else:
             messages = await cl.get_messages(
-                entity, limit=page_size, add_offset=offset, **topic_thread_kwargs(effective)
+                entity,
+                limit=page_size,
+                add_offset=offset,
+                **topic_thread_kwargs(entity, effective),
             )
             messages = keep_allowed_topics(messages, effective)
         if not messages:
@@ -1725,7 +1754,7 @@ async def list_messages(
         if err:
             return err
         # Searching ignores reply_to in Telethon, so a search is filtered, not threaded.
-        thread = topic_thread_kwargs(effective)
+        thread = topic_thread_kwargs(entity, effective)
         if search_query:
             # With search, Telethon sends offset_date as messages.search
             # max_date ("sending date smaller than") on the first request only
@@ -1987,7 +2016,7 @@ async def get_message_context(
         cl = get_client(account)
         chat = await resolve_entity(chat_id, cl)
         allowed_topics = get_allowed_topics(chat_id, chat)
-        thread = topic_thread_kwargs(allowed_topics)
+        thread = topic_thread_kwargs(chat, allowed_topics)
         # Get messages around the specified message
         messages_before = await cl.get_messages(
             chat, limit=context_size, max_id=message_id, **thread
@@ -2894,6 +2923,8 @@ async def mark_as_read(chat_id: Union[int, str], account: Optional[str] = None) 
     try:
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
+        if policy_error := read_status_policy_error(get_marked_id(entity)):
+            return policy_error
         await cl.send_read_acknowledge(entity)
         return f"Marked all messages as read in chat {chat_id}."
     except Exception as e:
@@ -2959,6 +2990,8 @@ async def mark_messages_read(
     boundary = max(approved)
     write_requested = False
 
+    if policy_error := read_status_policy_error(chat_id):
+        raise ToolError(policy_error)
     try:
         client = get_client(account)
         entity = await resolve_entity(chat_id, client)
@@ -3008,6 +3041,8 @@ async def mark_messages_read(
                 "The read status changed during verification. Check it before retrying."
             )
 
+        if policy_error := read_status_policy_error(get_marked_id(entity)):
+            raise ToolError(policy_error)
         write_requested = True
         await client.send_read_acknowledge(peer, max_id=boundary)
         after = await _get_read_dialog(client, peer, chat_id)
@@ -3460,13 +3495,28 @@ async def get_history(
             # Filtering the last `limit` group messages client-side missed most of a
             # busy forum and every nested reply (their reply_to_msg_id is not the root).
             messages = await cl.get_messages(entity, limit=limit, reply_to=tid)
-        messages = keep_allowed_topics(messages, allowed_topics)
-
         numeric_chat_id = get_marked_id(entity)
-        await transcription.prefetch_transcripts(cl, entity, numeric_chat_id, messages)
+        permitted = []
+        original_chat_messages = []
+        for msg in keep_allowed_topics(messages, allowed_topics):
+            source_id = _history_message_source(msg, entity)
+            if source_id is None:
+                continue
+            permitted.append((msg, source_id))
+            if source_id == numeric_chat_id:
+                original_chat_messages.append(msg)
+        await transcription.prefetch_transcripts(
+            cl, entity, numeric_chat_id, original_chat_messages
+        )
         forum = bool(getattr(entity, "forum", False))
-        records = [message_to_dict(msg, numeric_chat_id, forum) for msg in messages]
-        topics = await topics_for_messages(cl, entity, messages)
+        records = []
+        for msg, source_id in permitted:
+            same_chat = source_id == numeric_chat_id
+            record = message_to_dict(msg, source_id, forum and same_chat)
+            if not same_chat:
+                record["chat_id"] = source_id
+            records.append(record)
+        topics = await topics_for_messages(cl, entity, original_chat_messages)
         return format_tool_result(records, metadata=topics_metadata(topics))
     except Exception as e:
         return log_and_format_error(
