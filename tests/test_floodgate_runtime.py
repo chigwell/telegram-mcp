@@ -399,3 +399,146 @@ async def test_result_quoting_flood_text_does_not_wedge_the_trial(monkeypatch):
     assert "FloodGate" not in second
     assert "stale bot reply" in second
     assert breaker.floods == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_entity_uses_session_cache_without_resolve_guard(monkeypatch):
+    """Cached @usernames resolve via InputPeer (GetChannels) without hitting
+    ResolveUsernameRequest or consuming resolve_guard slots."""
+    from telethon import types
+
+    cached_peer = types.InputPeerChannel(channel_id=42, access_hash=99)
+
+    class _Session:
+        def get_input_entity(self, key):
+            if key == "@cached_chan":
+                return cached_peer
+            raise ValueError("miss")
+
+    class _Client:
+        session = _Session()
+
+        def __init__(self):
+            self.seen = []
+
+        async def get_entity(self, target):
+            self.seen.append(target)
+            return SimpleNamespace(id=42, title="Cached")
+
+    async def noop(_cl):
+        return None
+
+    gate = runtime.TelegramRateLimitGate(
+        category_limits={"resolve_guard": runtime.RateLimitSpec(max_calls=1, window_sec=60.0)},
+        jitter_func=lambda low, high: 0.0,
+    )
+    _install(monkeypatch, gate=gate, breaker=runtime.FloodCircuitBreaker())
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+    client = _Client()
+
+    async def tool(chat_id=None, account=None):
+        await runtime.resolve_entity(chat_id, client)
+        return "ok"
+
+    tool.__name__ = "get_history"
+    wrapped = runtime.with_account(readonly=True)(tool)
+    assert await wrapped(chat_id="@cached_chan") == "ok"
+    assert await wrapped(chat_id="@cached_chan") == "ok"
+    assert client.seen == [cached_peer, cached_peer]
+    assert gate.snapshot(_sole_label())["categories"]["resolve_guard"]["used"] == 0
+
+
+@pytest.mark.asyncio
+async def test_uncached_username_resolve_is_gated_by_resolve_guard(monkeypatch):
+    """Uncached @usernames in history/read tools must consume resolve_guard and
+    defer cleanly instead of hammering contacts.ResolveUsernameRequest."""
+
+    class _Session:
+        def get_input_entity(self, key):
+            raise ValueError("miss")
+
+    class _Client:
+        session = _Session()
+
+        def __init__(self):
+            self.seen = []
+
+        async def get_entity(self, target):
+            self.seen.append(target)
+            return SimpleNamespace(id=99, title="Uncached")
+
+    async def noop(_cl):
+        return None
+
+    gate = runtime.TelegramRateLimitGate(
+        category_limits={"resolve_guard": runtime.RateLimitSpec(max_calls=1, window_sec=60.0)},
+        jitter_func=lambda low, high: 0.0,
+    )
+    _install(monkeypatch, gate=gate, breaker=runtime.FloodCircuitBreaker())
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+    client = _Client()
+
+    async def tool(chat_id=None, account=None):
+        try:
+            await runtime.resolve_entity(chat_id, client)
+            return "ok"
+        except Exception as exc:
+            return runtime.log_and_format_error("get_history", exc, chat_id=chat_id)
+
+    tool.__name__ = "get_history"
+    wrapped = runtime.with_account(readonly=True)(tool)
+
+    first = await wrapped(chat_id="@uncached_one")
+    second = await wrapped(chat_id="@uncached_two")
+
+    assert first == "ok"
+    assert "Rate limit exceeded (FloodGate)" in second
+    assert client.seen == ["@uncached_one"]
+
+
+def test_resolve_username_flood_wait_opens_both_tool_and_resolve_breakers(monkeypatch):
+    from telethon import functions
+
+    monkeypatch.setattr(runtime, "_floodgate_gate", None)
+    monkeypatch.setattr(runtime, "_floodgate_breaker", None)
+    _, breaker = runtime._floodgate()
+    label = _sole_label()
+    req = functions.contacts.ResolveUsernameRequest("some_channel")
+    err = FloodWaitError(request=req, capture=26631)
+
+    token = runtime._CURRENT_ACCOUNT.set(label)
+    try:
+        msg = runtime.log_and_format_error("list_messages", err)
+    finally:
+        runtime._CURRENT_ACCOUNT.reset(token)
+
+    assert "26631 seconds" in msg
+    with pytest.raises(runtime.TelegramOperationSuspendedError) as exc_tool:
+        breaker.check("list_messages", label)
+    with pytest.raises(runtime.TelegramOperationSuspendedError) as exc_resolve:
+        breaker.check("resolve_username", label)
+    assert exc_tool.value.retry_after_sec > 26600.0
+    assert exc_resolve.value.retry_after_sec > 26600.0
+
+
+@pytest.mark.asyncio
+async def test_join_chat_by_link_does_not_swallow_check_invite_flood_wait(monkeypatch):
+    from unittest.mock import AsyncMock
+    from telethon import functions
+    from telegram_mcp.tools import groups
+
+    calls = []
+
+    async def fake_cl(req):
+        calls.append(type(req).__name__)
+        if isinstance(req, functions.messages.CheckChatInviteRequest):
+            raise FloodWaitError(request=req, capture=1200)
+        raise AssertionError("ImportChatInviteRequest must not run after FloodWaitError")
+
+    monkeypatch.setattr(groups, "get_client", lambda account=None: fake_cl)
+    monkeypatch.setattr(groups, "ensure_connected", AsyncMock())
+
+    res = await groups.join_chat_by_link("https://t.me/+example_hash")
+
+    assert "1200 seconds" in res
+    assert calls == ["CheckChatInviteRequest"]

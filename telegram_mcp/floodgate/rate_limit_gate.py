@@ -72,6 +72,10 @@ class RateLimitSpec:
     # anti-lockstep default spreads retries so accounts unblocking at the
     # same instant do not re-burst in lockstep. 0.0 disables explicitly.
     jitter_sec: float | None = None
+    # Optional wider sliding window capping sustained volume beyond short
+    # bursts (forwarded directly to ResolveRateLimiter).
+    sustained_max_calls: int | None = None
+    sustained_window_sec: float | None = None
 
 
 def _effective_jitter(spec: RateLimitSpec) -> float:
@@ -189,7 +193,12 @@ class TelegramRateLimitGate:
     HISTORY_SPEC = RateLimitSpec(max_calls=24, window_sec=30.0)
     ADMIN_ACTION_SPEC = RateLimitSpec(max_calls=10, window_sec=60.0)
     SEND_SPEC = RateLimitSpec(max_calls=30, window_sec=60.0)
-    CHANNEL_LIFECYCLE_SPEC = RateLimitSpec(max_calls=3, window_sec=300.0)
+    CHANNEL_LIFECYCLE_SPEC = RateLimitSpec(
+        max_calls=3,
+        window_sec=300.0,
+        sustained_max_calls=12,
+        sustained_window_sec=3600.0,
+    )
     # Per-peer send limits (community-observed, not published by Telegram):
     # roughly one message per second to the same private chat and about
     # twenty per minute into the same group or channel. Applied as a second,
@@ -253,6 +262,8 @@ class TelegramRateLimitGate:
                 window_sec=spec.window_sec,
                 jitter_sec=_effective_jitter(spec),
                 time_func=self._time_func,
+                sustained_max_calls=spec.sustained_max_calls,
+                sustained_window_sec=spec.sustained_window_sec,
                 **({"jitter_func": jitter_func} if jitter_func is not None else {}),
             )
             for category, spec in specs.items()
@@ -323,12 +334,16 @@ class TelegramRateLimitGate:
         """
         categories: dict[str, dict[str, object]] = {}
         for category, spec in self._category_specs.items():
-            categories[category] = {
+            entry: dict[str, object] = {
                 "max_calls": spec.max_calls,
                 "window_sec": spec.window_sec,
                 "jitter_sec": spec.jitter_sec,
                 "used": self._limiters[category].used(phone),
             }
+            if spec.sustained_max_calls is not None:
+                entry["sustained_max_calls"] = spec.sustained_max_calls
+                entry["sustained_window_sec"] = spec.sustained_window_sec
+            categories[category] = entry
         peers: dict[str, dict[str, object]] = {}
         for key, limiter in self._peer_buckets.items():
             bucket_phone, category, peer = key
@@ -474,6 +489,8 @@ class TelegramRateLimitGate:
                 window_sec=spec.window_sec,
                 jitter_sec=_effective_jitter(spec),
                 time_func=self._time_func,
+                sustained_max_calls=spec.sustained_max_calls,
+                sustained_window_sec=spec.sustained_window_sec,
                 **({"jitter_func": self._jitter_func} if self._jitter_func is not None else {}),
             )
             self._peer_buckets[key] = limiter
