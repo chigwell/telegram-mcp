@@ -576,6 +576,38 @@ async def test_batch_requires_explicit_after_id(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("after_id", [1.9, True, "1"])
+async def test_batch_rejects_non_integer_after_id_before_rpc(client, after_id):
+    result = await events.get_messages_after_batch(
+        [{"chat_id": MARKED_SUPERGROUP_ID, "after_id": after_id}], account="test"
+    )
+    assert "VALIDATION-001" in result
+    client.get_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_id", [True, 1.5, None])
+async def test_batch_rejects_invalid_chat_id_type_before_rpc(client, chat_id):
+    result = await events.get_messages_after_batch(
+        [{"chat_id": chat_id, "after_id": 0}], account="test"
+    )
+    assert "VALIDATION-001" in result
+    client.get_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [True, 1.5, "2"])
+async def test_batch_rejects_non_integer_limit_before_rpc(client, limit):
+    result = await events.get_messages_after_batch(
+        [{"chat_id": MARKED_SUPERGROUP_ID, "after_id": 0}],
+        limit_per_chat=limit,
+        account="test",
+    )
+    assert "VALIDATION-001" in result
+    client.get_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_batch_topic_filter_advances_past_filtered_scanned_ids_without_read_ack(
     client, monkeypatch
 ):

@@ -787,17 +787,17 @@ async def get_messages_after_batch(  # noqa: C901
             ValidationError("checkpoints must contain at most 20 peers."),
             prefix="VALIDATION-001",
         )
-    try:
-        limit = int(limit_per_chat)
-    except (TypeError, ValueError):
-        limit = 0
-    if limit < 1:
+    if (
+        not isinstance(limit_per_chat, int)
+        or isinstance(limit_per_chat, bool)
+        or limit_per_chat < 1
+    ):
         return log_and_format_error(
             "get_messages_after_batch",
-            ValidationError("limit_per_chat must be positive."),
+            ValidationError("limit_per_chat must be a positive integer."),
             prefix="VALIDATION-001",
         )
-    limit = min(limit, _HISTORY_BATCH_MAX)
+    limit = min(limit_per_chat, _HISTORY_BATCH_MAX)
     seen = set()
     for item in checkpoints:
         if not isinstance(item, dict) or "chat_id" not in item or "after_id" not in item:
@@ -806,14 +806,27 @@ async def get_messages_after_batch(  # noqa: C901
                 ValidationError("Each checkpoint requires chat_id and after_id."),
                 prefix="VALIDATION-001",
             )
-        try:
-            after_id = int(item.get("after_id", 0))
-        except (TypeError, ValueError):
-            after_id = -1
         raw_chat_id = item["chat_id"]
-        if isinstance(raw_chat_id, bool):
-            key = f"bool:{raw_chat_id}"
-        elif isinstance(raw_chat_id, int):
+        if isinstance(raw_chat_id, bool) or not isinstance(raw_chat_id, (int, str)):
+            return log_and_format_error(
+                "get_messages_after_batch",
+                ValidationError("chat_id must be an integer or string."),
+                prefix="VALIDATION-001",
+            )
+        after_id = item["after_id"]
+        if not isinstance(after_id, int) or isinstance(after_id, bool):
+            return log_and_format_error(
+                "get_messages_after_batch",
+                ValidationError("after_id must be an integer."),
+                prefix="VALIDATION-001",
+            )
+        if after_id < 0:
+            return log_and_format_error(
+                "get_messages_after_batch",
+                ValidationError("after_id must not be negative."),
+                prefix="VALIDATION-001",
+            )
+        if isinstance(raw_chat_id, int):
             key = f"id:{raw_chat_id}"
         else:
             normalized = str(raw_chat_id).strip()
@@ -821,7 +834,7 @@ async def get_messages_after_batch(  # noqa: C901
                 key = f"id:{int(normalized)}"
             except ValueError:
                 key = f"name:{normalized.lstrip('@').casefold()}"
-        if after_id < 0 or key in seen:
+        if key in seen:
             return log_and_format_error(
                 "get_messages_after_batch",
                 ValidationError("Checkpoints must have non-negative IDs and unique chats."),
@@ -837,7 +850,7 @@ async def get_messages_after_batch(  # noqa: C901
     results = []
     stopped = False
     for item in checkpoints:
-        chat_id, after = item["chat_id"], int(item["after_id"])
+        chat_id, after = item["chat_id"], item["after_id"]
         row = {
             "chat_id": chat_id,
             "status": "deferred",
