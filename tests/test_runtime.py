@@ -184,6 +184,8 @@ def test_get_exposed_tools_mode_rejects_empty_allowlist():
         ("read-only-read_tool", "read-only-read_tool"),
         ("read-only+send_tool-read_tool", "read-only+send_tool-read_tool"),
         ("read-only+send_tool,write_tool-read_tool,", "read-only+send_tool,write_tool-read_tool"),
+        ("none+send_tool", "none+send_tool"),
+        (" NONE+ read_tool , send_tool , ", "none+read_tool,send_tool"),
     ],
 )
 def test_get_exposed_tools_mode_normalises(value, expected):
@@ -201,13 +203,37 @@ def test_parse_exposed_tools_mode_reads_env(monkeypatch):
 
 @pytest.mark.parametrize(
     "value",
-    ["", "none", "allx", "read-onlyx", "read_only", "readonly-write_tool", "-write_tool"],
+    ["", "allx", "read-onlyx", "read_only", "readonly-write_tool", "-write_tool"],
 )
 def test_get_exposed_tools_mode_rejects_unknown_base(value):
     with pytest.raises(SystemExit) as excinfo:
         runtime._get_exposed_tools_mode(value)
 
-    assert "Expected one of: all, read-only." in str(excinfo.value)
+    assert "Expected one of: all, read-only, none+tool,tool." in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["none", "none-read_tool"])
+def test_get_exposed_tools_mode_rejects_none_without_allowlist(value):
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode(value)
+
+    assert "requires a '+tool,tool' allowlist" in str(excinfo.value)
+
+
+def test_get_exposed_tools_mode_rejects_empty_none_allowlist():
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode("none+")
+
+    assert "at least one tool" in str(excinfo.value)
+
+
+def test_get_exposed_tools_mode_rejects_exclusions_with_none():
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode("none+send_tool-write_tool")
+
+    message = str(excinfo.value)
+    assert "cannot be used with none" in message
+    assert "underscores" in message
 
 
 @pytest.mark.parametrize("value", ["all-", "read-only-", "read-only+send_tool-", "all- , "])
@@ -401,6 +427,39 @@ def test_apply_exposed_tools_exclusions_on_registered_tools(mode):
     assert _tool_names(server) == base_exposed - set(selected.exclusions)
     assert sorted(excluded) == sorted(selected.exclusions)
     assert set(hidden) == before - base_exposed
+
+
+def test_apply_exposed_tools_none_allowlist_exposes_only_named_tools():
+    server = _synthetic_mcp_with_two_writes()
+
+    result = runtime._apply_exposed_tools_mode(server, "none+send_tool")
+
+    assert _tool_names(server) == {"send_tool"}
+    assert sorted(result.hidden) == ["read_tool", "write_tool"]
+    assert result.excluded == []
+
+
+def test_apply_exposed_tools_none_allowlist_rejects_unknown_tool():
+    server = _synthetic_mcp_with_two_writes()
+
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._apply_exposed_tools_mode(server, "none+send_mesage")
+
+    assert "send_mesage" in str(excinfo.value)
+    assert _tool_names(server) == {"read_tool", "write_tool", "send_tool"}
+
+
+def test_apply_exposed_tools_none_allowlist_on_registered_tools():
+    server = _copy_of_registered_tools()
+    before = _tool_names(server)
+
+    hidden, excluded = runtime._apply_exposed_tools_mode(
+        server, "none+search_public_chats,save_draft"
+    )
+
+    assert _tool_names(server) == {"search_public_chats", "save_draft"}
+    assert set(hidden) == before - {"search_public_chats", "save_draft"}
+    assert excluded == []
 
 
 def _synthetic_mcp_with_file_tools():

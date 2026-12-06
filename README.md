@@ -405,6 +405,13 @@ Every other write tool stays unregistered:
 TELEGRAM_EXPOSED_TOOLS=read-only+send_message,reply_to_message,send_file
 ```
 
+To expose **only** a small explicit allowlist of tools (starting from zero tools),
+use `none+` followed by a comma-separated list of tool names:
+
+```env
+TELEGRAM_EXPOSED_TOOLS=none+search_public_chats,save_draft
+```
+
 To hide specific tools instead, append `-` and a comma-separated list to either
 base. It works after a `+` list too:
 
