@@ -274,7 +274,7 @@ def _install_annotation_hook() -> None:
 _install_annotation_hook()
 
 
-_EXPOSED_TOOLS_MODES = {"all", "read-only"}
+_EXPOSED_TOOLS_MODES = {"all", "none", "read-only"}
 _EXPOSED_TOOLS_ALLOW_SEPARATOR = "+"
 _EXPOSED_TOOLS_EXCLUDE_SEPARATOR = "-"
 _EXPOSED_TOOLS_HYPHEN_HINT = (
@@ -351,22 +351,28 @@ def _parse_exposed_tools_mode(value: Optional[str] = None) -> _ExposedToolsMode:
 
     ``read-only`` keeps only tools annotated with ``readOnlyHint=True``.
     ``read-only+send_message,reply_to_message`` keeps those plus the named
-    write tools. A trailing ``-tool,tool`` list hides named tools from either
-    base, e.g. ``all-delete_chat_history``. The default is ``all`` for
-    backward compatibility. Tool names are checked against the registry
-    later, in ``_apply_exposed_tools_mode``.
+    write tools. ``none+search_public_chats,save_draft`` exposes only the
+    named tools (an explicit allowlist with an empty base). A trailing
+    ``-tool,tool`` list hides named tools from ``all`` or ``read-only``, e.g.
+    ``all-delete_chat_history``. The default is ``all`` for backward
+    compatibility. Tool names are checked against the registry later, in
+    ``_apply_exposed_tools_mode``.
     """
     raw_value = os.getenv("TELEGRAM_EXPOSED_TOOLS", "all") if value is None else value
     base_mode, allowlist, exclusions = _split_exposed_tools_value(raw_value.strip().lower())
     invalid = f"Invalid TELEGRAM_EXPOSED_TOOLS '{raw_value}'."
     if base_mode is None:
-        accepted = ", ".join(sorted(_EXPOSED_TOOLS_MODES))
-        raise SystemExit(f"{invalid} Expected one of: {accepted}.")
-    if allowlist is not None and base_mode != "read-only":
+        raise SystemExit(f"{invalid} Expected one of: all, read-only, none+tool,tool.")
+    if allowlist is not None and base_mode not in ("read-only", "none"):
         raise SystemExit(
             f"{invalid} The "
             f"'{_EXPOSED_TOOLS_ALLOW_SEPARATOR}tool,tool' allowlist is only valid "
-            "with read-only."
+            "with read-only or none."
+        )
+    if base_mode == "none" and allowlist is None:
+        raise SystemExit(
+            f"{invalid} 'none' requires a "
+            f"'{_EXPOSED_TOOLS_ALLOW_SEPARATOR}tool,tool' allowlist."
         )
     if allowlist is not None and not allowlist:
         raise SystemExit(
@@ -374,6 +380,12 @@ def _parse_exposed_tools_mode(value: Optional[str] = None) -> _ExposedToolsMode:
             f"'{_EXPOSED_TOOLS_ALLOW_SEPARATOR}' allowlist must name at least one tool."
         )
     if exclusions is not None:
+        if base_mode == "none":
+            hint = _EXPOSED_TOOLS_HYPHEN_HINT if allowlist else ""
+            raise SystemExit(
+                f"{invalid} The '{_EXPOSED_TOOLS_EXCLUDE_SEPARATOR}' exclusion list "
+                f"cannot be used with none.{hint}"
+            )
         _validate_exposed_tools_exclusions(invalid, allowlist or [], exclusions)
     return _ExposedToolsMode(base_mode, allowlist or [], exclusions or [])
 
@@ -438,6 +450,8 @@ def _apply_exposed_tools_mode(
     def base_exposes(tool) -> bool:
         if selected.base == "all" or tool.name in allowed:
             return True
+        if selected.base == "none":
+            return False
         return bool(getattr(getattr(tool, "annotations", None), "readOnlyHint", False))
 
     already_hidden = sorted(
