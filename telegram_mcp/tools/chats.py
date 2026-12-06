@@ -176,9 +176,12 @@ async def get_chats(  # noqa: C901
     """
     Get a paginated list of chats.
     Set include_last_message=true to add a text-free dialog snapshot containing
-    message id, UTC date, and out when available. It is not a history cursor.
-    Metadata is sourced from the dialog snapshot; restricted forums use the
-    allowed-topic tops and omit metadata if that query cannot be resolved.
+    message id, UTC date, and out when available. This mutable per-chat snapshot
+    ID may seed a caller-owned history checkpoint (for example, as after_id in
+    get_messages_after_batch); it is not durable or globally ordered. Dialog
+    snapshots can change between calls and do not guarantee replay of edits or
+    deletions. Restricted forums use allowed-topic tops and omit metadata if
+    that query cannot be resolved.
     Args:
         page: Page number (1-indexed).
         page_size: Number of chats per page.
