@@ -704,10 +704,15 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
         if rich_text:
             raw = sanitize_user_content(rich_text)
             parts.append("rich")
+    voice_info = transcription.voice_attachment_info(msg, chat_id)
     if raw:
         safe_text = raw.replace("\n", "\\n")
+        # A captioned video note keeps its caption as the text, but the duration is
+        # still part of what the message is: drop it and the line hides that the
+        # "text" came with a nine-second recording.
+        if voice_info is not None and voice_info["duration"] is not None:
+            parts.append(f"voice {transcription.format_duration(voice_info['duration'])}")
     else:
-        voice_info = transcription.voice_attachment_info(msg, chat_id)
         safe_text = transcription.render_voice_text(voice_info) if voice_info else "[empty]"
     return " | ".join(parts) + f" | Message: {safe_text}"
 
