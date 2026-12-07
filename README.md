@@ -13,6 +13,17 @@ Connect an MCP client to your Telegram account through Telethon. Search conversa
 
 [Quick start](#quick-start) · [Transports](#transports) · [Configuration](#configuration) · [Tools and workflows](#tools-and-workflows) · [Development](#development)
 
+<details>
+<summary>MCP in Action (3 screenshots)</summary>
+
+![Using Telegram MCP in Claude](screenshots/1.png)
+
+![Asking Claude to analyze chat history and send a reply](screenshots/2.png)
+
+![Confirmation that the Telegram message was sent](screenshots/3.png)
+
+</details>
+
 ## Quick start
 
 Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install from this repository. The `telegram-mcp` package on PyPI belongs to a different project.
@@ -92,3 +103,11 @@ The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every r
 Run `uv run pytest` for the test suite. Build the searchable tool reference from the registered tools with `uv run --locked --no-dev --group docs python scripts/build_docs.py`.
 
 [Tool implementations](telegram_mcp/tools/) · [Release history](https://github.com/chigwell/telegram-mcp/releases) · [Apache 2.0 license](LICENSE) · [Vendored Floodgate license](telegram_mcp/floodgate/rate_limiter.py)
+
+## Star History
+
+[![Star History Chart](https://star-history.dera.page/svg?repos=chigwell/telegram-mcp&type=Date)](https://star-history.dera.page/#chigwell/telegram-mcp&Date)
+
+## Contributors
+
+[![Telegram MCP contributors](https://contrib.rocks/image?repo=chigwell/telegram-mcp)](https://github.com/chigwell/telegram-mcp/graphs/contributors)
