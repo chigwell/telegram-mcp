@@ -67,3 +67,30 @@ def test_a_reply_quote_keeps_the_whole_quoted_body():
     msg._sender = SimpleNamespace(first_name="Ann", last_name=None, username=None)
     quote = messages.message_to_dict(msg)["reply_quote"]
     assert quote["text"] == BODY
+
+
+def test_a_poll_keeps_the_whole_question_and_answers():
+    poll = types.MessageMediaPoll(
+        poll=types.Poll(
+            id=1,
+            question=types.TextWithEntities(text=BODY, entities=[]),
+            answers=[
+                types.PollAnswer(
+                    text=types.TextWithEntities(text=BODY, entities=[]), option=b"0"
+                )
+            ],
+            closed=False,
+            public_voters=False,
+            multiple_choice=False,
+            quiz=False,
+            hash=0,
+        ),
+        results=types.PollResults(results=[]),
+    )
+    msg = types.Message(
+        id=3, peer_id=types.PeerUser(42), date=DATE, message="", media=poll
+    )
+    msg._sender = SimpleNamespace(first_name="Ann", last_name=None, username=None)
+    record = messages.message_to_dict(msg)["poll"]
+    assert record["question"] == BODY
+    assert record["answers"][0] == BODY

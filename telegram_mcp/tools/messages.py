@@ -510,8 +510,13 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
     poll = getattr(msg, "poll", None)
     if poll is not None and getattr(poll, "poll", None) is not None:
         d["poll"] = {
-            "question": sanitize_user_content(poll.poll.question.text),
-            "answers": [sanitize_user_content(a.text.text) for a in poll.poll.answers],
+            "question": sanitize_user_content(
+                poll.poll.question.text, max_length=MESSAGE_BODY_MAX_LENGTH
+            ),
+            "answers": [
+                sanitize_user_content(a.text.text, max_length=MESSAGE_BODY_MAX_LENGTH)
+                for a in poll.poll.answers
+            ],
         }
 
     if not text:
@@ -4452,7 +4457,10 @@ async def get_drafts(account: Optional[str] = None) -> str:
 
                     draft_data = {
                         "peer_id": peer_id,
-                        "message": sanitize_user_content(getattr(draft, "message", "")),
+                        "message": sanitize_user_content(
+                            getattr(draft, "message", ""),
+                            max_length=MESSAGE_BODY_MAX_LENGTH,
+                        ),
                         **get_custom_emoji_metadata(draft),
                         **get_link_metadata(draft),
                         "date": (
