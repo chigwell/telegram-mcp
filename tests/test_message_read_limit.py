@@ -60,9 +60,7 @@ def test_a_reply_quote_keeps_the_whole_quoted_body():
         peer_id=types.PeerUser(42),
         date=DATE,
         message="see above",
-        reply_to=types.MessageReplyHeader(
-            reply_to_msg_id=1, quote=True, quote_text=BODY
-        ),
+        reply_to=types.MessageReplyHeader(reply_to_msg_id=1, quote=True, quote_text=BODY),
     )
     msg._sender = SimpleNamespace(first_name="Ann", last_name=None, username=None)
     quote = messages.message_to_dict(msg)["reply_quote"]
@@ -75,9 +73,7 @@ def test_a_poll_keeps_the_whole_question_and_answers():
             id=1,
             question=types.TextWithEntities(text=BODY, entities=[]),
             answers=[
-                types.PollAnswer(
-                    text=types.TextWithEntities(text=BODY, entities=[]), option=b"0"
-                )
+                types.PollAnswer(text=types.TextWithEntities(text=BODY, entities=[]), option=b"0")
             ],
             closed=False,
             public_voters=False,
@@ -87,9 +83,7 @@ def test_a_poll_keeps_the_whole_question_and_answers():
         ),
         results=types.PollResults(results=[]),
     )
-    msg = types.Message(
-        id=3, peer_id=types.PeerUser(42), date=DATE, message="", media=poll
-    )
+    msg = types.Message(id=3, peer_id=types.PeerUser(42), date=DATE, message="", media=poll)
     msg._sender = SimpleNamespace(first_name="Ann", last_name=None, username=None)
     record = messages.message_to_dict(msg)["poll"]
     assert record["question"] == BODY

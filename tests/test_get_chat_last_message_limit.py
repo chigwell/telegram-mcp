@@ -55,6 +55,7 @@ async def test_get_chat_last_message_keeps_the_whole_body(monkeypatch):
     monkeypatch.setattr(chats, "is_chat_allowed", lambda cid, e: True)
 
     import json
+
     data = json.loads(await chats.get_chat(chat_id=42, account=None))
     record = data.get("metadata") or data
     assert record["last_message"]["text"] == BODY
