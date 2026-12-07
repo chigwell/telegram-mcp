@@ -172,6 +172,17 @@ class TestSanitizeDict:
         assert result["blob"] == "[31mRED"
         assert result["nested"]["b"] == "café"
 
+    def test_tuples_are_walked_like_lists(self):
+        """A tuple serializes to a JSON array, so its strings must not escape."""
+        data = {"parts": ("a\x00b", "hello\u200bworld")}
+        result = sanitize_dict(data)
+        assert result["parts"] == ["ab", "helloworld"]
+
+    def test_nested_tuple_inside_a_list(self):
+        data = [{"pair": ("x\x00y",)}]
+        result = sanitize_dict(data)
+        assert result[0]["pair"] == ["xy"]
+
 
 class TestFormatToolResult:
     def test_empty_results(self):
