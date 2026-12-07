@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from telethon.tl import types
 
+from telegram_mcp import transcription
 from telegram_mcp.tools import messages
 
 DATE = datetime(2026, 12, 7, tzinfo=timezone.utc)
@@ -55,3 +56,14 @@ def test_a_text_message_has_no_duration():
     msg = types.Message(id=8, peer_id=types.PeerUser(42), date=DATE, message="hello")
     msg._sender = SimpleNamespace(first_name="Ann", last_name=None, username=None)
     assert "duration" not in messages.message_to_dict(msg)
+
+
+def test_a_captioned_note_does_not_open_the_transcript_cache(monkeypatch):
+    """The caption path must stay free: no SQLite connection per listed message."""
+
+    def boom(*args, **kwargs):
+        raise AssertionError("caption path opened the transcript cache")
+
+    monkeypatch.setattr(transcription, "get_cached_transcript", boom)
+    record = messages.message_to_dict(_video_note("look at this"), chat_id=42)
+    assert record["duration"] == 9
