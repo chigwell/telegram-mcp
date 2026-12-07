@@ -2346,9 +2346,7 @@ async def _forward_with_options(
         if isinstance(update, types.UpdateMessageID)
     }
     return [
-        returned_ids[random_id]
-        for random_id in request.random_id
-        if random_id in returned_ids
+        returned_ids[random_id] for random_id in request.random_id if random_id in returned_ids
     ]
 
 
@@ -2424,8 +2422,7 @@ async def forward_messages(
         # inside the same request.
         ids = list(message_ids)
         batches = [
-            ids[i:i + FORWARD_MESSAGES_CHUNK]
-            for i in range(0, len(ids), FORWARD_MESSAGES_CHUNK)
+            ids[i : i + FORWARD_MESSAGES_CHUNK] for i in range(0, len(ids), FORWARD_MESSAGES_CHUNK)
         ]
 
         if topic_id is not None or send_as is not None or drop_author:
@@ -2434,8 +2431,14 @@ async def forward_messages(
             for batch in batches:
                 destination_ids.extend(
                     await _forward_with_options(
-                        cl, from_entity, to_entity, batch, silent=silent,
-                        topic_id=topic_id, send_as=sender, drop_author=drop_author,
+                        cl,
+                        from_entity,
+                        to_entity,
+                        batch,
+                        silent=silent,
+                        topic_id=topic_id,
+                        send_as=sender,
+                        drop_author=drop_author,
                     )
                 )
             topic_note = f" (topic {topic_id})" if topic_id is not None else ""

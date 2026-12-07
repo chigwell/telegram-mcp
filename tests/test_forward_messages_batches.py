@@ -55,9 +55,7 @@ def client(monkeypatch):
 async def test_more_than_one_hundred_ids_are_forwarded_in_batches(client):
     ids = list(range(1, 151))
 
-    result = await messages.forward_messages(
-        from_chat_id=42, message_ids=ids, to_chat_id=43
-    )
+    result = await messages.forward_messages(from_chat_id=42, message_ids=ids, to_chat_id=43)
 
     assert result == "150 messages forwarded from 42 to 43."
     assert [len(b) for b in client.batches] == [100, 50]
@@ -87,9 +85,7 @@ async def test_a_topic_forward_batches_the_explicit_request(client):
 
 @pytest.mark.asyncio
 async def test_a_single_id_still_goes_through(client):
-    result = await messages.forward_messages(
-        from_chat_id=42, message_ids=[7], to_chat_id=43
-    )
+    result = await messages.forward_messages(from_chat_id=42, message_ids=[7], to_chat_id=43)
 
     assert result == "1 messages forwarded from 42 to 43."
     assert client.batches == [[7]]
