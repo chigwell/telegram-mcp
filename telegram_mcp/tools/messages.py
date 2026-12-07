@@ -2087,7 +2087,9 @@ async def get_message_context(
                 try:
                     replied_msg = await cl.get_messages(chat, ids=replied_id)
                     if replied_msg and in_allowed_topics(replied_msg, allowed_topics):
-                        record["replied_message"] = message_to_dict(replied_msg, numeric_chat_id)
+                        record["replied_message"] = message_to_dict(
+                            replied_msg, numeric_chat_id, forum
+                        )
                 except Exception:
                     record["replied_message"] = None
 
