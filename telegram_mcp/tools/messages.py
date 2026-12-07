@@ -2522,11 +2522,9 @@ async def _ids_outside_chat(cl, entity, message_ids: List[int]) -> List[int]:
     # GetMessagesRequest is capped at 100 IDs per request as well, so the ownership
     # check has to walk the same batches the delete does.
     for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
-        chunk = message_ids[start:start + DELETE_MESSAGES_CHUNK]
+        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
         found = await cl.get_messages(entity, ids=list(chunk))
-        outside.extend(
-            message_id for message_id, msg in zip(chunk, found) if msg is None
-        )
+        outside.extend(message_id for message_id, msg in zip(chunk, found) if msg is None)
     return outside
 
 
@@ -2652,15 +2650,11 @@ async def _delete_messages_in_batches(cl, entity, message_ids, revoke) -> int:
     """Delete in the 100-ID batches Telegram accepts; return the affected count."""
     pts_count = 0
     for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
-        chunk = message_ids[start:start + DELETE_MESSAGES_CHUNK]
+        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
         if isinstance(entity, Channel):
-            result = await cl(
-                functions.channels.DeleteMessagesRequest(channel=entity, id=chunk)
-            )
+            result = await cl(functions.channels.DeleteMessagesRequest(channel=entity, id=chunk))
         else:
-            result = await cl(
-                functions.messages.DeleteMessagesRequest(id=chunk, revoke=revoke)
-            )
+            result = await cl(functions.messages.DeleteMessagesRequest(id=chunk, revoke=revoke))
         pts_count += getattr(result, "pts_count", 0)
     return pts_count
 
@@ -2710,9 +2704,7 @@ async def delete_messages_bulk(
                 f"Message(s) {', '.join(map(str, outside))} are not in chat {chat_id}; "
                 "nothing was deleted."
             )
-        pts_count = await _delete_messages_in_batches(
-            cl, entity, message_ids, revoke
-        )
+        pts_count = await _delete_messages_in_batches(cl, entity, message_ids, revoke)
         record_audit_event(
             tool="delete_messages_bulk",
             chat_id=chat_id,

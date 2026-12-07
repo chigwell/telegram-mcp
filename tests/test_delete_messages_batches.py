@@ -54,15 +54,14 @@ def channel_client(monkeypatch):
 async def test_more_than_one_hundred_ids_are_sent_in_batches(channel_client):
     ids = list(range(1, 151))
 
-    result = await messages.delete_messages_bulk(
-        chat_id=-1001555000000, message_ids=ids
-    )
+    result = await messages.delete_messages_bulk(chat_id=-1001555000000, message_ids=ids)
 
     assert result == "Deleted 150 of 150 messages from chat -1001555000000."
     sizes = [len(r.id) for r in channel_client.requests]
     assert sizes == [100, 50]
-    assert all(isinstance(r, functions.channels.DeleteMessagesRequest)
-               for r in channel_client.requests)
+    assert all(
+        isinstance(r, functions.channels.DeleteMessagesRequest) for r in channel_client.requests
+    )
 
 
 @pytest.mark.asyncio
