@@ -31,6 +31,7 @@ import importlib.util
 import io
 import os
 import sqlite3
+import warnings
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -936,6 +937,23 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
 # Render helper shared by message_to_dict / format_message_line / list_messages
 # ---------------------------------------------------------------------------
 
+_CACHE_WARNED = False
+
+
+def _warn_cache_unavailable(exc: Exception) -> None:
+    """One warning per process: a read-only cache fails on every voice message."""
+    global _CACHE_WARNED
+    if _CACHE_WARNED:
+        return
+    _CACHE_WARNED = True
+    warnings.warn(
+        "transcript cache is not usable "
+        f"({exc}); listings continue without cached transcripts. Set "
+        "TELEGRAM_TRANSCRIPT_CACHE_DIR to a writable path to keep them.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
 
 def voice_attachment_info(msg, chat_id: Optional[int]) -> Optional[dict]:
     """None for non-voice-like messages. Otherwise:
@@ -960,7 +978,14 @@ def voice_attachment_info(msg, chat_id: Optional[int]) -> Optional[dict]:
     }
     if chat_id is None or transcribe_mode() == "off":
         return info
-    cached = get_cached_transcript(chat_id, msg.id)
+    try:
+        cached = get_cached_transcript(chat_id, msg.id)
+    except (OSError, sqlite3.Error) as exc:
+        # A read-only container or an unwritable HOME makes the cache unusable.
+        # The transcript is optional metadata: losing it must not fail the whole
+        # listing that happened to include a voice message (#402).
+        _warn_cache_unavailable(exc)
+        cached = None
     if cached is not None:
         info["transcript"] = cached["text"]
         info["transcript_source"] = cached["source"]
