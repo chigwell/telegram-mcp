@@ -69,9 +69,7 @@ async def test_the_replied_message_keeps_its_topic(client):
     client.get_messages.side_effect = [[], target, [], replied]
 
     results = json.loads(
-        await messages.get_message_context(
-            chat_id=MARKED_CHANNEL_ID, message_id=1, account="test"
-        )
+        await messages.get_message_context(chat_id=MARKED_CHANNEL_ID, message_id=1, account="test")
     )["results"]
 
     record = results[0]
