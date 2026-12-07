@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&height=200&section=header&text=Telegram%20MCP%20Server&fontSize=50&fontAlignY=35&animation=fadeIn&fontColor=FFFFFF&descAlignY=55&descAlign=62" alt="Telegram MCP Server" width="100%" />
+</div>
+
 # Telegram MCP
 
 Connect an MCP client to your Telegram account through Telethon. Search conversations, draft or send replies, inspect media, and manage chats, contacts, and folders.
