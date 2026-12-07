@@ -420,12 +420,21 @@ def is_transcribable(msg) -> bool:
 
 
 def voice_duration(msg) -> Optional[int]:
-    """Seconds, from the already-fetched message - no extra API call."""
+    """Seconds, from the already-fetched message - no extra API call.
+
+    Any non-numeric value counts as unknown: a malformed duration must not fail
+    the listing that happens to contain the message.
+    """
     f = getattr(msg, "file", None)
     if f is None:
         return None
     d = getattr(f, "duration", None)
-    return int(d) if d is not None else None
+    if d is None:
+        return None
+    try:
+        return int(d)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def format_duration(seconds: Optional[int]) -> str:
