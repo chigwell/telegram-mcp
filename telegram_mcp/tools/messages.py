@@ -509,17 +509,19 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
             "answers": [sanitize_user_content(a.text.text) for a in poll.poll.answers],
         }
 
-    if not text:
-        voice_info = transcription.voice_attachment_info(msg, chat_id)
-        if voice_info is not None:
-            if voice_info["duration"] is not None:
-                d["duration"] = voice_info["duration"]
-            if voice_info["transcript_status"] == "ready":
-                d["transcript"] = voice_info["transcript"]
-                d["transcript_source"] = voice_info["transcript_source"]
-                d["transcript_note"] = "Machine transcript, not a verbatim quote."
-            elif voice_info["transcript_status"] == "pending":
-                d["transcript_status"] = "pending"
+    # A video note can carry a caption, so the voice snapshot cannot depend on the
+    # text being empty: the duration is already on the message and was lost for
+    # every captioned note. Transcript fields stay out of a text-bearing record.
+    voice_info = transcription.voice_attachment_info(msg, chat_id)
+    if voice_info is not None and voice_info["duration"] is not None:
+        d["duration"] = voice_info["duration"]
+    if not text and voice_info is not None:
+        if voice_info["transcript_status"] == "ready":
+            d["transcript"] = voice_info["transcript"]
+            d["transcript_source"] = voice_info["transcript_source"]
+            d["transcript_note"] = "Machine transcript, not a verbatim quote."
+        elif voice_info["transcript_status"] == "pending":
+            d["transcript_status"] = "pending"
 
     grouped_id = getattr(msg, "grouped_id", None)
     if grouped_id:
