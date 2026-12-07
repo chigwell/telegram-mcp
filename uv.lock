@@ -2819,7 +2819,7 @@ wheels = [
 
 [[package]]
 name = "telegram-mcp"
-version = "3.3.69"
+version = "3.3.70"
 source = { editable = "." }
 dependencies = [
     { name = "dotenv" },
