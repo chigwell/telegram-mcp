@@ -32,6 +32,7 @@ dependencies = [
     "python-json-logger>=3.3.0",
     "qrcode>=8.2",
     "telethon>=1.45.0",
+    "typing-extensions>=4.14.1",
 ]
 
 [project.optional-dependencies]

@@ -1020,6 +1020,23 @@ def _floodgate_defer(tool_name: str, account: Optional[str]) -> Optional[tuple[f
         return None
 
 
+def try_floodgate_budget_admission(account: Optional[str], category: str) -> Optional[float]:
+    """Reserve one local RPC budget slot without repeating breaker admission.
+
+    Multi-RPC tools use this immediately before each underlying request; the
+    outer tool wrapper remains responsible for the logical call's breaker and
+    settlement lifecycle. Like ordinary floodgate checks, failures fail open.
+    """
+    if not _get_floodgate_enabled():
+        return None
+    try:
+        gate, _ = _floodgate()
+        return gate.try_acquire(canonical_account_label(account), category)
+    except Exception:
+        logger.warning("Floodgate RPC budget check failed; letting the request through.")
+        return None
+
+
 def _floodgate_rate_limited_message(tool_name: str, retry_after: float) -> str:
     """Rate-limit string in the exact shape the FloodWait branch of
     log_and_format_error uses — it is the instruction agents already honor."""
