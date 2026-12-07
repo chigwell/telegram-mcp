@@ -207,9 +207,7 @@ async def _allowed_topic_top(cl, entity, allowed_topics):
     except FloodWaitError:
         raise
     except Exception:
-        logger.warning(
-            "Could not resolve allowed-topic last-message snapshot; omitting metadata."
-        )
+        logger.warning("Could not resolve allowed-topic last-message snapshot; omitting metadata.")
         return None
 
 
@@ -296,9 +294,7 @@ async def get_chats(  # noqa: C901
                 "title": sanitize_name(title),
             }
             if include_last_message:
-                snapshot = await _dialog_last_message(
-                    cl, entity, dialog, allowed_top_cache
-                )
+                snapshot = await _dialog_last_message(cl, entity, dialog, allowed_top_cache)
                 if snapshot is not None:
                     record["last_message"] = snapshot
             records.append(record)
@@ -998,9 +994,7 @@ async def list_chats(
                 record["about"] = sanitize_user_content(about_text, max_length=200)
 
             if include_last_message:
-                snapshot = await _dialog_last_message(
-                    cl, entity, dialog, allowed_top_cache
-                )
+                snapshot = await _dialog_last_message(cl, entity, dialog, allowed_top_cache)
                 if snapshot is not None:
                     record["last_message"] = snapshot
 
