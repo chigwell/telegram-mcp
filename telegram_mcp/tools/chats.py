@@ -9,6 +9,7 @@ from telethon.errors import BotMethodInvalidError, FloodWaitError
 from telethon.tl.tlobject import TLObject, TLRequest
 
 from telegram_mcp.runtime import *
+from sanitize import MESSAGE_BODY_MAX_LENGTH
 from telegram_mcp.tools.messages import (
     in_allowed_topics,
     message_topic_id,
@@ -1107,7 +1108,9 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
                 record["last_message"] = {
                     "sender": sender_name,
                     "date": last_msg.date,
-                    "text": sanitize_user_content(last_msg.message),
+                    "text": sanitize_user_content(
+                        last_msg.message, max_length=MESSAGE_BODY_MAX_LENGTH
+                    ),
                     **get_link_metadata(last_msg),
                 }
         except Exception:

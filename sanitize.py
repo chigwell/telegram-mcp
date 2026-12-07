@@ -21,6 +21,11 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+# Message bodies are read back by tools that already bound the result size, so
+# the generic 4 KiB limit only cut long posts and hid the end of the message (#452).
+# Keep it in one place so every read path agrees.
+MESSAGE_BODY_MAX_LENGTH = 16384
+
 # Zero-width and invisible Unicode characters that can be used to hide content
 _INVISIBLE_CHARS = re.compile(
     "["

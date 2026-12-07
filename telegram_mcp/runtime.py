@@ -82,7 +82,13 @@ from telegram_mcp.singleton import try_lock_exclusive
 
 from functools import wraps
 import telethon.errors.rpcerrorlist
-from sanitize import sanitize_user_content, sanitize_name, sanitize_dict, format_tool_result
+from sanitize import (
+    MESSAGE_BODY_MAX_LENGTH,
+    sanitize_user_content,
+    sanitize_name,
+    sanitize_dict,
+    format_tool_result,
+)
 from telegram_mcp.client_identity import client_identity_kwargs
 
 
@@ -3038,7 +3044,7 @@ def format_message(message) -> Dict[str, Any]:
     result = {
         "id": message.id,
         "date": message.date.isoformat(),
-        "text": sanitize_user_content(message.message),
+        "text": sanitize_user_content(message.message, max_length=MESSAGE_BODY_MAX_LENGTH),
     }
 
     if message.from_id:
