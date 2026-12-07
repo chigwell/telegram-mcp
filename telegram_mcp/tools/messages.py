@@ -2534,8 +2534,14 @@ async def _ids_outside_chat(cl, entity, message_ids: List[int]) -> List[int]:
     """
     if isinstance(entity, Channel):
         return []
-    found = await cl.get_messages(entity, ids=list(message_ids))
-    return [message_id for message_id, msg in zip(message_ids, found) if msg is None]
+    outside = []
+    # GetMessagesRequest is capped at 100 IDs per request as well, so the ownership
+    # check has to walk the same batches the delete does.
+    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
+        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
+        found = await cl.get_messages(entity, ids=list(chunk))
+        outside.extend(message_id for message_id, msg in zip(chunk, found) if msg is None)
+    return outside
 
 
 @mcp.tool(
@@ -2656,6 +2662,19 @@ async def delete_chat_history(
         )
 
 
+async def _delete_messages_in_batches(cl, entity, message_ids, revoke) -> int:
+    """Delete in the 100-ID batches Telegram accepts; return the affected count."""
+    pts_count = 0
+    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
+        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
+        if isinstance(entity, Channel):
+            result = await cl(functions.channels.DeleteMessagesRequest(channel=entity, id=chunk))
+        else:
+            result = await cl(functions.messages.DeleteMessagesRequest(id=chunk, revoke=revoke))
+        pts_count += getattr(result, "pts_count", 0)
+    return pts_count
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Delete Messages Bulk",
@@ -2675,7 +2694,8 @@ async def delete_messages_bulk(
 ) -> str:
     """
     Delete multiple messages in a single call. If any ID is not a message of chat_id,
-    nothing is deleted.
+    nothing is deleted. Lists longer than 100 IDs are sent in batches, the limit
+    Telegram accepts per request.
 
     Args:
         chat_id: Chat ID or username.
@@ -2700,15 +2720,7 @@ async def delete_messages_bulk(
                 f"Message(s) {', '.join(map(str, outside))} are not in chat {chat_id}; "
                 "nothing was deleted."
             )
-        if isinstance(entity, Channel):
-            result = await cl(
-                functions.channels.DeleteMessagesRequest(channel=entity, id=message_ids)
-            )
-        else:
-            result = await cl(
-                functions.messages.DeleteMessagesRequest(id=message_ids, revoke=revoke)
-            )
-        pts_count = getattr(result, "pts_count", 0)
+        pts_count = await _delete_messages_in_batches(cl, entity, message_ids, revoke)
         record_audit_event(
             tool="delete_messages_bulk",
             chat_id=chat_id,
@@ -3775,6 +3787,10 @@ async def get_pinned_messages(chat_id: Union[int, str], account: Optional[str] =
 
 
 CALLS_MAX_LIMIT = 500
+
+# Telegram accepts at most 100 message IDs per delete request; official clients split
+# longer lists into batches. A single request with more is rejected by the server.
+DELETE_MESSAGES_CHUNK = 100
 
 
 def _utc_day(value: str, name: str) -> datetime:
