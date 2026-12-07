@@ -509,7 +509,16 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
             "answers": [sanitize_user_content(a.text.text) for a in poll.poll.answers],
         }
 
-    if not text:
+    # A video note can carry a caption, so the voice snapshot cannot depend on the
+    # text being empty: the duration is already on the message and was lost for
+    # every captioned note. When there is text only the duration is added, read
+    # off the message itself - opening the transcript cache for a record that
+    # already carries a caption would cost one connection per listed message.
+    if text:
+        duration = transcription.voice_duration(msg)
+        if duration is not None:
+            d["duration"] = duration
+    else:
         voice_info = transcription.voice_attachment_info(msg, chat_id)
         if voice_info is not None:
             if voice_info["duration"] is not None:
