@@ -5,6 +5,7 @@ import math
 
 from telegram_mcp.runtime import *
 from telegram_mcp import transcription
+from sanitize import MESSAGE_BODY_MAX_LENGTH
 from telegram_mcp.keyboards import CALLBACK_KINDS, keyboard_of
 from telegram_mcp.audit import record_audit_event
 from pydantic import StrictInt
@@ -465,14 +466,18 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
     if getattr(msg, "out", False):
         d["out"] = True
 
-    text = sanitize_user_content(msg.message) if getattr(msg, "message", None) else ""
+    text = (
+        sanitize_user_content(msg.message, max_length=MESSAGE_BODY_MAX_LENGTH)
+        if getattr(msg, "message", None)
+        else ""
+    )
     rich = False
     if not text:
         # Block-format posts leave .message empty and keep the words in
         # .rich_message; without this the whole post reads back as "[empty]".
         rich_text = rich_message_text(msg)
         if rich_text:
-            text = sanitize_user_content(rich_text)
+            text = sanitize_user_content(rich_text, max_length=MESSAGE_BODY_MAX_LENGTH)
             rich = True
     if text:
         d["text"] = text
@@ -698,11 +703,15 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
     if links_part:
         parts.append(links_part)
 
-    raw = sanitize_user_content(msg.message) if getattr(msg, "message", None) else ""
+    raw = (
+        sanitize_user_content(msg.message, max_length=MESSAGE_BODY_MAX_LENGTH)
+        if getattr(msg, "message", None)
+        else ""
+    )
     if not raw:
         rich_text = rich_message_text(msg)
         if rich_text:
-            raw = sanitize_user_content(rich_text)
+            raw = sanitize_user_content(rich_text, max_length=MESSAGE_BODY_MAX_LENGTH)
             parts.append("rich")
     if raw:
         safe_text = raw.replace("\n", "\\n")
@@ -3722,7 +3731,7 @@ async def get_pinned_messages(chat_id: Union[int, str], account: Optional[str] =
                 "id": msg.id,
                 "sender": get_sender_info(msg),
                 "date": msg.date,
-                "text": sanitize_user_content(msg.message),
+                "text": sanitize_user_content(msg.message, max_length=MESSAGE_BODY_MAX_LENGTH),
                 **get_custom_emoji_metadata(msg),
                 **get_link_metadata(msg),
             }
