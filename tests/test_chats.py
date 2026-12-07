@@ -362,7 +362,7 @@ async def test_get_chats_topic_lookup_floodwait_reaches_formatter_and_flood_repo
     monkeypatch.setattr(
         runtime,
         "_floodgate_report_flood",
-        lambda name, seconds: reported.append((name, seconds)),
+        lambda name, seconds, error=None: reported.append((name, seconds)),
     )
     result = await chats.get_chats(include_last_message=True)
     assert result.startswith("Rate limit exceeded (FloodWait)")

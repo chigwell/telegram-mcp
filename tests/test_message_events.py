@@ -810,7 +810,7 @@ async def test_batch_floodwait_formats_under_batch_name_reports_and_stops(client
     monkeypatch.setattr(
         runtime,
         "_floodgate_report_flood",
-        lambda name, seconds: (
+        lambda name, seconds, error=None: (
             reported.append((name, seconds)),
             runtime._FLOOD_SEEN.set(True),
         ),
@@ -897,8 +897,7 @@ def test_batch_mcp_schema_declares_checkpoint_item_fields():
     assert item["$ref"] == "#/$defs/MessageCheckpoint"
     item_schema = schema["$defs"]["MessageCheckpoint"]
     assert {
-        alternative["type"]
-        for alternative in item_schema["properties"]["chat_id"]["anyOf"]
+        alternative["type"] for alternative in item_schema["properties"]["chat_id"]["anyOf"]
     } == {"integer", "string"}
     assert item_schema["properties"]["after_id"]["type"] == "integer"
     assert set(item_schema["required"]) == {"chat_id", "after_id"}
