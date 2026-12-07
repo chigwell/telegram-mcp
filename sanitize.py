@@ -152,11 +152,13 @@ def sanitize_dict(data: Any) -> Any:
     Use this for raw Telegram API responses (e.g. to_dict()) where
     user-controlled content can appear at any nesting depth. Bytes are
     decoded (UTF-8, replacing errors) and sanitized as text, matching how
-    they are later serialized to JSON.
+    they are later serialized to JSON. Tuples are walked too and come back as
+    lists: they serialize to JSON arrays, so leaving them untouched would let a
+    nested string skip sanitization entirely.
     """
     if isinstance(data, dict):
         return {k: sanitize_dict(v) for k, v in data.items()}
-    if isinstance(data, list):
+    if isinstance(data, (list, tuple)):
         return [sanitize_dict(item) for item in data]
     if isinstance(data, bytes):
         # Decode at the sanitization point: _json_default only decodes at
