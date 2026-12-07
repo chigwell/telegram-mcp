@@ -20,6 +20,10 @@ MESSAGE_NOT_MODIFIED = (
     "Message {message_id} not modified: the new text is the same as the current one."
 )
 
+# Telegram accepts at most 100 message IDs in one forward request; official clients
+# split longer lists into batches. A single request with more is rejected.
+FORWARD_MESSAGES_CHUNK = 100
+
 SEND_AS_SELF_LABEL = "your own account"
 SEND_AS_UNSUPPORTED_CHAT = (
     "Chat {chat_id} has no send-as choice: Telegram offers it only in supergroups. "
@@ -2331,6 +2335,37 @@ async def forward_message(
         )
 
 
+async def _forward_in_batches(cl, from_entity, to_entity, batches, silent):
+    """Forward each batch through Telethon's own helper."""
+    for batch in batches:
+        await cl.forward_messages(to_entity, batch, from_entity, silent=silent)
+
+
+async def _forward_with_options(
+    cl, from_entity, to_entity, batch, *, silent, topic_id, send_as, drop_author
+):
+    """One ForwardMessagesRequest with topic/sender/author options; returns new IDs."""
+    request = functions.messages.ForwardMessagesRequest(
+        from_peer=from_entity,
+        id=batch,
+        to_peer=to_entity,
+        top_msg_id=topic_id,
+        send_as=send_as,
+        drop_author=drop_author,
+        silent=silent,
+    )
+    result = await cl(request)
+    # Correlate only this request's random IDs, as forward_message does.
+    returned_ids = {
+        update.random_id: update.id
+        for update in getattr(result, "updates", None) or []
+        if isinstance(update, types.UpdateMessageID)
+    }
+    return [
+        returned_ids[random_id] for random_id in request.random_id if random_id in returned_ids
+    ]
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Forward Messages (batch)", openWorldHint=True, destructiveHint=True
@@ -2397,37 +2432,39 @@ async def forward_messages(
         if is_chat_blocked(from_chat_id, from_entity):
             raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
         to_entity = await resolve_entity(to_chat_id, cl)
+
+        # ForwardMessagesRequest takes at most 100 ids, so a longer batch is sent as
+        # consecutive requests in the caller's order; siblings of one album stay
+        # inside the same request.
+        ids = list(message_ids)
+        batches = [
+            ids[i : i + FORWARD_MESSAGES_CHUNK] for i in range(0, len(ids), FORWARD_MESSAGES_CHUNK)
+        ]
+
         if topic_id is not None or send_as is not None or drop_author:
             sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
-            request = functions.messages.ForwardMessagesRequest(
-                from_peer=from_entity,
-                id=list(message_ids),
-                to_peer=to_entity,
-                top_msg_id=topic_id,
-                send_as=sender,
-                drop_author=drop_author,
-                silent=silent,
-            )
-            result = await cl(request)
-            # Correlate only this request's random IDs, as forward_message does.
-            returned_ids = {
-                update.random_id: update.id
-                for update in getattr(result, "updates", None) or []
-                if isinstance(update, types.UpdateMessageID)
-            }
-            destination_ids = [
-                returned_ids[random_id]
-                for random_id in request.random_id
-                if random_id in returned_ids
-            ]
+            destination_ids = []
+            for batch in batches:
+                destination_ids.extend(
+                    await _forward_with_options(
+                        cl,
+                        from_entity,
+                        to_entity,
+                        batch,
+                        silent=silent,
+                        topic_id=topic_id,
+                        send_as=sender,
+                        drop_author=drop_author,
+                    )
+                )
             topic_note = f" (topic {topic_id})" if topic_id is not None else ""
             return (
-                f"{len(message_ids)} messages forwarded from {from_chat_id} "
+                f"{len(ids)} messages forwarded from {from_chat_id} "
                 f"to {to_chat_id}{topic_note}. "
                 f"Destination message IDs: {destination_ids or 'not returned by Telegram'}."
             )
-        await cl.forward_messages(to_entity, list(message_ids), from_entity, silent=silent)
-        return f"{len(message_ids)} messages forwarded from " f"{from_chat_id} to {to_chat_id}."
+        await _forward_in_batches(cl, from_entity, to_entity, batches, silent)
+        return f"{len(ids)} messages forwarded from " f"{from_chat_id} to {to_chat_id}."
     except ToolError:
         raise
     except Exception as e:
