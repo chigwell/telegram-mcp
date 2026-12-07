@@ -219,7 +219,7 @@ def get_reply_quote(msg) -> Optional[dict]:
     quote_text = getattr(reply, "quote_text", None)
     if not quote_text:
         return None
-    quote = {"text": sanitize_user_content(quote_text)}
+    quote = {"text": sanitize_user_content(quote_text, max_length=MESSAGE_BODY_MAX_LENGTH)}
     offset = getattr(reply, "quote_offset", None)
     if offset is not None:
         quote["offset"] = offset

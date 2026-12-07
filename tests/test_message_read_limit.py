@@ -52,3 +52,18 @@ def test_message_line_keeps_the_whole_body():
 
 def test_format_message_keeps_the_whole_body():
     assert runtime.format_message(_msg(BODY))["text"] == BODY
+
+
+def test_a_reply_quote_keeps_the_whole_quoted_body():
+    msg = types.Message(
+        id=2,
+        peer_id=types.PeerUser(42),
+        date=DATE,
+        message="see above",
+        reply_to=types.MessageReplyHeader(
+            reply_to_msg_id=1, quote=True, quote_text=BODY
+        ),
+    )
+    msg._sender = SimpleNamespace(first_name="Ann", last_name=None, username=None)
+    quote = messages.message_to_dict(msg)["reply_quote"]
+    assert quote["text"] == BODY
