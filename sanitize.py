@@ -135,12 +135,13 @@ def sanitize_user_content(
 def sanitize_name(text: Optional[str], max_length: int = 256) -> str:
     """Sanitize a display name (username, chat title, sender name).
 
-    Names should be single-line, so newlines are stripped entirely
-    in addition to the standard sanitization.
+    Names should be single-line, so whitespace controls are replaced by a space
+    in addition to the standard sanitization: a tab would otherwise break the
+    " | " field layout of a formatted line.
     """
     result = sanitize_user_content(text, max_length=max_length)
     # Names must be single-line
-    result = result.replace("\n", " ").replace("\r", " ")
+    result = result.replace("\n", " ").replace("\r", " ").replace("\t", " ")
     # Collapse multiple spaces that might result from newline replacement
     result = re.sub(r" {2,}", " ", result).strip()
     return result
