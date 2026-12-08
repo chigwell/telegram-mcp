@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 from mcp.server.fastmcp import Image
 from PIL import Image as PillowImage
+from telethon.errors import rpc_message_to_error
+from telethon.tl import types
 
 from telegram_mcp import runtime, transcription
 from telegram_mcp import video as video_tools
@@ -353,6 +355,33 @@ async def test_view_video_engine_error_keeps_frames_and_hides_details(tool, monk
     assert images
     assert "Speech: transcription failed" in text and "code:" in text
     assert "secret" not in text and "/private/path" not in text
+
+
+@pytest.mark.asyncio
+async def test_view_video_names_a_telegram_engine_error(tool, monkeypatch, transcript_cache_dir):
+    async def _premium(cl):
+        return True
+
+    async def _peer(self, entity):
+        return types.InputPeerEmpty()
+
+    async def _refuse(self, request):
+        rpc_error = types.RpcError(error_code=400, error_message="TRANSCRIPTION_FAILED")
+        raise rpc_message_to_error(rpc_error, request)
+
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
+    monkeypatch.setattr(transcription, "account_is_premium", _premium)
+    client_type = type(media.get_client())
+    monkeypatch.setattr(client_type, "get_input_entity", _peer, raising=False)
+    monkeypatch.setattr(client_type, "__call__", _refuse, raising=False)
+    tool.msg = _video_msg(video=None, video_note=object())
+
+    text, _, images = _split(await media.view_video(-100123, 77))
+
+    assert images
+    assert "Speech: transcription failed: An error occurred (code: " in text
+    assert "Telegram returned TRANSCRIPTION_FAILED (" in text
+    assert "caused by" not in text and "TranscribeAudioRequest" not in text
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="no ffmpeg")

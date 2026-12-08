@@ -468,7 +468,7 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
     except Exception as e:
         if is_premium_rpc_error(e):
             return {"status": "premium_required"}
-        return {"status": "error", "error": str(e)}
+        return {"status": "error", "error": str(e), "exception": e}
 
     attempts = 0
     while getattr(result, "pending", False) and attempts < _POLL_ATTEMPTS:
@@ -477,7 +477,7 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
         try:
             result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
         except Exception as e:
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": str(e), "exception": e}
 
     if getattr(result, "pending", False):
         return {"status": "pending"}
@@ -765,6 +765,10 @@ async def transcribe(cl, entity, msg, engine: str) -> dict:
     {"status": "ok", "text": ..., "lang": ...} |
     {"status": "pending"} | {"status": "premium_required"} |
     {"status": "error", "error": ...}
+
+    A telegram-engine error also carries the caught exception as "exception".
+    Callers pass it to log_and_format_error, which names a Telegram error and
+    formats a FloodWait without returning the exception text.
     """
     if engine == "telegram":
         return await _transcribe_via_telegram(cl, entity, msg)
