@@ -48,6 +48,10 @@ class RecordingClient:
 
     async def forward_messages(self, *args, **kwargs):
         self.legacy.append((args, kwargs))
+        ids = args[1]
+        if isinstance(ids, list):
+            return [types.Message(id=i + 1000, peer_id=types.PeerUser(22)) for i in ids]
+        return types.Message(id=ids + 1000, peer_id=types.PeerUser(22))
 
     async def get_messages(self, entity, *, ids):
         self.reads.append(ids)
@@ -333,7 +337,7 @@ async def test_native_forward_states_when_no_ids_were_returned(client):
 async def test_batch_forward_routes_sender_and_attribution_natively(client, route):
     result = await messages.forward_messages("source", [10, 12], "destination", **route)
     assert result == (
-        "2 messages forwarded from source to destination. "
+        "Telegram acknowledged forward requests for 2 IDs from source to destination. "
         "Destination message IDs: not returned by Telegram."
     )
     assert client.legacy == []
@@ -356,7 +360,7 @@ async def test_batch_forward_keeps_topic_result_with_sender_and_attribution(clie
         "source", [10, 12], "destination", topic_id=7, send_as="sender", drop_author=True
     )
     assert result == (
-        "2 messages forwarded from source to destination (topic 7). "
+        "Telegram acknowledged forward requests for 2 IDs from source to destination (topic 7). "
         "Destination message IDs: not returned by Telegram."
     )
     request = client.requests[0]

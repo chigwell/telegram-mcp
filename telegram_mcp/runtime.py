@@ -87,7 +87,7 @@ from telegram_mcp.singleton import (
     legacy_lock_dirs,
 )
 
-from functools import wraps
+from functools import lru_cache, wraps
 import telethon.errors.rpcerrorlist
 from sanitize import (
     MESSAGE_BODY_MAX_LENGTH,
@@ -1587,20 +1587,27 @@ def _parse_allowed_chat_ids(
     return allowed if allowed else None
 
 
-def _load_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
-    """Load ALLOWED_CHAT_IDS from the TELEGRAM_ALLOWED_CHAT_IDS environment variable."""
-    return _parse_allowed_chat_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS"), allow_topics=True)
+@lru_cache(maxsize=1)
+def _cached_env_allowed_chat_ids(raw: Optional[str]) -> Optional[frozenset[Union[int, str]]]:
+    """Reuse parsing and its diagnostics while the environment value stays the same."""
+    parsed = _parse_allowed_chat_ids(raw, allow_topics=True)
+    return frozenset(parsed) if parsed is not None else None
+
+
+def _load_allowed_chat_ids(raw: Optional[str]) -> Optional[set[Union[int, str]]]:
+    parsed = _cached_env_allowed_chat_ids(raw)
+    return set(parsed) if parsed is not None else None
 
 
 # Initial load from environment
-ALLOWED_CHAT_IDS = _load_allowed_chat_ids()
+ALLOWED_CHAT_IDS = _load_allowed_chat_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS"))
 
 
 def get_effective_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
     """Return the currently effective set of allowed chat IDs, or None if allowlist is disabled."""
     env_raw = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
     if env_raw is not None:
-        return _parse_allowed_chat_ids(env_raw, allow_topics=True)
+        return _load_allowed_chat_ids(env_raw)
     return ALLOWED_CHAT_IDS
 
 

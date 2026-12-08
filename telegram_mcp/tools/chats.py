@@ -197,13 +197,11 @@ async def _allowed_topic_top(cl, entity, allowed_topics):
         candidates = []
         for topic in topic_rows:
             top = by_id.get(getattr(topic, "top_message", None))
-            if top is not None and message_topic_id(top, True) in allowed_topics:
+            if getattr(top, "date", None) is not None and (
+                message_topic_id(top, True) in allowed_topics
+            ):
                 candidates.append(top)
-        return max(
-            candidates,
-            key=lambda m: (getattr(m, "date", None), getattr(m, "id", 0)),
-            default=None,
-        )
+        return max(candidates, key=lambda m: (m.date, m.id), default=None)
     except FloodWaitError:
         raise
     except Exception:
@@ -485,7 +483,7 @@ async def mark_topic_as_read(
             functions.messages.GetForumTopicsByIDRequest(peer=entity, topics=[topic_id])
         )
         topic = next((t for t in getattr(result, "topics", None) or [] if t.id == topic_id), None)
-        if topic is None:
+        if topic is None or isinstance(topic, types.ForumTopicDeleted):
             return f"Topic {topic_id} not found in chat {chat_id}."
 
         top_message = getattr(topic, "top_message", None)
@@ -847,8 +845,8 @@ async def list_chats(
     unmuted_only: bool = False,
     archived: Optional[bool] = None,
     with_about: bool = False,
-    include_last_message: bool = False,
     account: Optional[str] = None,
+    include_last_message: bool = False,
 ) -> str:
     """
     List available chats with metadata.

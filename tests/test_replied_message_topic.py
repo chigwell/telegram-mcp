@@ -75,3 +75,20 @@ async def test_the_replied_message_keeps_its_topic(client):
     record = results[0]
     assert record["topic"] == TOPIC
     assert record["replied_message"]["topic"] == TOPIC
+
+
+@pytest.mark.asyncio
+async def test_external_reply_keeps_the_quote_without_expanding_a_local_message(client):
+    target = _forum_post(1, reply_to_id=2)
+    target.reply_to.reply_to_peer_id = types.PeerChannel(CHANNEL_ID + 1)
+    target.reply_to.quote = True
+    target.reply_to.quote_text = "Quoted excerpt"
+    client.get_messages.side_effect = [[], target, [], _forum_post(2)]
+
+    results = json.loads(
+        await messages.get_message_context(chat_id=MARKED_CHANNEL_ID, message_id=1, account="test")
+    )["results"]
+
+    assert results[0]["reply_quote"]["text"] == "Quoted excerpt"
+    assert "replied_message" not in results[0]
+    assert client.get_messages.await_count == 3

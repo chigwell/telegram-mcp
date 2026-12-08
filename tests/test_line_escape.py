@@ -36,3 +36,29 @@ def test_both_controls_in_one_message():
     line = messages.format_message_line(_msg("a\tb\nc"))
     assert "\t" not in line and "\n" not in line
     assert line.endswith("Message: a\\tb\\nc")
+
+
+def test_quote_preview_keeps_the_message_on_one_line():
+    msg = _msg("reply")
+    msg.reply_to = types.MessageReplyHeader(quote=True, quote_text="first\tsecond\nthird")
+
+    line = messages.format_message_line(msg)
+    assert "\t" not in line and "\n" not in line
+    assert 'quoting "first second third"' in line
+
+
+def test_cached_transcript_keeps_the_message_on_one_line(monkeypatch):
+    monkeypatch.setattr(
+        messages.transcription,
+        "voice_attachment_info",
+        lambda *_: {
+            "duration": 5,
+            "transcript_status": "ready",
+            "transcript_source": "whisper",
+            "transcript": "first\tsecond\nthird",
+        },
+    )
+
+    line = messages.format_message_line(_msg(""))
+    assert "\t" not in line and "\n" not in line
+    assert line.endswith(r"first\tsecond\nthird")

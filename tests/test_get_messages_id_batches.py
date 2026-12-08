@@ -1,59 +1,68 @@
-"""get_messages(message_ids=...) splits the request at Telegram's 100-ID cap.
+"""Exercise exact-ID reads through Telethon with an in-memory Telegram server."""
 
-messages.getMessages accepts at most 100 IDs per request; the delete path already
-walks the same batches (DELETE_MESSAGES_CHUNK). A read of a longer list went out as
-one request, Telegram rejected it, and the whole tool answered with a generic error.
-"""
-
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from telethon import TelegramClient, functions, requestiter, types
+from telethon.sessions import StringSession
 
 from telegram_mcp import runtime
 from telegram_mcp.tools import messages
 
+DATE = datetime(2026, 12, 8, tzinfo=timezone.utc)
+PEER = types.User(id=42, first_name="Reader", access_hash=1)
+MISSING_ID = 203
 
-class _BatchClient:
+
+class TelegramStub(TelegramClient):
     def __init__(self):
-        self.calls = []
+        super().__init__(StringSession(), 12345, "dummy_hash")
+        self.requests = []
 
-    async def get_messages(self, entity, **kwargs):
-        ids = list(kwargs["ids"])
-        self.calls.append(ids)
-        if len(ids) > 100:
-            raise RuntimeError("Telegram rejects more than 100 IDs in one getMessages request")
-        return [SimpleNamespace(id=i) for i in ids]
-
-
-@pytest.fixture
-def batch_client(monkeypatch):
-    client = _BatchClient()
-    monkeypatch.setattr(runtime, "clients", {"default": client})
-    monkeypatch.setattr(messages, "get_client", lambda account=None: client)
-
-    async def _resolve_entity(chat_id, cl):
-        return SimpleNamespace(forum=False)
-
-    async def _noop(*args, **kwargs):
-        return None
-
-    async def _no_topics(*args, **kwargs):
-        return {}
-
-    monkeypatch.setattr(messages, "resolve_entity", _resolve_entity)
-    monkeypatch.setattr(messages, "get_marked_id", lambda entity: -100)
-    monkeypatch.setattr(messages.transcription, "prefetch_transcripts", _noop)
-    monkeypatch.setattr(messages, "topics_for_messages", _no_topics)
-    monkeypatch.setattr(messages, "format_message_line", lambda m, cid, forum: f"ID: {m.id}")
-    return client
+    async def __call__(self, request, **kwargs):
+        assert isinstance(request, functions.messages.GetMessagesRequest)
+        ids = [item.id if isinstance(item, types.InputMessageID) else item for item in request.id]
+        self.requests.append(ids)
+        return types.messages.Messages(
+            messages=[
+                (
+                    types.MessageEmpty(id=message_id, peer_id=types.PeerUser(PEER.id))
+                    if message_id == MISSING_ID
+                    else types.Message(
+                        id=message_id,
+                        peer_id=types.PeerUser(PEER.id),
+                        date=DATE,
+                        message="message",
+                    )
+                )
+                for message_id in reversed(ids)
+            ],
+            chats=[],
+            users=[PEER],
+            topics=[],
+        )
 
 
 @pytest.mark.asyncio
-async def test_get_messages_splits_a_long_id_list_into_telegram_batches(batch_client):
-    ids = list(range(1, 151))
+async def test_exact_reads_keep_telethon_batching_pacing_and_caller_order(monkeypatch):
+    client = TelegramStub()
+    sleep = AsyncMock()
+    monkeypatch.setattr(requestiter, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(requestiter, "time", SimpleNamespace(time=lambda: 5000))
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(messages, "get_client", lambda account=None: client)
+    monkeypatch.setattr(messages, "resolve_entity", AsyncMock(return_value=PEER))
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "off")
+    ids = list(range(1, 302))
 
-    result = await messages.get_messages(-100, message_ids=ids)
+    result = await messages.get_messages(PEER.id, message_ids=ids)
 
-    assert [len(call) for call in batch_client.calls] == [100, 50]
-    assert [i for call in batch_client.calls for i in call] == ids
-    assert result.splitlines() == [f"ID: {i}" for i in ids]
+    assert client.requests == [ids[:100], ids[100:200], ids[200:300], ids[300:]]
+    assert [call.args[0] for call in sleep.await_args_list if call.args[0] > 0] == [10, 10, 10]
+    rows = result.splitlines()
+    assert [int(line.split(" | ")[0].removeprefix("ID: ")) for line in rows[:-1]] == [
+        message_id for message_id in ids if message_id != MISSING_ID
+    ]
+    assert rows[-1] == f"Not found: [{MISSING_ID}]"
