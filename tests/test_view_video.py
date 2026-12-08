@@ -75,6 +75,14 @@ def test_parse_probe():
     assert silent.duration == 2.5 and not silent.has_audio
 
 
+@pytest.mark.parametrize("duration", [None, "N/A", "0", "-1", "nan"])
+def test_parse_probe_ignores_invalid_or_nonpositive_durations(duration):
+    info = video_tools.parse_probe(
+        {"format": {"duration": duration}, "streams": [{"duration": duration}]}
+    )
+    assert info.duration is None
+
+
 def test_clock():
     assert [video_tools.clock(s) for s in (0, 9.9, 75, 3725)] == [
         "0:00",
@@ -504,6 +512,7 @@ def test_packet_span_includes_the_last_frame():
         video_tools.packet_span("0.000000,0.500000\n0.500000,0.500000\n1.000000,0.500000") == 1.5
     )
     assert video_tools.packet_span("10.0,1.0\n11.0,1.0") == 2.0  # timestamps need not start at 0
+    assert video_tools.packet_span("-1.0,1.0\n0.0,1.0") == 2.0
     assert video_tools.packet_span("N/A,N/A\n") is None
 
 
