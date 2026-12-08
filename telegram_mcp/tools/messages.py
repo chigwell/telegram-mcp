@@ -4276,6 +4276,10 @@ async def remove_reaction(
         return log_and_format_error("remove_reaction", e, chat_id=chat_id, message_id=message_id)
 
 
+# messages.getMessageReactionsList accepts at most 100 entries per request.
+_REACTION_PAGE_LIMIT = 100
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Message Reactions", openWorldHint=True, readOnlyHint=True, idempotentHint=True
@@ -4296,7 +4300,11 @@ async def get_message_reactions(
     Args:
         chat_id: The chat ID or username
         message_id: The message ID to get reactions from
-        limit: Maximum number of users to return per reaction (default: 50)
+        limit: Maximum number of reaction entries to return (default: 50). Telegram
+            serves at most 100 per request, so a larger limit is read page by page.
+
+    "count" is the message's total reaction count, which can exceed the entries
+    returned when limit is smaller.
     """
     try:
         cl = get_client(account)
@@ -4314,37 +4322,49 @@ async def get_message_reactions(
                 ensure_ascii=False,
             )
 
-        result = await cl(
-            functions.messages.GetMessageReactionsListRequest(
-                peer=peer,
-                id=message_id,
-                limit=limit,
-            )
-        )
-
         reactions_data = []
-        for reaction in result.reactions:
-            user_id = reaction.peer_id.user_id if hasattr(reaction.peer_id, "user_id") else None
-            emoji = None
-            if isinstance(reaction.reaction, ReactionEmoji):
-                emoji = reaction.reaction.emoticon
-            elif isinstance(reaction.reaction, ReactionCustomEmoji):
-                emoji = f"custom:{reaction.reaction.document_id}"
-
-            reactions_data.append(
-                {
-                    "user_id": user_id,
-                    "emoji": emoji,
-                    "date": reaction.date.isoformat() if reaction.date else None,
-                }
+        total = None
+        offset = None
+        while True:
+            page = await cl(
+                functions.messages.GetMessageReactionsListRequest(
+                    peer=peer,
+                    id=message_id,
+                    limit=min(limit - len(reactions_data), _REACTION_PAGE_LIMIT),
+                    offset=offset,
+                )
             )
+            if getattr(page, "count", None) is not None:
+                total = page.count
+            for reaction in page.reactions:
+                user_id = (
+                    reaction.peer_id.user_id if hasattr(reaction.peer_id, "user_id") else None
+                )
+                emoji = None
+                if isinstance(reaction.reaction, ReactionEmoji):
+                    emoji = reaction.reaction.emoticon
+                elif isinstance(reaction.reaction, ReactionCustomEmoji):
+                    emoji = f"custom:{reaction.reaction.document_id}"
+
+                reactions_data.append(
+                    {
+                        "user_id": user_id,
+                        "emoji": emoji,
+                        "date": reaction.date.isoformat() if reaction.date else None,
+                    }
+                )
+            offset = getattr(page, "next_offset", None)
+            if not offset or len(reactions_data) >= limit or not page.reactions:
+                break
+        if total is None:
+            total = len(reactions_data)
 
         return json.dumps(
             {
                 "message_id": message_id,
                 "chat_id": str(chat_id),
                 "reactions": reactions_data,
-                "count": len(reactions_data),
+                "count": total,
             },
             indent=2,
             default=json_serializer,

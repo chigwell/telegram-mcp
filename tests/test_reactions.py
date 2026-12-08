@@ -1,11 +1,11 @@
-"""Reaction tools accept Telegram custom emoji IDs and empty reaction lists."""
+﻿"""Reaction tools accept Telegram custom emoji IDs and empty reaction lists."""
 
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from telethon.tl import functions
+from telethon.tl import functions, types
 from telethon.tl.types import PeerUser, ReactionCustomEmoji, ReactionEmoji
 
 from telegram_mcp.tools import messages
@@ -89,7 +89,7 @@ async def test_existing_custom_reaction_is_read_as_reusable_id(client):
 @pytest.mark.parametrize(
     ("emoji", "reaction_type", "value"),
     [
-        ("👍", ReactionEmoji, "👍"),
+        ("ðŸ‘", ReactionEmoji, "ðŸ‘"),
         ("custom:5427009714745517609", ReactionCustomEmoji, 5427009714745517609),
     ],
 )
@@ -112,3 +112,56 @@ async def test_invalid_custom_id_does_not_call_telegram(client):
 
     assert "Invalid custom reaction" in result
     assert client.requests == []
+
+
+def _peer_reaction(user_id):
+    return SimpleNamespace(
+        peer_id=PeerUser(user_id=user_id),
+        reaction=ReactionEmoji(emoticon="ðŸ‘"),
+        date=datetime(2026, 9, 27, tzinfo=timezone.utc),
+    )
+
+
+class PagedReactionServer:
+    """A message with 120 reactions, served by Telegram 50 at a time."""
+
+    def __init__(self):
+        self.requests = []
+
+    async def get_messages(self, peer, ids):
+        return SimpleNamespace(reactions=SimpleNamespace(results=[SimpleNamespace(count=120)]))
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        if request.offset is None:
+            return types.messages.MessageReactionsList(
+                count=120,
+                reactions=[_peer_reaction(index) for index in range(50)],
+                chats=[],
+                users=[],
+                next_offset="50",
+            )
+        return types.messages.MessageReactionsList(
+            count=120,
+            reactions=[_peer_reaction(index) for index in range(50, 120)],
+            chats=[],
+            users=[],
+        )
+
+
+@pytest.mark.asyncio
+async def test_reaction_total_and_pages_beyond_the_server_cap(monkeypatch):
+    server = PagedReactionServer()
+    monkeypatch.setattr(messages, "get_client", lambda account=None: server)
+
+    async def resolve(chat_id, selected_client):
+        return "chat"
+
+    monkeypatch.setattr(messages, "resolve_input_entity", resolve)
+
+    result = json.loads(await messages.get_message_reactions(-1004358797279, 880, limit=120))
+
+    assert result["count"] == 120
+    assert len(result["reactions"]) == 120
+    assert [request.limit for request in server.requests] == [100, 70]
+    assert [request.offset for request in server.requests] == [None, "50"]
