@@ -341,6 +341,41 @@ async def subscribe_public_channel(channel: Union[int, str], account: Optional[s
         return log_and_format_error("subscribe_public_channel", e, channel=channel)
 
 
+# messages.getForumTopics lets the server choose the page size (about 100), so
+# one request is a page, not the whole list.
+FORUM_TOPICS_PAGE_LIMIT = 100
+
+
+async def _forum_topic_pages(cl, entity, limit, offset_topic, search_query):
+    """Up to `limit` topics and their top messages, read page by page."""
+    topics = {}
+    messages = {}
+    while len(topics) < limit:
+        previous = offset_topic
+        page = await cl(
+            GetForumTopicsRequest(
+                channel=entity,
+                offset_date=0,
+                offset_id=0,
+                offset_topic=offset_topic,
+                limit=min(limit - len(topics), FORUM_TOPICS_PAGE_LIMIT),
+                q=search_query or None,
+            )
+        )
+        page_topics = getattr(page, "topics", None) or []
+        for message in getattr(page, "messages", None) or []:
+            messages.setdefault(message.id, message)
+        for topic in page_topics:
+            topics.setdefault(topic.id, topic)
+        if not page_topics:
+            break
+        offset_topic = page_topics[-1].id
+        if offset_topic == previous:
+            # A page that does not move the offset would repeat itself forever.
+            break
+    return list(topics.values())[:limit], list(messages.values())
+
+
 @mcp.tool(annotations=ToolAnnotations(title="List Topics", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 @validate_id("chat_id", topic_aware=True)
@@ -360,7 +395,8 @@ async def list_topics(
 
     Args:
         chat_id: The forum-enabled supergroup ID or username.
-        limit: Maximum number of topics to retrieve.
+        limit: Maximum number of topics to retrieve. Telegram serves them in
+            server-sized pages, so a larger limit is read page by page.
         offset_topic: Topic ID offset for pagination.
         search_query: Optional query to filter topics by title.
 
@@ -379,15 +415,8 @@ async def list_topics(
 
         allowed_topics = get_allowed_topics(chat_id, entity)
         if allowed_topics is None:
-            result = await cl(
-                GetForumTopicsRequest(
-                    channel=entity,
-                    offset_date=0,
-                    offset_id=0,
-                    offset_topic=offset_topic,
-                    limit=limit,
-                    q=search_query or None,
-                )
+            topics, messages = await _forum_topic_pages(
+                cl, entity, limit, offset_topic, search_query
             )
         else:
             # Ask for the allowed topics by id: a page of all topics may not hold them.
@@ -396,8 +425,9 @@ async def list_topics(
                     peer=entity, topics=sorted(allowed_topics)
                 )
             )
+            topics = getattr(result, "topics", None) or []
+            messages = getattr(result, "messages", None) or []
 
-        topics = getattr(result, "topics", None) or []
         if allowed_topics is not None:
             query = (search_query or "").casefold()
             topics = [
@@ -409,9 +439,7 @@ async def list_topics(
         if not topics:
             return "No topics found for this chat."
 
-        messages_map = {}
-        if getattr(result, "messages", None):
-            messages_map = {message.id: message for message in result.messages}
+        messages_map = {message.id: message for message in messages}
 
         records = []
         for topic in topics:
