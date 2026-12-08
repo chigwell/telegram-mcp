@@ -20,6 +20,10 @@ MESSAGE_NOT_MODIFIED = (
     "Message {message_id} not modified: the new text is the same as the current one."
 )
 
+# Telegram accepts at most 100 message IDs in one forward request; official clients
+# split longer lists into batches. A single request with more is rejected.
+FORWARD_MESSAGES_CHUNK = 100
+
 SEND_AS_SELF_LABEL = "your own account"
 SEND_AS_UNSUPPORTED_CHAT = (
     "Chat {chat_id} has no send-as choice: Telegram offers it only in supergroups. "
@@ -2083,7 +2087,9 @@ async def get_message_context(
                 try:
                     replied_msg = await cl.get_messages(chat, ids=replied_id)
                     if replied_msg and in_allowed_topics(replied_msg, allowed_topics):
-                        record["replied_message"] = message_to_dict(replied_msg, numeric_chat_id)
+                        record["replied_message"] = message_to_dict(
+                            replied_msg, numeric_chat_id, forum
+                        )
                 except Exception:
                     record["replied_message"] = None
 
@@ -2331,6 +2337,37 @@ async def forward_message(
         )
 
 
+async def _forward_in_batches(cl, from_entity, to_entity, batches, silent):
+    """Forward each batch through Telethon's own helper."""
+    for batch in batches:
+        await cl.forward_messages(to_entity, batch, from_entity, silent=silent)
+
+
+async def _forward_with_options(
+    cl, from_entity, to_entity, batch, *, silent, topic_id, send_as, drop_author
+):
+    """One ForwardMessagesRequest with topic/sender/author options; returns new IDs."""
+    request = functions.messages.ForwardMessagesRequest(
+        from_peer=from_entity,
+        id=batch,
+        to_peer=to_entity,
+        top_msg_id=topic_id,
+        send_as=send_as,
+        drop_author=drop_author,
+        silent=silent,
+    )
+    result = await cl(request)
+    # Correlate only this request's random IDs, as forward_message does.
+    returned_ids = {
+        update.random_id: update.id
+        for update in getattr(result, "updates", None) or []
+        if isinstance(update, types.UpdateMessageID)
+    }
+    return [
+        returned_ids[random_id] for random_id in request.random_id if random_id in returned_ids
+    ]
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Forward Messages (batch)", openWorldHint=True, destructiveHint=True
@@ -2397,37 +2434,39 @@ async def forward_messages(
         if is_chat_blocked(from_chat_id, from_entity):
             raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
         to_entity = await resolve_entity(to_chat_id, cl)
+
+        # ForwardMessagesRequest takes at most 100 ids, so a longer batch is sent as
+        # consecutive requests in the caller's order; siblings of one album stay
+        # inside the same request.
+        ids = list(message_ids)
+        batches = [
+            ids[i : i + FORWARD_MESSAGES_CHUNK] for i in range(0, len(ids), FORWARD_MESSAGES_CHUNK)
+        ]
+
         if topic_id is not None or send_as is not None or drop_author:
             sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
-            request = functions.messages.ForwardMessagesRequest(
-                from_peer=from_entity,
-                id=list(message_ids),
-                to_peer=to_entity,
-                top_msg_id=topic_id,
-                send_as=sender,
-                drop_author=drop_author,
-                silent=silent,
-            )
-            result = await cl(request)
-            # Correlate only this request's random IDs, as forward_message does.
-            returned_ids = {
-                update.random_id: update.id
-                for update in getattr(result, "updates", None) or []
-                if isinstance(update, types.UpdateMessageID)
-            }
-            destination_ids = [
-                returned_ids[random_id]
-                for random_id in request.random_id
-                if random_id in returned_ids
-            ]
+            destination_ids = []
+            for batch in batches:
+                destination_ids.extend(
+                    await _forward_with_options(
+                        cl,
+                        from_entity,
+                        to_entity,
+                        batch,
+                        silent=silent,
+                        topic_id=topic_id,
+                        send_as=sender,
+                        drop_author=drop_author,
+                    )
+                )
             topic_note = f" (topic {topic_id})" if topic_id is not None else ""
             return (
-                f"{len(message_ids)} messages forwarded from {from_chat_id} "
+                f"{len(ids)} messages forwarded from {from_chat_id} "
                 f"to {to_chat_id}{topic_note}. "
                 f"Destination message IDs: {destination_ids or 'not returned by Telegram'}."
             )
-        await cl.forward_messages(to_entity, list(message_ids), from_entity, silent=silent)
-        return f"{len(message_ids)} messages forwarded from " f"{from_chat_id} to {to_chat_id}."
+        await _forward_in_batches(cl, from_entity, to_entity, batches, silent)
+        return f"{len(ids)} messages forwarded from " f"{from_chat_id} to {to_chat_id}."
     except ToolError:
         raise
     except Exception as e:
@@ -2534,8 +2573,14 @@ async def _ids_outside_chat(cl, entity, message_ids: List[int]) -> List[int]:
     """
     if isinstance(entity, Channel):
         return []
-    found = await cl.get_messages(entity, ids=list(message_ids))
-    return [message_id for message_id, msg in zip(message_ids, found) if msg is None]
+    outside = []
+    # GetMessagesRequest is capped at 100 IDs per request as well, so the ownership
+    # check has to walk the same batches the delete does.
+    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
+        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
+        found = await cl.get_messages(entity, ids=list(chunk))
+        outside.extend(message_id for message_id, msg in zip(chunk, found) if msg is None)
+    return outside
 
 
 @mcp.tool(
@@ -2656,6 +2701,19 @@ async def delete_chat_history(
         )
 
 
+async def _delete_messages_in_batches(cl, entity, message_ids, revoke) -> int:
+    """Delete in the 100-ID batches Telegram accepts; return the affected count."""
+    pts_count = 0
+    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
+        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
+        if isinstance(entity, Channel):
+            result = await cl(functions.channels.DeleteMessagesRequest(channel=entity, id=chunk))
+        else:
+            result = await cl(functions.messages.DeleteMessagesRequest(id=chunk, revoke=revoke))
+        pts_count += getattr(result, "pts_count", 0)
+    return pts_count
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Delete Messages Bulk",
@@ -2675,7 +2733,8 @@ async def delete_messages_bulk(
 ) -> str:
     """
     Delete multiple messages in a single call. If any ID is not a message of chat_id,
-    nothing is deleted.
+    nothing is deleted. Lists longer than 100 IDs are sent in batches, the limit
+    Telegram accepts per request.
 
     Args:
         chat_id: Chat ID or username.
@@ -2700,15 +2759,7 @@ async def delete_messages_bulk(
                 f"Message(s) {', '.join(map(str, outside))} are not in chat {chat_id}; "
                 "nothing was deleted."
             )
-        if isinstance(entity, Channel):
-            result = await cl(
-                functions.channels.DeleteMessagesRequest(channel=entity, id=message_ids)
-            )
-        else:
-            result = await cl(
-                functions.messages.DeleteMessagesRequest(id=message_ids, revoke=revoke)
-            )
-        pts_count = getattr(result, "pts_count", 0)
+        pts_count = await _delete_messages_in_batches(cl, entity, message_ids, revoke)
         record_audit_event(
             tool="delete_messages_bulk",
             chat_id=chat_id,
@@ -3775,6 +3826,10 @@ async def get_pinned_messages(chat_id: Union[int, str], account: Optional[str] =
 
 
 CALLS_MAX_LIMIT = 500
+
+# Telegram accepts at most 100 message IDs per delete request; official clients split
+# longer lists into batches. A single request with more is rejected by the server.
+DELETE_MESSAGES_CHUNK = 100
 
 
 def _utc_day(value: str, name: str) -> datetime:
