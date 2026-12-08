@@ -112,3 +112,24 @@ async def test_resolve_username_error_handling(monkeypatch):
 
     res = await resolve_username("unknown_user_404")
     assert "error" in res.lower()
+
+
+@pytest.mark.asyncio
+async def test_resolve_username_reports_its_own_tool_and_keeps_the_exception_out(monkeypatch):
+    """A failure must answer with this tool's own code, not with the transport's text.
+
+    The handler was called with the sibling helper's name in the exception slot,
+    so the caught exception landed in the error-code prefix: the reply carried
+    the exception message inside its code and the tool name it answered under was
+    `normalize_username` instead of `resolve_username`.
+    """
+    cl = AsyncMock()
+    cl.side_effect = RuntimeError("network down")
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: cl)
+    monkeypatch.setattr(chats, "ensure_connected", AsyncMock())
+
+    res = await resolve_username("@durov")
+
+    assert "network down" not in res
+    assert res.startswith("An error occurred (code: GEN-ERR-")
