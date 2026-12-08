@@ -104,7 +104,9 @@ try_lock_exclusive = _try_lock
 release_lock = _unlock
 
 
-DEFAULT_LOCK_DIR = Path(tempfile.gettempdir()) / "telegram-mcp-locks"
+# Processes launched by different parents can have different temporary directories.
+SESSION_LOCK_ROOT = Path.home() / ".local" / "state" / "telegram-mcp"
+DEFAULT_LOCK_DIR = SESSION_LOCK_ROOT / "locks"
 DEFAULT_GRACE_SECONDS = 20.0
 DEFAULT_POLL_INTERVAL = 0.5
 
@@ -113,17 +115,60 @@ class SessionLockError(RuntimeError):
     """Raised when a session lock isn't acquired before its grace period elapses."""
 
 
+def legacy_lock_dirs(name: str) -> list[Path]:
+    """Include the temporary directories used by older clients during a rolling upgrade."""
+    extra = os.environ.get("TELEGRAM_LEGACY_TMPDIRS", "")
+    roots = [Path(tempfile.gettempdir()), *(Path(p) for p in extra.split(os.pathsep) if p)]
+    dirs = []
+    for root in roots:
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError(
+                f"Legacy temporary directory must be an existing absolute path: {root}"
+            )
+        directory = root.resolve() / name
+        if directory not in dirs:
+            directory.mkdir(exist_ok=True)
+            dirs.append(directory)
+    return dirs
+
+
+class LockBusyError(Exception):
+    """A competing process owns one of the requested lock files."""
+
+
+def acquire_lock_files(paths: list[Path], *, shared: bool = False) -> list[IO]:
+    """Acquire every file or release the partial claim before returning control."""
+    handles = []
+    try:
+        for path in paths:
+            fh = open(path, "a+")
+            handles.append(fh)
+            if not _try_lock(fh, shared=shared):
+                raise LockBusyError(path)
+    except BaseException:
+        for fh in handles:
+            fh.close()  # The OS releases any locks already acquired.
+        raise
+    return handles
+
+
 class SessionLock:
     """Exclusive, OS-released lock for one Telegram session, held for process lifetime."""
 
-    def __init__(self, label: str, session_identity: str, *, lock_dir: Path = DEFAULT_LOCK_DIR):
+    def __init__(self, label: str, session_identity: str, *, lock_dir: Optional[Path] = None):
         digest = hashlib.sha256(session_identity.encode("utf-8")).hexdigest()[:16]
-        lock_dir.mkdir(parents=True, exist_ok=True)
+        directories = (
+            [DEFAULT_LOCK_DIR, *legacy_lock_dirs("telegram-mcp-locks")]
+            if lock_dir is None
+            else [lock_dir]
+        )
+        directories[0].mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keyed by the session alone: with the label in the name, renaming an
         # account (e.g. "default" -> "work") let an old and a new process both
         # connect the same session, each holding its own lock file.
-        self.path = lock_dir / f"session-{digest}.lock"
-        self._fh: Optional[IO] = None
+        self._paths = [d / f"session-{digest}.lock" for d in directories]
+        self.path = self._paths[0]
+        self._handles = []
 
     def acquire(
         self,
@@ -139,20 +184,21 @@ class SessionLock:
         Raises :class:`SessionLockError` if the lock is still held once the
         grace period elapses.
         """
-        fh = open(self.path, "a+")
         deadline = time.monotonic() + grace_seconds
         while True:
-            if _try_lock(fh, shared=shared):
-                self._fh = fh
+            try:
+                self._handles = acquire_lock_files(self._paths, shared=shared)
+            except LockBusyError as exc:
+                busy_path = exc.args[0]
+            else:
                 self._record_holder(shared)
                 return
             if time.monotonic() >= deadline:
-                fh.close()
-                holder = self.holder_pid()
+                holder = self._read_holder_pid(busy_path)
                 where = (
-                    f"lock {self.path} held by PID {holder}"
+                    f"lock {busy_path} held by PID {holder}"
                     if holder
-                    else f"lock held: {self.path}"
+                    else f"lock held: {busy_path}"
                 )
                 raise SessionLockError(
                     "Another telegram-mcp process is already connected with this "
@@ -167,21 +213,26 @@ class SessionLock:
             time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
 
     def release(self) -> None:
-        if self._fh is not None:
+        if self._handles:
             self._clear_holder()
-            _unlock(self._fh)
-            self._fh.close()
-            self._fh = None
+        for fh in self._handles:
+            _unlock(fh)
+            fh.close()
+        self._handles.clear()
 
     def holder_pid(self) -> Optional[int]:
         """PID left in the lock file by the current exclusive holder, if any.
 
         Best effort: a shared holder records nothing (there may be several).
         """
+        return self._read_holder_pid(self.path)
+
+    @staticmethod
+    def _read_holder_pid(path: Path) -> Optional[int]:
         try:
-            with open(self.path, "rb") as fh:
+            with open(path, "rb") as fh:
                 fh.seek(_PID_OFFSET)
-                text = fh.read().decode("ascii", "replace").strip()
+                text = fh.read(64).decode("ascii", "replace").strip()
         except OSError:
             return None
         parts = text.split()
@@ -195,17 +246,17 @@ class SessionLock:
         self._clear_holder()
         if not shared:
             try:
-                self._fh.seek(0)
-                self._fh.write(" " * _PID_OFFSET + str(os.getpid()))
-                self._fh.flush()
+                self._handles[0].seek(0)
+                self._handles[0].write(" " * _PID_OFFSET + str(os.getpid()))
+                self._handles[0].flush()
             except OSError:
                 pass
 
     def _clear_holder(self) -> None:
         try:
-            self._fh.seek(0)
-            self._fh.truncate(0)
-            self._fh.flush()
+            self._handles[0].seek(0)
+            self._handles[0].truncate(0)
+            self._handles[0].flush()
         except OSError:
             pass
 

@@ -1,5 +1,9 @@
 import hashlib
 import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -24,15 +28,19 @@ def test_parse_session_pool_empty_when_unset(monkeypatch):
 
 @pytest.fixture
 def isolated_lock_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("TELEGRAM_LEGACY_TMPDIRS", raising=False)
+    monkeypatch.setattr(runtime, "SESSION_LOCK_ROOT", tmp_path)
     monkeypatch.setattr(runtime, "_SESSION_LOCKS", [])
-    return tmp_path
+    yield tmp_path / "session-locks"
+    for fh in runtime._SESSION_LOCKS:
+        fh.close()
 
 
 def _lock_slot(lock_dir, session):
     """Simulate another live client holding the slot for ``session``."""
     digest = hashlib.sha1(session.encode("utf-8")).hexdigest()[:16]
-    path = os.path.join(str(lock_dir), "telegram-mcp-session-locks", f"session-{digest}.lock")
+    path = lock_dir / f"session-{digest}.lock"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fh = open(path, "a+")
     assert try_lock_exclusive(fh), "test could not take the lock it means to hold"
@@ -71,11 +79,114 @@ def test_acquire_session_locks_are_visible_to_other_clients(isolated_lock_dir):
     """
     assert runtime._acquire_session(["AAA", "BBB"]) == "AAA"
     digest = hashlib.sha1(b"AAA").hexdigest()[:16]
-    path = os.path.join(
-        str(isolated_lock_dir), "telegram-mcp-session-locks", f"session-{digest}.lock"
-    )
+    path = isolated_lock_dir / f"session-{digest}.lock"
     with open(path, "a+") as rival:
         assert not try_lock_exclusive(rival)
+
+
+def test_acquire_session_refuses_unusable_lock_dir(isolated_lock_dir):
+    isolated_lock_dir.touch()
+    with pytest.raises(FileExistsError):
+        runtime._acquire_session(["AAA"])
+
+
+@pytest.mark.parametrize(
+    ("holder_version", "contender_version", "same_tmpdir"),
+    [
+        ("new", "new", False),
+        ("old", "new", True),
+        ("new", "old", True),
+        ("old", "new", False),
+        ("new", "old", False),
+    ],
+)
+def test_processes_share_locks(tmp_path, holder_version, contender_version, same_tmpdir):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TELEGRAM_")}
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        PYTHONPATH=str(Path(runtime.__file__).resolve().parents[1]),
+        PYTHON_DOTENV_DISABLED="1",
+        TELEGRAM_API_ID="12345",
+        TELEGRAM_API_HASH="dummy_hash",
+    )
+
+    old_tmp = tmp_path / "old-tmp"
+    new_tmp = tmp_path / "new-tmp"
+    old_tmp.mkdir()
+    new_tmp.mkdir()
+
+    def process_env(name, version):
+        mixed = holder_version != contender_version
+        use_old_tmp = same_tmpdir or (version == "old" if mixed else name == "first")
+        directory = old_tmp if use_old_tmp else new_tmp
+        child_env = dict(env, TMPDIR=str(directory), TELEGRAM_SESSION_NAME=str(tmp_path / name))
+        if mixed and version == "new" and not same_tmpdir:
+            child_env["TELEGRAM_LEGACY_TMPDIRS"] = str(old_tmp)
+        return child_env
+
+    # The old side uses only the released temp-file names and locking primitives.
+    legacy = """
+import hashlib
+import tempfile
+from pathlib import Path
+from telegram_mcp.singleton import SessionLock, SessionLockError, try_lock_exclusive
+root = Path(tempfile.gettempdir())
+pool_dir = root / "telegram-mcp-session-locks"
+pool_dir.mkdir(exist_ok=True)
+for slot in ["AAA", "BBB"]:
+    digest = hashlib.sha1(slot.encode(), usedforsecurity=False).hexdigest()[:16]
+    fh = (pool_dir / f"session-{digest}.lock").open("a+")
+    if try_lock_exclusive(fh):
+        break
+    fh.close()
+else:
+    raise AssertionError("pool exhausted")
+lock = SessionLock("default", "shared-session", lock_dir=root / "telegram-mcp-locks")
+"""
+    current = """
+from telegram_mcp.runtime import _acquire_session
+from telegram_mcp.singleton import SessionLock, SessionLockError
+slot = _acquire_session(["AAA", "BBB"])
+lock = SessionLock("default", "shared-session")
+"""
+    scripts = {"old": legacy, "new": current}
+    holder = scripts[holder_version] + """
+assert slot == "AAA"
+lock.acquire()
+print("ready", flush=True)
+input()
+"""
+    contender = scripts[contender_version] + """
+assert slot == "BBB", slot
+try:
+    lock.acquire(grace_seconds=0)
+except SessionLockError:
+    pass
+else:
+    raise AssertionError("both processes acquired the singleton lock")
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", holder],
+        cwd=tmp_path,
+        env=process_env("first", holder_version),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout.readline().strip() == "ready"
+            subprocess.run(
+                [sys.executable, "-c", contender],
+                cwd=tmp_path,
+                env=process_env("second", contender_version),
+                check=True,
+                timeout=30,
+            )
+        finally:
+            proc.communicate("\n", timeout=10)
 
 
 # --- _discover_accounts prefers the pool for the default account -------------
