@@ -5,6 +5,8 @@ import sys
 
 import pytest
 
+pytest.importorskip("tomllib", reason="The security workflow uses Python 3.13")
+
 CHECK = Path(__file__).resolve().parents[1] / "scripts" / "check_dependency_audit.py"
 
 
