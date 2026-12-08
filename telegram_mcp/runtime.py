@@ -3139,18 +3139,8 @@ def get_sender_info(message) -> str:
 
 def get_engagement_info(message) -> str:
     """Helper function to get engagement metrics (views, forwards, reactions) from a message."""
-    engagement_parts = []
-    views = getattr(message, "views", None)
-    if views is not None:
-        engagement_parts.append(f"views:{views}")
-    forwards = getattr(message, "forwards", None)
-    if forwards is not None:
-        engagement_parts.append(f"forwards:{forwards}")
-    reactions = getattr(message, "reactions", None)
-    if reactions is not None:
-        results = getattr(reactions, "results", None)
-        total_reactions = sum(getattr(r, "count", 0) or 0 for r in results) if results else 0
-        engagement_parts.append(f"reactions:{total_reactions}")
+    metrics = get_engagement_dict(message) or {}
+    engagement_parts = [f"{name}:{value}" for name, value in metrics.items()]
     return f" | {', '.join(engagement_parts)}" if engagement_parts else ""
 
 

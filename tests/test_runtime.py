@@ -1278,6 +1278,23 @@ def test_message_formatting_sender_and_engagement_helpers():
     assert runtime.get_engagement_dict(SimpleNamespace()) is None
 
 
+@pytest.mark.parametrize(
+    ("message", "expected", "text"),
+    [
+        (
+            SimpleNamespace(views=0, forwards=0),
+            {"views": 0, "forwards": 0},
+            " | views:0, forwards:0",
+        ),
+        (SimpleNamespace(reactions=SimpleNamespace()), {"reactions": 0}, " | reactions:0"),
+        (SimpleNamespace(views=None, forwards=4), {"forwards": 4}, " | forwards:4"),
+    ],
+)
+def test_engagement_formats_preserve_zero_and_missing_values(message, expected, text):
+    assert runtime.get_engagement_dict(message) == expected
+    assert runtime.get_engagement_info(message) == text
+
+
 def test_log_and_format_error_returns_custom_and_generated_messages(caplog):
     custom = runtime.log_and_format_error(
         "validate_user",
