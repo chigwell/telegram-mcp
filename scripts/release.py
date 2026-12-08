@@ -39,6 +39,39 @@ def is_ancestor(ancestor: str, commit: str) -> bool:
     return result.returncode == 0
 
 
+def fetch_main(*, include_tags: bool) -> str:
+    # actions/checkout can point origin/main at the event SHA even after another merge.
+    git("fetch", "--tags" if include_tags else "--no-tags", "origin", "refs/heads/main")
+    return git("rev-parse", "FETCH_HEAD")
+
+
+def push_release(source: str, release_commit: str, tag: str) -> bool:
+    main_ref = f"{release_commit}:refs/heads/main"
+    result = subprocess.run(
+        ["git", "push", "--atomic", "--porcelain", "origin", main_ref, f"refs/tags/{tag}"],
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    print(result.stdout, end="")
+    if result.returncode:
+        # main can advance before push, or between ref advertisement and the atomic update.
+        stale_ref_errors = {
+            "[rejected] (fetch first)",
+            "[rejected] (non-fast-forward)",
+            "[remote rejected] (failed to update ref)",
+            "[remote rejected] (atomic transaction failed)",
+        }
+        for line in result.stdout.splitlines():
+            if line.startswith(f"!\t{main_ref}\t") and line.split("\t")[-1] in stale_ref_errors:
+                current = fetch_main(include_tags=False)
+                if current != source and is_ancestor(source, current):
+                    print(f"Skipping {source} because main has advanced to {current}.")
+                    return False
+        result.check_returncode()
+    return True
+
+
 def update_versions(version: str) -> None:
     project_file = Path("pyproject.toml")
     project_text = project_file.read_text(encoding="utf-8")
@@ -104,7 +137,7 @@ def main() -> None:
     source = os.environ["GITHUB_SHA"]
     if git("rev-parse", "HEAD") != source:
         raise RuntimeError("Expected a checkout of the tested main commit.")
-    main_commit = git("rev-parse", "origin/main")
+    main_commit = fetch_main(include_tags=True)
     if not is_ancestor(source, main_commit):
         raise RuntimeError("The tested commit must be reachable from main.")
 
@@ -138,7 +171,8 @@ def main() -> None:
         git("commit", "-m", release_title(tag), "-m", "[skip ci]")
         release_commit = git("rev-parse", "HEAD")
         git("tag", "-a", tag, release_commit, "-m", tag)
-        git("push", "--atomic", "origin", f"{release_commit}:refs/heads/main", f"refs/tags/{tag}")
+        if not push_release(source, release_commit, tag):
+            return
 
     published_project = tomllib.loads(git("show", f"{release_commit}:pyproject.toml"))
     if published_project["project"]["version"] != tag[1:]:
