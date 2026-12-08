@@ -522,6 +522,29 @@ def _hidden_unknown_peer(peer) -> bool:
     return False
 
 
+async def _folder_chats(peers, cl, include_username=False):
+    chats = []
+    for peer in peers:
+        try:
+            entity = await resolve_entity(peer, cl)
+            if _hidden_by_allowlist(entity):
+                continue
+            chat_info = {
+                "id": get_marked_id(entity),
+                "name": sanitize_name(
+                    getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
+                ),
+                "type": get_entity_type(entity),
+            }
+            if include_username and hasattr(entity, "username") and entity.username:
+                chat_info["username"] = entity.username
+            chats.append(chat_info)
+        except Exception:
+            if not _hidden_unknown_peer(peer):
+                chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
+    return chats
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Get Folder", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
@@ -547,64 +570,11 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
                 f"Folder with ID {folder_id} not found. Use list_folders to see available folders."
             )
 
-        # Resolve included peers to readable names
-        included_chats = []
-        for peer in getattr(target_folder, "include_peers", []):
-            try:
-                entity = await resolve_entity(peer, cl)
-                if _hidden_by_allowlist(entity):
-                    continue
-                chat_info = {
-                    "id": get_marked_id(entity),
-                    "name": sanitize_name(
-                        getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
-                    ),
-                    "type": get_entity_type(entity),
-                }
-                if hasattr(entity, "username") and entity.username:
-                    chat_info["username"] = entity.username
-                included_chats.append(chat_info)
-            except Exception:
-                if not _hidden_unknown_peer(peer):
-                    included_chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
-
-        # Resolve excluded peers
-        excluded_chats = []
-        for peer in getattr(target_folder, "exclude_peers", []):
-            try:
-                entity = await resolve_entity(peer, cl)
-                if _hidden_by_allowlist(entity):
-                    continue
-                chat_info = {
-                    "id": get_marked_id(entity),
-                    "name": sanitize_name(
-                        getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
-                    ),
-                    "type": get_entity_type(entity),
-                }
-                excluded_chats.append(chat_info)
-            except Exception:
-                if not _hidden_unknown_peer(peer):
-                    excluded_chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
-
-        # Resolve pinned peers
-        pinned_chats = []
-        for peer in getattr(target_folder, "pinned_peers", []):
-            try:
-                entity = await resolve_entity(peer, cl)
-                if _hidden_by_allowlist(entity):
-                    continue
-                chat_info = {
-                    "id": get_marked_id(entity),
-                    "name": sanitize_name(
-                        getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
-                    ),
-                    "type": get_entity_type(entity),
-                }
-                pinned_chats.append(chat_info)
-            except Exception:
-                if not _hidden_unknown_peer(peer):
-                    pinned_chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
+        included_chats = await _folder_chats(
+            getattr(target_folder, "include_peers", []), cl, include_username=True
+        )
+        excluded_chats = await _folder_chats(getattr(target_folder, "exclude_peers", []), cl)
+        pinned_chats = await _folder_chats(getattr(target_folder, "pinned_peers", []), cl)
 
         # Handle title which can be str or TextWithEntities
         title = target_folder.title
