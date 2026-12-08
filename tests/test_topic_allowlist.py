@@ -434,7 +434,7 @@ async def test_mark_topic_as_read_respects_the_read_status_policy(monkeypatch):
             self.acknowledged = []
 
         async def __call__(self, request):
-            if isinstance(request, chats.GetForumTopicsRequest):
+            if isinstance(request, functions.messages.GetForumTopicsByIDRequest):
                 return SimpleNamespace(topics=[SimpleNamespace(id=IT, top_message=374)])
             assert isinstance(request, functions.messages.ReadDiscussionRequest)
             self.acknowledged.append(request.msg_id)

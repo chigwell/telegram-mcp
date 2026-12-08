@@ -480,16 +480,12 @@ async def mark_topic_as_read(
         if not isinstance(entity, Channel) or not getattr(entity, "megagroup", False):
             return "The specified chat is not a supergroup."
 
+        # Asked for by id: the tool knows the id, and a first page of topics
+        # cannot hold every topic of a large forum.
         result = await cl(
-            GetForumTopicsRequest(
-                channel=entity,
-                offset_date=0,
-                offset_id=0,
-                offset_topic=0,
-                limit=200,
-            )
+            functions.messages.GetForumTopicsByIDRequest(peer=entity, topics=[topic_id])
         )
-        topic = next((t for t in getattr(result, "topics", []) if t.id == topic_id), None)
+        topic = next((t for t in getattr(result, "topics", None) or [] if t.id == topic_id), None)
         if topic is None:
             return f"Topic {topic_id} not found in chat {chat_id}."
 
