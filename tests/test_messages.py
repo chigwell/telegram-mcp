@@ -37,7 +37,6 @@ def mock_telethon(monkeypatch):
     monkeypatch.setattr(messages, "is_chat_allowlist_enabled", lambda: False)
 
     return {
-        "client": client,
         "sent_requests": sent_requests,
         "entity": fake_entity,
     }
