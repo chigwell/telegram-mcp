@@ -6,6 +6,7 @@ whole with the tool's generic error. The cache is optional metadata: when it is
 unusable the record should still come back, with the transcript marked pending.
 """
 
+import warnings
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -54,7 +55,8 @@ def read_only_cache(monkeypatch):
 
 
 def test_voice_attachment_info_survives_an_unusable_cache(read_only_cache):
-    with pytest.warns(RuntimeWarning, match="transcript cache is not usable"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
         info = transcription.voice_attachment_info(_voice_message(), 42)
     assert info is not None
     assert info["duration"] == 13
@@ -69,8 +71,27 @@ def test_message_to_dict_still_returns_a_voice_record(read_only_cache):
     assert record["transcript_status"] == "pending"
 
 
-def test_cache_warning_is_emitted_once_per_process(read_only_cache, recwarn):
+def test_cache_failure_is_logged_once_per_process(read_only_cache, caplog):
     transcription.voice_attachment_info(_voice_message(), 42)
     transcription.voice_attachment_info(_voice_message(), 42)
-    cache_warnings = [w for w in recwarn if "transcript cache is not usable" in str(w.message)]
-    assert len(cache_warnings) == 1
+    failures = [
+        r.message for r in caplog.records if "transcript cache is unavailable" in r.message
+    ]
+    assert len(failures) == 1
+    assert "Read-only file system" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_skips_prefetch_when_the_cache_is_unavailable(
+    read_only_cache, monkeypatch
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+
+    async def transcribe(*args, **kwargs):
+        pytest.fail("Auto mode must not transcribe when it cannot use the cache")
+
+    monkeypatch.setattr(transcription, "transcribe_cached", transcribe)
+    message = _voice_message()
+    await transcription.prefetch_transcripts(None, None, 42, [message])
+
+    assert messages.message_to_dict(message, chat_id=42)["transcript_status"] == "pending"

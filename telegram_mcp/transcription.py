@@ -31,7 +31,6 @@ import importlib.util
 import io
 import os
 import sqlite3
-import warnings
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -41,7 +40,7 @@ from typing import Optional
 import httpx
 from telethon.tl import functions
 
-from telegram_mcp.runtime import account_is_premium, is_premium_rpc_error
+from telegram_mcp.runtime import account_is_premium, is_premium_rpc_error, logger
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -935,7 +934,12 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
             continue
         if getattr(msg, "message", None):
             continue  # already has text, nothing to fill
-        if get_cached_transcript(chat_id, msg.id) is not None:
+        try:
+            cached = get_cached_transcript(chat_id, msg.id)
+        except (OSError, sqlite3.Error):
+            _log_cache_unavailable()
+            return
+        if cached is not None:
             continue
         duration = voice_duration(msg)
         if not budget.can_afford(duration):
@@ -956,18 +960,15 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
 _CACHE_WARNED = False
 
 
-def _warn_cache_unavailable(exc: Exception) -> None:
-    """One warning per process: a read-only cache fails on every voice message."""
+def _log_cache_unavailable() -> None:
+    """Report a cache failure once without exposing paths or raising in readers."""
     global _CACHE_WARNED
     if _CACHE_WARNED:
         return
     _CACHE_WARNED = True
-    warnings.warn(
-        "transcript cache is not usable "
-        f"({exc}); listings continue without cached transcripts. Set "
-        "TELEGRAM_TRANSCRIPT_CACHE_DIR to a writable path to keep them.",
-        RuntimeWarning,
-        stacklevel=3,
+    logger.error(
+        "The transcript cache is unavailable. Message listings will continue. "
+        "Set TELEGRAM_TRANSCRIPT_CACHE_DIR to a writable path to keep transcripts."
     )
 
 
@@ -996,11 +997,8 @@ def voice_attachment_info(msg, chat_id: Optional[int]) -> Optional[dict]:
         return info
     try:
         cached = get_cached_transcript(chat_id, msg.id)
-    except (OSError, sqlite3.Error) as exc:
-        # A read-only container or an unwritable HOME makes the cache unusable.
-        # The transcript is optional metadata: losing it must not fail the whole
-        # listing that happened to include a voice message (#402).
-        _warn_cache_unavailable(exc)
+    except (OSError, sqlite3.Error):
+        _log_cache_unavailable()
         cached = None
     if cached is not None:
         info["transcript"] = cached["text"]
