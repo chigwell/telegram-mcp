@@ -24,10 +24,6 @@ MESSAGE_NOT_MODIFIED = (
 # split longer lists into batches. A single request with more is rejected.
 FORWARD_MESSAGES_CHUNK = 100
 
-# messages.getMessages takes at most 100 IDs per request as well; the delete path
-# walks the same cap. A longer read has to be split the same way.
-GET_MESSAGES_CHUNK = 100
-
 SEND_AS_SELF_LABEL = "your own account"
 SEND_AS_UNSUPPORTED_CHAT = (
     "Chat {chat_id} has no send-as choice: Telegram offers it only in supergroups. "
@@ -808,15 +804,12 @@ async def get_messages(
         missing: List[int] = []
         if message_ids:
             wanted = [int(i) for i in message_ids]
-            fetched = []
-            for start in range(0, len(wanted), GET_MESSAGES_CHUNK):
-                fetched.extend(
-                    await cl.get_messages(entity, ids=wanted[start : start + GET_MESSAGES_CHUNK])
-                )
-            found = keep_allowed_topics([m for m in fetched if m is not None], effective)
-            found_ids = {m.id for m in found}
-            missing = [i for i in wanted if i not in found_ids]
-            messages = found
+            # Telethon batches exact-ID reads and paces large requests.
+            fetched = await cl.get_messages(entity, ids=wanted)
+            allowed = keep_allowed_topics([m for m in fetched if m is not None], effective)
+            by_id = {message.id: message for message in allowed}
+            missing = [message_id for message_id in wanted if message_id not in by_id]
+            messages = [by_id[message_id] for message_id in wanted if message_id in by_id]
         else:
             messages = await cl.get_messages(
                 entity,
