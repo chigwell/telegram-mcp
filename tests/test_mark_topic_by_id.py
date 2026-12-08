@@ -31,15 +31,14 @@ def _forum():
 
 
 class _Client:
-    def __init__(self):
+    def __init__(self, topic):
+        self.topic = topic
         self.read = []
 
     async def __call__(self, request):
         if isinstance(request, functions.messages.GetForumTopicsByIDRequest):
             assert request.topics == [TOPIC]
-            return SimpleNamespace(
-                topics=[SimpleNamespace(id=TOPIC, top_message=9001)], messages=[]
-            )
+            return SimpleNamespace(topics=[self.topic], messages=[])
         if isinstance(request, chats.GetForumTopicsRequest):
             return SimpleNamespace(
                 topics=[SimpleNamespace(id=i, top_message=i) for i in range(1, PAGE + 1)]
@@ -49,18 +48,37 @@ class _Client:
         return True
 
 
-@pytest.mark.asyncio
-async def test_a_topic_past_the_first_page_is_still_marked_read(monkeypatch):
+@pytest.fixture
+def patch_topic_client(monkeypatch):
     monkeypatch.delenv("TELEGRAM_READ_STATUS_CHAT_IDS", raising=False)
-    client = _Client()
 
-    async def _resolve(chat_id, cl):
-        return _forum()
+    def patch(topic):
+        client = _Client(topic)
 
-    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
-    monkeypatch.setattr(chats, "resolve_entity", _resolve)
+        async def resolve(chat_id, cl):
+            return _forum()
 
+        monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+        monkeypatch.setattr(chats, "resolve_entity", resolve)
+        return client
+
+    return patch
+
+
+@pytest.mark.asyncio
+async def test_a_topic_past_the_first_page_is_still_marked_read(patch_topic_client):
+    client = patch_topic_client(SimpleNamespace(id=TOPIC, top_message=9001))
     result = await chats.mark_topic_as_read(CHAT_ID, TOPIC)
 
     assert result == f"Marked all messages as read in topic {TOPIC} of chat {CHAT_ID}."
     assert client.read == [(TOPIC, 9001)]
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_topic_is_not_marked_read(patch_topic_client):
+    client = patch_topic_client(types.ForumTopicDeleted(id=TOPIC))
+
+    result = await chats.mark_topic_as_read(CHAT_ID, TOPIC)
+
+    assert result == f"Topic {TOPIC} not found in chat {CHAT_ID}."
+    assert client.read == []

@@ -483,7 +483,7 @@ async def mark_topic_as_read(
             functions.messages.GetForumTopicsByIDRequest(peer=entity, topics=[topic_id])
         )
         topic = next((t for t in getattr(result, "topics", None) or [] if t.id == topic_id), None)
-        if topic is None:
+        if topic is None or isinstance(topic, types.ForumTopicDeleted):
             return f"Topic {topic_id} not found in chat {chat_id}."
 
         top_message = getattr(topic, "top_message", None)
