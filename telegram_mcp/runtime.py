@@ -80,7 +80,7 @@ from telegram_mcp.floodgate import (
     TelegramRateLimitedError,
     TelegramRateLimitGate,
 )
-from telegram_mcp.singleton import try_lock_exclusive
+from telegram_mcp.singleton import SESSION_LOCK_ROOT, try_lock_exclusive
 
 from functools import wraps
 import telethon.errors.rpcerrorlist
@@ -807,11 +807,8 @@ def _parse_session_pool() -> List[str]:
 
 def _acquire_session(pool: List[str]) -> str:
     """Claim the first free session in the pool via an advisory file lock."""
-    lock_dir = os.path.join(tempfile.gettempdir(), "telegram-mcp-session-locks")
-    try:
-        os.makedirs(lock_dir, exist_ok=True)
-    except OSError:
-        lock_dir = tempfile.gettempdir()
+    lock_dir = SESSION_LOCK_ROOT / "session-locks"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for idx, session in enumerate(pool):
         # Preserve lock names across versions. This digest only identifies a local file.
         digest = hashlib.sha1(session.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]

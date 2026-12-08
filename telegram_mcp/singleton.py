@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import tempfile
 import time
 from pathlib import Path
 from typing import IO, Optional
@@ -104,7 +103,9 @@ try_lock_exclusive = _try_lock
 release_lock = _unlock
 
 
-DEFAULT_LOCK_DIR = Path(tempfile.gettempdir()) / "telegram-mcp-locks"
+# Processes launched by different parents can have different temporary directories.
+SESSION_LOCK_ROOT = Path.home() / ".local" / "state" / "telegram-mcp"
+DEFAULT_LOCK_DIR = SESSION_LOCK_ROOT / "locks"
 DEFAULT_GRACE_SECONDS = 20.0
 DEFAULT_POLL_INTERVAL = 0.5
 
@@ -118,7 +119,7 @@ class SessionLock:
 
     def __init__(self, label: str, session_identity: str, *, lock_dir: Path = DEFAULT_LOCK_DIR):
         digest = hashlib.sha256(session_identity.encode("utf-8")).hexdigest()[:16]
-        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keyed by the session alone: with the label in the name, renaming an
         # account (e.g. "default" -> "work") let an old and a new process both
         # connect the same session, each holding its own lock file.
