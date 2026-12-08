@@ -532,11 +532,11 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
     # every captioned note. When there is text only the duration is added, read
     # off the message itself - opening the transcript cache for a record that
     # already carries a caption would cost one connection per listed message.
-    if text:
+    if text and transcription.is_transcribable(msg):
         duration = transcription.voice_duration(msg)
         if duration is not None:
             d["duration"] = duration
-    else:
+    elif not text:
         voice_info = transcription.voice_attachment_info(msg, chat_id)
         if voice_info is not None:
             if voice_info["duration"] is not None:
