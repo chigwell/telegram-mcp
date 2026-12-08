@@ -1432,7 +1432,7 @@ async def _video_transcript(cl, entity, msg, path, info, start, end, whole, nume
         return [], None, _speech_too_large(engine)
     failure = log_and_format_error(
         "view_video",
-        RuntimeError(result.get("error") or str(status)),
+        result.get("exception") or RuntimeError(result.get("error") or str(status)),
         message_id=getattr(msg, "id", None),
         engine=engine,
     )

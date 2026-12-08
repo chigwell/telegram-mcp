@@ -1997,7 +1997,7 @@ async def transcribe_voice(
         if result["status"] == "error":
             return log_and_format_error(
                 "transcribe_voice",
-                RuntimeError(result.get("error", "unknown error")),
+                result.get("exception") or RuntimeError(result.get("error", "unknown error")),
                 chat_id=chat_id,
                 message_id=message_id,
                 engine=chosen_engine,
