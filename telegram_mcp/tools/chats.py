@@ -197,13 +197,11 @@ async def _allowed_topic_top(cl, entity, allowed_topics):
         candidates = []
         for topic in topic_rows:
             top = by_id.get(getattr(topic, "top_message", None))
-            if top is not None and message_topic_id(top, True) in allowed_topics:
+            if getattr(top, "date", None) is not None and (
+                message_topic_id(top, True) in allowed_topics
+            ):
                 candidates.append(top)
-        return max(
-            candidates,
-            key=lambda m: (getattr(m, "date", None), getattr(m, "id", 0)),
-            default=None,
-        )
+        return max(candidates, key=lambda m: (m.date, m.id), default=None)
     except FloodWaitError:
         raise
     except Exception:
@@ -847,8 +845,8 @@ async def list_chats(
     unmuted_only: bool = False,
     archived: Optional[bool] = None,
     with_about: bool = False,
-    include_last_message: bool = False,
     account: Optional[str] = None,
+    include_last_message: bool = False,
 ) -> str:
     """
     List available chats with metadata.
