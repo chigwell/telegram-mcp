@@ -4756,7 +4756,6 @@ async def export_unread_messages(
     except Exception as e:
         return log_and_format_error(
             "export_unread_messages",
-            "export_chat_history",
             e,
             chat_ids=chat_ids,
             output_path=output_path,
