@@ -1563,6 +1563,19 @@ def _parse_allowed_chat_ids(
     allowed: set[Union[int, str]] = set()
     for token in tokens:
         if allow_topics:
+            if ":" in token and _TOPIC_ENTRY_RE.fullmatch(token) is None:
+                # A `chat:topic` entry whose topic is 0, negative or malformed falls
+                # through to the username path and matches no chat, so the allowlist
+                # stays enabled and refuses everything. Say so: the logger's level is
+                # ERROR, which is why this is reported at that level and not as a
+                # warning nobody would see. The message stays a constant literal and
+                # never carries the entry: every persistent log line in this package
+                # is privacy-safe (tests/test_error_logging.py).
+                logger.error(
+                    "TELEGRAM_ALLOWED_CHAT_IDS has a chat:topic entry whose topic is "
+                    "not a positive integer; it matches no chat, and while the "
+                    "allowlist is enabled that entry allows nothing"
+                )
             token, _topic = _split_topic_entry(token)
         if _NUMERIC_CHAT_ID_RE.fullmatch(token):
             allowed.add(int(token))
