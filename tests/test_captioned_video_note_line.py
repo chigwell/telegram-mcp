@@ -54,3 +54,17 @@ def test_a_text_message_line_has_no_voice_label():
     msg = types.Message(id=8, peer_id=types.PeerUser(42), date=DATE, message="hello")
     msg._sender = SimpleNamespace(first_name="Ann", last_name=None, username=None)
     assert "voice " not in messages.format_message_line(msg)
+
+
+def test_captioned_note_line_uses_message_metadata_without_opening_cache(monkeypatch):
+    from telegram_mcp import transcription
+
+    def unexpected_lookup(*args, **kwargs):
+        raise AssertionError("Rendering a caption must not read the transcript cache")
+
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "on-demand")
+    monkeypatch.setattr(transcription, "get_cached_transcript", unexpected_lookup)
+
+    line = messages.format_message_line(_video_note("look at this"), chat_id=42)
+    assert "voice 0:09" in line
+    assert line.endswith("Message: look at this")

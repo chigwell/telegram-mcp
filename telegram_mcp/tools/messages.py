@@ -735,17 +735,14 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
         if rich_text:
             raw = sanitize_user_content(rich_text, max_length=MESSAGE_BODY_MAX_LENGTH)
             parts.append("rich")
-    voice_info = transcription.voice_attachment_info(msg, chat_id)
     if raw:
-        # A captioned video note keeps its caption as the text, but the duration is
-        # still part of what the message is: drop it and the line hides that the
-        # "text" came with a nine-second recording.
-        # The line joins fields with " | ", so every whitespace control that would
-        # break that shape is escaped, not just the newline.
         safe_text = raw.replace("\n", "\\n").replace("\t", "\\t")
-        if voice_info is not None and voice_info["duration"] is not None:
-            parts.append(f"voice {transcription.format_duration(voice_info['duration'])}")
+        if transcription.is_transcribable(msg):
+            duration = transcription.voice_duration(msg)
+            if duration is not None:
+                parts.append(f"voice {transcription.format_duration(duration)}")
     else:
+        voice_info = transcription.voice_attachment_info(msg, chat_id)
         safe_text = transcription.render_voice_text(voice_info) if voice_info else "[empty]"
     return " | ".join(parts) + f" | Message: {safe_text}"
 
