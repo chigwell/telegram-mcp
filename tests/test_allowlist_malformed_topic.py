@@ -45,3 +45,20 @@ def test_a_plain_chat_entry_says_nothing(caplog):
 
     assert ids == {-100123, "mychat"}
     assert caplog.records == []
+
+
+def test_a_malformed_config_is_reported_once_until_the_config_changes(monkeypatch, caplog):
+    from telegram_mcp import runtime
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-100456:0")
+    for _ in range(3):
+        assert runtime.is_chat_allowlist_enabled()
+        assert not runtime.is_chat_allowed(-100456)
+
+    entries = [record.message for record in caplog.records if "chat:topic" in record.message]
+    assert len(entries) == 1
+    assert "-100456:0" not in caplog.text
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-100456:5")
+    assert runtime.is_chat_allowed(-100456)
+    assert runtime.get_allowed_topics(-100456) == frozenset({5})
