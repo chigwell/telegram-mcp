@@ -24,7 +24,6 @@ from telegram_mcp.event_source import (
     EVENT_NAME,
     EventError,
     event_allowed,
-    event_definition,
     message_event,
     normalize_arguments,
     utc_timestamp,
@@ -35,6 +34,8 @@ from telegram_mcp.event_source import (
     replay_start,
     require_scope,
 )
+
+from telegram_mcp.event_source import event_definition  # noqa: F401 - public re-export
 
 logger = logging.getLogger(__name__)
 DEFAULT_TTL_MS = 3_600_000

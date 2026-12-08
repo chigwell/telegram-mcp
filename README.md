@@ -100,7 +100,25 @@ The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every r
 
 ## Development
 
-Run `uv run pytest` for the test suite. Build the searchable tool reference from the registered tools with `uv run --locked --no-dev --group docs python scripts/build_docs.py`.
+Install the Git hooks once with `uv run --locked pre-commit install`. Commits check staged Python files with the locked versions of Black and Flake8. Dockerfile and Compose edits run their own checks. To check the whole tree, run `uv run --locked pre-commit run --all-files`.
+
+Every PR runs the full test suite and builds the Python distributions and Docker images. To run these checks locally:
+
+```sh
+bash scripts/test_coverage.sh
+uv build && uv run --locked python scripts/check_wheel.py
+docker compose --env-file .env.example config --no-env-resolution --quiet
+docker build --target production .
+docker build --target development .
+```
+
+The PR summary shows branch coverage for all shipped Python code. The 80% minimum applies to the combined coverage of `main.py`, `sanitize.py`, and `telegram_mcp/runtime.py`.
+
+Security checks run Bandit on shipped code and compare locked dependencies against the PR base with Trivy. Only newly introduced Critical package advisories fail the dependency check. The built production image has a separate informational report because Docker resolves `requirements.txt` independently of `uv.lock`.
+
+After the workflows are available on the default branch, require **Check Linting & Formatting**, **Pytest With Coverage**, **Build Docker Image (Multistage)** and **Security** in the main branch ruleset. Preserve the release deploy key bypass.
+
+Build the searchable tool reference from the registered tools with `uv run --locked --no-dev --group docs python scripts/build_docs.py`.
 
 [Tool implementations](telegram_mcp/tools/) · [Release history](https://github.com/chigwell/telegram-mcp/releases) · [Apache 2.0 license](LICENSE) · [Vendored Floodgate license](telegram_mcp/floodgate/rate_limiter.py)
 

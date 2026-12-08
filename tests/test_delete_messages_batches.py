@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from telethon import functions, types
+from telethon import functions
 from telethon.tl.types import Channel, ChatPhotoEmpty
 
 from telegram_mcp.tools import messages

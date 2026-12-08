@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import hashlib
 import hmac
 import json
 import os
@@ -610,7 +609,6 @@ async def test_max_age_does_not_change_non_replay_subscription(manager, receiver
 
 def test_webhooks_belong_to_the_current_http_application(monkeypatch, tmp_path, receiver):
     from telegram_mcp.event_protocol import install_events
-    from telegram_mcp.transport.stdio import run_stdio_async
 
     monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", "t" * 32)
     server = FastMCP("separate-apps", stateless_http=True)

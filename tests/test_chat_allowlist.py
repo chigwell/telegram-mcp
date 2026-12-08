@@ -12,8 +12,6 @@ from telethon.tl.types import Channel, Chat, User
 import main
 from telegram_mcp import runtime
 from telegram_mcp.runtime import (
-    ALLOWED_CHAT_IDS,
-    ChatAccessDeniedError,
     _parse_allowed_chat_ids,
     check_chat_access,
     get_effective_allowed_chat_ids,

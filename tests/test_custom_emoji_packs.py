@@ -3,12 +3,11 @@
 import inspect
 import json
 from datetime import datetime, timezone
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from mcp.server.fastmcp import Context, Image
-from telethon import functions, types
+from mcp.server.fastmcp import Image
+from telethon import types
 from telethon.errors.rpcerrorlist import StickersetInvalidError
 
 from telegram_mcp.runtime import mcp
