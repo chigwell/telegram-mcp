@@ -2442,11 +2442,19 @@ def rich_message_media(msg) -> List[Dict[str, Any]]:
             for item in node:
                 _walk(item)
             return
-        for kind, field, pool in _RICH_MEDIA_KINDS:
-            media_id = getattr(node, field, None)
-            if media_id is not None:
-                out.append({"type": kind, "id": media_id, "media": pools[pool].get(media_id)})
-                break
+        # PageBlockDocument is checked by class: TextCustomEmoji and TextImage also
+        # carry a document_id, and neither is an attachment.
+        if isinstance(node, types.PageBlockDocument):
+            media_id = node.document_id
+            out.append(
+                {"type": "document", "id": media_id, "media": pools["documents"].get(media_id)}
+            )
+        else:
+            for kind, field, pool in _RICH_MEDIA_KINDS:
+                media_id = getattr(node, field, None)
+                if media_id is not None:
+                    out.append({"type": kind, "id": media_id, "media": pools[pool].get(media_id)})
+                    break
         for child in getattr(node, "__dict__", {}).values():
             _walk(child)
 
