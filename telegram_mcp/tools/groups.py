@@ -402,7 +402,9 @@ async def create_channel(
         result = await cl(
             functions.channels.CreateChannelRequest(title=title, about=about, megagroup=megagroup)
         )
-        return f"Channel '{sanitize_name(title)}' created with ID: {result.chats[0].id}"
+        return (
+            f"Channel '{sanitize_name(title)}' created with ID: {get_marked_id(result.chats[0])}"
+        )
     except Exception as e:
         return log_and_format_error(
             "create_channel", e, title=title, about=about, megagroup=megagroup
