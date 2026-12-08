@@ -10,6 +10,31 @@ os.environ.setdefault("TELEGRAM_SESSION_NAME", "test_session")
 
 
 @pytest.fixture
+def setup_file_sender(tmp_path, monkeypatch):
+    """Use the supplied Telegram client and return the allowed directory of test files."""
+    from telegram_mcp import runtime
+    from telegram_mcp.tools import media
+
+    root = (tmp_path / "root").resolve()
+    root.mkdir()
+    for name in ("shot.png", "one.png", "two.png"):
+        (root / name).write_bytes(b"png")
+
+    async def resolve_entity(chat_id, cl):
+        return f"entity:{chat_id}"
+
+    monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [root])
+    monkeypatch.setattr(media, "resolve_entity", resolve_entity)
+
+    def setup(client):
+        monkeypatch.setattr(media, "clients", {"default": client})
+        monkeypatch.setattr(media, "get_client", lambda account=None: client)
+        return root
+
+    return setup
+
+
+@pytest.fixture
 def transcript_cache_dir(tmp_path, monkeypatch):
     """Isolated, per-test SQLite transcript cache directory."""
     d = tmp_path / "transcripts"
