@@ -608,9 +608,13 @@ def _load_whisper_model(settings: tuple):
     return model
 
 
-def _run_whisper(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
+def _whisper_inference(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
     model = _load_whisper_model(settings)
-    segments, info = model.transcribe(io.BytesIO(data), language=language, vad_filter=True)
+    return model.transcribe(io.BytesIO(data), language=language, vad_filter=True)
+
+
+def _run_whisper(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
+    segments, info = _whisper_inference(data, settings, language)
     # segments is a lazy generator: the actual decoding happens here, so it
     # must be consumed inside the worker thread.
     text = "".join(segment.text for segment in segments).strip()
@@ -683,8 +687,7 @@ def _segments(raw) -> list:
 
 
 def _run_whisper_segments(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
-    model = _load_whisper_model(settings)
-    segments, info = model.transcribe(io.BytesIO(data), language=language, vad_filter=True)
+    segments, info = _whisper_inference(data, settings, language)
     return _segments(list(segments)), getattr(info, "language", None)
 
 
