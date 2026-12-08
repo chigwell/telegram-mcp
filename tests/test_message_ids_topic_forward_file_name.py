@@ -100,7 +100,7 @@ async def test_batch_forward_into_topic_uses_top_msg_id(fwd_client):
     result = await messages.forward_messages("source", [10, 11], "destination", topic_id=962)
 
     assert result == (
-        "2 messages forwarded from source to destination (topic 962). "
+        "Telegram acknowledged forward requests for 2 IDs from source to destination (topic 962). "
         "Destination message IDs: not returned by Telegram."
     )
     assert fwd_client.legacy == []
