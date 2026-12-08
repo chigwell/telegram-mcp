@@ -1255,7 +1255,7 @@ async def resolve_username(username: str, account: Optional[str] = None) -> str:
 
         return json.dumps(entity_info, indent=2, ensure_ascii=False)
     except Exception as e:
-        return log_and_format_error("normalize_username", "resolve_username", e, username=username)
+        return log_and_format_error("resolve_username", e, username=username)
 
 
 @mcp.tool(
