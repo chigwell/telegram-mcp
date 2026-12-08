@@ -5,12 +5,9 @@ import sys
 import json
 import time
 import asyncio
-import sqlite3
 import logging
-import mimetypes
 import unicodedata
 import inspect
-from contextvars import ContextVar
 
 # Ensure sys.stderr is reconfigured for UTF-8 on Windows where possible
 if hasattr(sys.stderr, "reconfigure"):
