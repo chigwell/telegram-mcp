@@ -84,6 +84,28 @@ lock.release()
         proc.wait(timeout=5)
 
 
+def test_legacy_shared_lock_and_partial_acquisition(tmp_path, monkeypatch):
+    from telegram_mcp import singleton
+
+    monkeypatch.setattr(singleton, "DEFAULT_LOCK_DIR", tmp_path / "state" / "locks")
+    monkeypatch.setattr(singleton.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("TELEGRAM_LEGACY_TMPDIRS", raising=False)
+    old = SessionLock("default", "shared", lock_dir=tmp_path / "telegram-mcp-locks")
+    new = SessionLock("default", "shared")
+    old.acquire(shared=True)
+    try:
+        with pytest.raises(SessionLockError):
+            new.acquire(grace_seconds=0)
+        # The failed exclusive claim released its stable file, and shared mode
+        # must also stay shared when taking the compatibility lock.
+        new.acquire(grace_seconds=0, shared=True)
+        new.release()
+    finally:
+        old.release()
+    new.acquire(grace_seconds=0)
+    new.release()
+
+
 def test_session_identity_variants():
     class DummySession:
         def __init__(self, filename=None, save_val=None):
