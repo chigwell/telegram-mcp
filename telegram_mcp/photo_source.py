@@ -155,11 +155,12 @@ async def find_photo_reference(
 
 def _thumbnail_size_index(photo: Any) -> Optional[int]:
     available_sizes = getattr(photo, "sizes", None) or []
-    widths = [(index, getattr(size, "w", 0) or 0) for index, size in enumerate(available_sizes)]
-    within_target = [index for index, width in widths if 0 < width <= THUMBNAIL_TARGET_PIXELS]
-    if within_target:
-        return within_target[-1]
-    return None
+    selected_index = None
+    for index, size in enumerate(available_sizes):
+        width = getattr(size, "w", 0) or 0
+        if 0 < width <= THUMBNAIL_TARGET_PIXELS:
+            selected_index = index
+    return selected_index
 
 
 async def download_photo_bytes(
