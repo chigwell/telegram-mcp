@@ -1,6 +1,6 @@
 # Getting started
 
-You need Python 3.10 or later, [uv](https://docs.astral.sh/uv/getting-started/installation/), and a Telegram account. Get your API ID and API hash from [Telegram's developer portal](https://my.telegram.org/apps).
+You need Python 3.11 or later, [uv](https://docs.astral.sh/uv/getting-started/installation/), and a Telegram account. Get your API ID and API hash from [Telegram's developer portal](https://my.telegram.org/apps).
 
 ## Install the server
 

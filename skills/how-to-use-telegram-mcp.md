@@ -12,7 +12,7 @@ The **Telegram MCP Server** bridges frontier AI assistants (Claude Desktop, Clau
 
 ## 2. Requirements
 
-- **Python:** 3.10 or higher.
+- **Python:** 3.11 or higher.
 - **Telegram API Credentials:** `api_id` and `api_hash` obtained from [my.telegram.org/apps](https://my.telegram.org/apps).
 - **Telegram Session:** A valid session string or Telethon `.session` file.
 - **MCP Client Host:** Claude Desktop, Cursor, Claude Code, or any MCP-compatible environment.
