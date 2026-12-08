@@ -2579,14 +2579,11 @@ async def _ids_outside_chat(cl, entity, message_ids: List[int]) -> List[int]:
     """
     if isinstance(entity, Channel):
         return []
-    outside = []
-    # GetMessagesRequest is capped at 100 IDs per request as well, so the ownership
-    # check has to walk the same batches the delete does.
-    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
-        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
-        found = await cl.get_messages(entity, ids=list(chunk))
-        outside.extend(message_id for message_id, msg in zip(chunk, found) if msg is None)
-    return outside
+    # Telethon chunks ID lookups and filters out messages from other chats.
+    # Require a matching returned row for every ID before an unscoped delete.
+    found = await cl.get_messages(entity, ids=list(message_ids))
+    confirmed = {msg.id for msg in found if msg is not None}
+    return [message_id for message_id in message_ids if message_id not in confirmed]
 
 
 @mcp.tool(
@@ -2707,17 +2704,12 @@ async def delete_chat_history(
         )
 
 
-async def _delete_messages_in_batches(cl, entity, message_ids, revoke) -> int:
-    """Delete in the 100-ID batches Telegram accepts; return the affected count."""
-    pts_count = 0
-    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
-        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
-        if isinstance(entity, Channel):
-            result = await cl(functions.channels.DeleteMessagesRequest(channel=entity, id=chunk))
-        else:
-            result = await cl(functions.messages.DeleteMessagesRequest(id=chunk, revoke=revoke))
-        pts_count += getattr(result, "pts_count", 0)
-    return pts_count
+async def _delete_message_batch(cl, entity, message_ids, revoke):
+    if isinstance(entity, Channel):
+        request = functions.channels.DeleteMessagesRequest(channel=entity, id=message_ids)
+    else:
+        request = functions.messages.DeleteMessagesRequest(id=message_ids, revoke=revoke)
+    return await cl(request)
 
 
 @mcp.tool(
@@ -2738,15 +2730,21 @@ async def delete_messages_bulk(
     account: Optional[str] = None,
 ) -> str:
     """
-    Delete multiple messages in a single call. If any ID is not a message of chat_id,
-    nothing is deleted. Lists longer than 100 IDs are sent in batches, the limit
-    Telegram accepts per request.
+    Delete messages from a chat in batches of up to 100 IDs.
+
+    Before deleting from a private chat or basic group, the tool verifies that
+    every ID belongs to that chat. Telegram scopes channel and supergroup
+    deletions to the supplied peer. Each batch takes effect independently.
+    If a later request fails, check the chat before retrying that batch.
 
     Args:
         chat_id: Chat ID or username.
         message_ids: List of message IDs to delete.
         revoke: If True, delete for both parties (default True). Ignored for channels.
     """
+    acknowledged = 0
+    submitted = 0
+    pts_count = 0
     try:
         cl = get_client(account)
         await ensure_connected(cl)
@@ -2765,7 +2763,12 @@ async def delete_messages_bulk(
                 f"Message(s) {', '.join(map(str, outside))} are not in chat {chat_id}; "
                 "nothing was deleted."
             )
-        pts_count = await _delete_messages_in_batches(cl, entity, message_ids, revoke)
+        for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
+            batch = message_ids[start : start + DELETE_MESSAGES_CHUNK]
+            submitted += len(batch)
+            affected = await _delete_message_batch(cl, entity, batch, revoke)
+            acknowledged += len(batch)
+            pts_count += getattr(affected, "pts_count", 0)
         record_audit_event(
             tool="delete_messages_bulk",
             chat_id=chat_id,
@@ -2776,42 +2779,48 @@ async def delete_messages_bulk(
             extra={"pts_count": pts_count},
         )
         return f"Deleted {pts_count} of {len(message_ids)} messages from chat {chat_id}."
-    except telethon.errors.rpcerrorlist.MessageIdInvalidError:
+    except (Exception, asyncio.CancelledError) as error:
+        refusals = {
+            telethon.errors.rpcerrorlist.MessageIdInvalidError: (
+                "Cannot delete messages: one or more message IDs are invalid."
+            ),
+            telethon.errors.rpcerrorlist.ChatAdminRequiredError: (
+                "Cannot delete messages: admin privileges are required."
+            ),
+        }
+        reply = refusals.get(type(error))
+        outcome = "refused" if reply else "error"
+        if acknowledged:
+            outcome = "partial"
         record_audit_event(
             tool="delete_messages_bulk",
             chat_id=chat_id,
-            outcome="refused: MessageIdInvalidError",
+            outcome=f"{outcome}: {type(error).__name__}",
             account=account,
             message_ids=message_ids,
             revoke=revoke,
+            extra={
+                "acknowledged_ids": acknowledged,
+                "submitted_ids": submitted,
+                "pts_count": pts_count,
+            },
         )
-        return "Cannot delete messages: one or more message IDs are invalid."
-    except telethon.errors.rpcerrorlist.ChatAdminRequiredError:
-        record_audit_event(
-            tool="delete_messages_bulk",
-            chat_id=chat_id,
-            outcome="refused: ChatAdminRequiredError",
-            account=account,
-            message_ids=message_ids,
-            revoke=revoke,
-        )
-        return "Cannot delete messages: admin privileges are required."
-    except Exception as e:
-        record_audit_event(
-            tool="delete_messages_bulk",
-            chat_id=chat_id,
-            outcome=f"error: {type(e).__name__}",
-            account=account,
-            message_ids=message_ids,
-            revoke=revoke,
-        )
-        return log_and_format_error(
-            "delete_messages_bulk",
-            e,
-            chat_id=chat_id,
-            message_ids=message_ids,
-            revoke=revoke,
-        )
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        if reply is None:
+            reply = log_and_format_error(
+                "delete_messages_bulk",
+                error,
+                chat_id=chat_id,
+                message_ids=message_ids,
+                revoke=revoke,
+            )
+        if acknowledged:
+            reply += (
+                f" Telegram acknowledged deletion requests for the first {acknowledged} of "
+                f"{len(message_ids)} IDs. Check the chat before retrying the failed batch."
+            )
+        return reply
 
 
 @mcp.tool(
