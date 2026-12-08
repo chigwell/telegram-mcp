@@ -678,6 +678,27 @@ async def export_contacts(account: Optional[str] = None) -> str:
         return log_and_format_error("export_contacts", e)
 
 
+# contacts.getBlocked answers at most 100 peers per request; a full page means another follows.
+_BLOCKED_USERS_PAGE = 100
+_BLOCKED_USERS_MAX_PAGES = 1000
+
+
+async def _blocked_users(cl) -> list:
+    """Every blocked peer, read page by page past Telegram's 100-entry cap."""
+    users = []
+    offset = 0
+    for _ in range(_BLOCKED_USERS_MAX_PAGES):
+        result = await cl(
+            functions.contacts.GetBlockedRequest(offset=offset, limit=_BLOCKED_USERS_PAGE)
+        )
+        users.extend(getattr(result, "users", None) or [])
+        blocked = getattr(result, "blocked", None) or []
+        if len(blocked) < _BLOCKED_USERS_PAGE:
+            break
+        offset += len(blocked)
+    return users
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Get Blocked Users", openWorldHint=True, readOnlyHint=True)
 )
@@ -689,8 +710,8 @@ async def get_blocked_users(account: Optional[str] = None) -> str:
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        result = await cl(functions.contacts.GetBlockedRequest(offset=0, limit=100))
-        return json.dumps([format_entity(u) for u in result.users], indent=2, ensure_ascii=False)
+        users = await _blocked_users(cl)
+        return json.dumps([format_entity(u) for u in users], indent=2, ensure_ascii=False)
     except Exception as e:
         return log_and_format_error("get_blocked_users", e)
 
