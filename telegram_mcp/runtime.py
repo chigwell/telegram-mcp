@@ -2188,6 +2188,8 @@ def format_entity(entity) -> Dict[str, Any]:
     if hasattr(entity, "title"):
         result["name"] = sanitize_name(entity.title)
         result["type"] = "group" if isinstance(entity, Chat) else "channel"
+        if getattr(entity, "username", None):
+            result["username"] = entity.username
     elif hasattr(entity, "first_name"):
         name_parts = []
         if entity.first_name:
