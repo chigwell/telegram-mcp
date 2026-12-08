@@ -683,7 +683,7 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
         parts.append(f"reply to {reply_to_id}")
     reply_quote = get_reply_quote(msg)
     if reply_quote:
-        preview = reply_quote["text"].replace("\n", " ")
+        preview = reply_quote["text"].replace("\n", " ").replace("\t", " ")
         if len(preview) > 60:
             preview = preview[:60] + "…"
         parts.append(f'quoting "{preview}"')
@@ -736,14 +736,15 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
             raw = sanitize_user_content(rich_text, max_length=MESSAGE_BODY_MAX_LENGTH)
             parts.append("rich")
     if raw:
-        safe_text = raw.replace("\n", "\\n").replace("\t", "\\t")
+        text = raw
         if transcription.is_transcribable(msg):
             duration = transcription.voice_duration(msg)
             if duration is not None:
                 parts.append(f"voice {transcription.format_duration(duration)}")
     else:
         voice_info = transcription.voice_attachment_info(msg, chat_id)
-        safe_text = transcription.render_voice_text(voice_info) if voice_info else "[empty]"
+        text = transcription.render_voice_text(voice_info) if voice_info else "[empty]"
+    safe_text = text.replace("\n", "\\n").replace("\t", "\\t")
     return " | ".join(parts) + f" | Message: {safe_text}"
 
 
