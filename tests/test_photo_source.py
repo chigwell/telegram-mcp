@@ -282,6 +282,12 @@ async def test_thumbnail_download_picks_the_largest_size_within_target():
     assert client.requested_thumb == 1
 
 
+def test_thumbnail_selection_uses_last_matching_size_in_original_order():
+    photo = _Photo(1, sizes=[_Size(320), _Size(1280), _Size(90), _Size(0)])
+
+    assert photo_source._thumbnail_size_index(photo) == 2
+
+
 @pytest.mark.asyncio
 async def test_full_download_requests_no_thumbnail():
     client = _Client()
