@@ -2089,7 +2089,12 @@ async def get_message_context(
             record["is_target"] = msg.id == message_id
 
             replied_id = message_reply_id(msg)
-            if replied_id:
+            reply_peer = getattr(getattr(msg, "reply_to", None), "reply_to_peer_id", None)
+            # This tool only expands replies within the requested chat. Telegram's
+            # reply ID refers to the peer in the header when that field is present.
+            if replied_id and (
+                reply_peer is None or utils.get_peer_id(reply_peer) == numeric_chat_id
+            ):
                 try:
                     replied_msg = await cl.get_messages(chat, ids=replied_id)
                     if replied_msg and in_allowed_topics(replied_msg, allowed_topics):
