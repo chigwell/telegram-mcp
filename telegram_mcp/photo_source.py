@@ -95,18 +95,22 @@ async def _list_chat_avatar_references(client, entity, limit: int) -> List[Photo
     return references
 
 
+def _message_photo_reference(message: Any, photo: Any) -> PhotoReference:
+    return PhotoReference(
+        identifier=message.id,
+        photo=photo,
+        is_current=False,
+        taken_at=getattr(message, "date", None),
+        caption=getattr(message, "message", "") or "",
+    )
+
+
 async def _list_message_photo_references(client, entity, limit: int) -> List[PhotoReference]:
     photo_messages = await client.get_messages(
         entity, limit=limit, filter=types.InputMessagesFilterPhotos()
     )
     return [
-        PhotoReference(
-            identifier=message.id,
-            photo=message.photo,
-            is_current=False,
-            taken_at=getattr(message, "date", None),
-            caption=getattr(message, "message", "") or "",
-        )
+        _message_photo_reference(message, message.photo)
         for message in photo_messages
         if getattr(message, "photo", None) is not None
     ]
@@ -138,13 +142,7 @@ async def find_photo_reference(
         photo = getattr(message, "photo", None)
         if photo is None:
             return None
-        return PhotoReference(
-            identifier=message.id,
-            photo=photo,
-            is_current=False,
-            taken_at=getattr(message, "date", None),
-            caption=getattr(message, "message", "") or "",
-        )
+        return _message_photo_reference(message, photo)
 
     references = await list_photo_references(client, entity, resolved_source, search_depth)
     if not references:

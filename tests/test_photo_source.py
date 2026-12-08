@@ -127,6 +127,27 @@ async def test_message_photos_are_addressed_by_message_id_and_keep_captions():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caption", ["on the balcony", "", None])
+async def test_listed_and_direct_message_photo_references_match(caption):
+    when = datetime.datetime(2026, 8, 22, tzinfo=datetime.timezone.utc)
+    message = _PhotoMessage(9001, _Photo(1), caption=caption, date=when)
+    client = _Client(messages=[message])
+    entity = _Channel()
+
+    listed = await photo_source.list_photo_references(
+        client, entity, photo_source.MESSAGE_SOURCE, 10
+    )
+    found = await photo_source.find_photo_reference(
+        client, entity, photo_source.MESSAGE_SOURCE, message.id, 10
+    )
+
+    assert found == listed[0]
+    assert found.photo is message.photo
+    assert found.taken_at == when
+    assert found.caption == (caption or "")
+
+
+@pytest.mark.asyncio
 async def test_message_source_applies_to_users_too_without_hitting_avatar_history():
     client = _Client(messages=[_PhotoMessage(5, _Photo(1))])
 
