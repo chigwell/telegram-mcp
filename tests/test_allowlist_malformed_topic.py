@@ -22,7 +22,9 @@ def test_a_malformed_topic_entry_is_reported(caplog, raw):
         ids = runtime._parse_allowed_chat_ids(raw, allow_topics=True)
 
     assert ids == {raw}
-    assert any(raw in record.getMessage() for record in caplog.records), caplog.text
+    # The message is a constant literal and never carries the entry: every
+    # persistent log line in this package is privacy-safe (test_error_logging).
+    assert any("chat:topic" in record.getMessage() for record in caplog.records), caplog.text
 
 
 def test_a_well_formed_entry_says_nothing(caplog):
