@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, List, Optional
 
 from telethon.tl import functions, types
-from telethon.tl.types import Channel, Chat, User
+from telethon.tl.types import User
 
 AVATAR_SOURCE = "avatars"
 MESSAGE_SOURCE = "messages"
@@ -175,10 +175,3 @@ async def download_photo_bytes(
             if downloaded:
                 return downloaded
     return await client.download_media(reference.photo, file=bytes)
-
-
-def peer_supports_source(entity: Any, source: str) -> bool:
-    """Whether the peer can serve the source at all, used to explain empty results."""
-    if validate_source(source) == MESSAGE_SOURCE:
-        return isinstance(entity, (Chat, Channel, User))
-    return True
