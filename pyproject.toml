@@ -83,6 +83,9 @@ dev = [
     "pytest-asyncio>=1.3.0",
     "pytest-cov>=6.0.0",
 ]
+security = [
+    "bandit==1.9.4",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1772,14 +1772,6 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
         # Try checking the invite before joining
         invite_info = None
         try:
-            from telethon.errors import (
-                InviteHashExpiredError,
-                InviteHashInvalidError,
-                UserAlreadyParticipantError,
-                ChatAdminRequiredError,
-                UsersTooMuchError,
-            )
-
             # Try to check invite info first (will often fail if not a member)
             invite_info = await cl(functions.messages.CheckChatInviteRequest(hash=hash))
         except Exception:

@@ -1,5 +1,3 @@
-import pytest
-
 from telegram_mcp.tools import profile
 
 

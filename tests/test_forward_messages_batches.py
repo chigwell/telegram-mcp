@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from telethon import functions, types
+from telethon import types
 from telethon.tl.types import User
 
 from telegram_mcp.tools import messages

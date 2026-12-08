@@ -2,9 +2,9 @@
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Dict, Optional, Union
 
-from mcp.server.fastmcp import Context, FastMCP, Image
+from mcp.server.fastmcp import Context, Image
 from mcp.types import ToolAnnotations
 from telethon import functions, types
 from telethon.errors.rpcerrorlist import StickersetInvalidError

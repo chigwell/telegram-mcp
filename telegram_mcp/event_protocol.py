@@ -22,7 +22,6 @@ from telegram_mcp.event_source import (
     require_scope,
     EVENT_NAME,
     EventError,
-    event_allowed,
     event_definition,
     message_event,
     normalize_arguments,

@@ -18,7 +18,8 @@ if hasattr(sys.stderr, "reconfigure"):
 from contextlib import contextmanager
 from contextvars import ContextVar
 from difflib import SequenceMatcher
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from datetime import timedelta  # noqa: F401 - re-exported for tool modules
 from enum import Enum
 from typing import List, Dict, NamedTuple, Optional, Union, Any, Iterable, get_args
 from pathlib import Path
@@ -26,11 +27,13 @@ from urllib.parse import unquote, urlparse
 
 # Third-party libraries
 from dotenv import find_dotenv, load_dotenv
-from mcp.server.fastmcp import FastMCP, Context, Image
+from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.fastmcp import Image  # noqa: F401 - re-exported for media tools
 from mcp.server.fastmcp.exceptions import ToolError
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-from mcp.types import Annotations, ImageContent, TextContent, ToolAnnotations
+from mcp.types import Annotations, ImageContent, TextContent
+from mcp.types import ToolAnnotations  # noqa: F401 - used by tool decorators
 from mcp.shared.exceptions import McpError
 from pythonjsonlogger.json import JsonFormatter
 from telethon import TelegramClient, functions, types, utils
@@ -43,6 +46,8 @@ from telethon.tl.types import (
     ChatForbidden,
     Channel,
     ChannelForbidden,
+)
+from telethon.tl.types import (  # noqa: F401 - shared types exported to tool modules
     ChatAdminRights,
     ChatBannedRights,
     ChannelParticipantsKicked,
@@ -83,6 +88,8 @@ from sanitize import (
     MESSAGE_BODY_MAX_LENGTH,
     sanitize_user_content,
     sanitize_name,
+)
+from sanitize import (  # noqa: F401 - shared helpers exported to tool modules
     sanitize_dict,
     format_tool_result,
 )
@@ -806,7 +813,8 @@ def _acquire_session(pool: List[str]) -> str:
     except OSError:
         lock_dir = tempfile.gettempdir()
     for idx, session in enumerate(pool):
-        digest = hashlib.sha1(session.encode("utf-8")).hexdigest()[:16]
+        # Preserve lock names across versions. This digest only identifies a local file.
+        digest = hashlib.sha1(session.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
         lock_path = os.path.join(lock_dir, f"session-{digest}.lock")
         try:
             # "a+", not "w": on Windows the lock covers the first byte, and

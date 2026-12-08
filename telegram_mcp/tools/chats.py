@@ -2,7 +2,6 @@
 
 import secrets
 import struct
-import logging
 from datetime import timezone
 
 from telethon.errors import BotMethodInvalidError, FloodWaitError
