@@ -4,10 +4,13 @@ from telegram_mcp.runtime import *
 from typing import Final, Optional
 import weakref
 
-from telethon.errors import PhoneNotOccupiedError, PhoneNumberInvalidError
+from telethon.errors import FloodWaitError, PhoneNotOccupiedError, PhoneNumberInvalidError
 
 from telegram_mcp.resolve_phone_limit import ResolvePhoneLimiter
 from telegram_mcp.tools.messages import append_first_sent_message_id
+
+# messages.getCommonChats returns at most 100 chats per request.
+_COMMON_CHATS_PAGE_LIMIT = 100
 
 
 @mcp.tool(
@@ -211,6 +214,23 @@ async def get_direct_chat_by_contact(contact_query: str, account: Optional[str] 
         return log_and_format_error("get_direct_chat_by_contact", e, contact_query=contact_query)
 
 
+async def _list_common_chats(cl, contact):
+    """Every chat shared with a contact, read page by page (100 per request)."""
+    common = []
+    max_id = 0
+    while True:
+        page = await cl(
+            functions.messages.GetCommonChatsRequest(
+                user_id=contact, max_id=max_id, limit=_COMMON_CHATS_PAGE_LIMIT
+            )
+        )
+        chats = getattr(page, "chats", None) or []
+        common.extend(chats)
+        if len(chats) < _COMMON_CHATS_PAGE_LIMIT or chats[-1].id == max_id:
+            return common
+        max_id = chats[-1].id
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Get Contact Chats", openWorldHint=True, readOnlyHint=True)
 )
@@ -254,7 +274,7 @@ async def get_contact_chats(contact_id: Union[int, str], account: Optional[str] 
 
         # Look for common groups/channels
         try:
-            common = await cl.get_common_chats(contact)
+            common = await _list_common_chats(cl, contact)
             for chat in common:
                 if (
                     is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
@@ -267,8 +287,14 @@ async def get_contact_chats(contact_id: Union[int, str], account: Optional[str] 
                         "type": get_entity_type(chat),
                     }
                 )
+        except FloodWaitError:
+            raise
         except Exception:
-            pass
+            # Shared chats are optional context: keep the direct chat but leave a
+            # trace, so a broken common-chats read cannot hide again.
+            logging.getLogger("telegram_mcp").warning(
+                "get_contact_chats: could not read the shared chats of this contact"
+            )
 
         if not records:
             return f"No chats found with {contact_name} (ID: {contact_id})."

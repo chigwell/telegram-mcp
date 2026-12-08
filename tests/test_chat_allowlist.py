@@ -846,8 +846,9 @@ async def test_get_contact_chats_hides_unallowed_common_chats(monkeypatch):
         async def get_dialogs(self, **kwargs):
             return [SimpleNamespace(entity=ivan, unread_count=0)]
 
-        async def get_common_chats(self, entity, **kwargs):
-            return [allowed, forbidden]
+        async def __call__(self, request):
+            assert isinstance(request, functions.messages.GetCommonChatsRequest)
+            return SimpleNamespace(chats=[allowed, forbidden])
 
     async def fake_resolve(identifier, cl=None):
         return ivan
