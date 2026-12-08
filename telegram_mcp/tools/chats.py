@@ -1120,12 +1120,15 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
                 if sender:
                     sender_name = person_name(sender) or getattr(sender, "title", "Unknown")
                 sender_name = sanitize_name(sender_name.strip() or "Unknown")
+                text = last_msg.message
+                if not text:
+                    # Block-format posts leave .message empty and keep the words
+                    # in .rich_message; without this the post reads as "[empty]".
+                    text = rich_message_text(last_msg)
                 record["last_message"] = {
                     "sender": sender_name,
                     "date": last_msg.date,
-                    "text": sanitize_user_content(
-                        last_msg.message, max_length=MESSAGE_BODY_MAX_LENGTH
-                    ),
+                    "text": sanitize_user_content(text, max_length=MESSAGE_BODY_MAX_LENGTH),
                     **get_link_metadata(last_msg),
                 }
         except Exception:
