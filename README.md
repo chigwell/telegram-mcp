@@ -37,7 +37,7 @@ If any old lock directory is unknown, inaccessible, in another filesystem namesp
 
 ## Quick start
 
-Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install from this repository. The `telegram-mcp` package on PyPI belongs to a different project.
+Use Python 3.11+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install from this repository. The `telegram-mcp` package on PyPI belongs to a different project.
 
 ```sh
 git clone https://github.com/chigwell/telegram-mcp.git
