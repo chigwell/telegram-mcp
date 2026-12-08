@@ -7,6 +7,7 @@ try:
 except UnsafeInstallationError as exc:
     raise SystemExit(str(exc)) from None
 
+import sqlite3
 import sys
 from telethon.errors import AuthKeyDuplicatedError, BotMethodInvalidError
 
