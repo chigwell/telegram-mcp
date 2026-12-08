@@ -221,27 +221,26 @@ def _summary(stats: Any, entity: Any) -> Dict[str, Any]:
     return result
 
 
+def _interaction_counters(counter: Any, id_field: str, identifier: int) -> Dict[str, Any]:
+    return {
+        id_field: identifier,
+        "views": counter.views,
+        "forwards": counter.forwards,
+        "reactions": counter.reactions,
+    }
+
+
 def _channel_details(stats: Any) -> Dict[str, Any]:
     """Recent post and story counters of a broadcast channel."""
     counters = stats.recent_posts_interactions or []
     return {
         "recent_posts": [
-            {
-                "message_id": c.msg_id,
-                "views": c.views,
-                "forwards": c.forwards,
-                "reactions": c.reactions,
-            }
+            _interaction_counters(c, "message_id", c.msg_id)
             for c in counters
             if isinstance(c, types.PostInteractionCountersMessage)
         ],
         "recent_stories": [
-            {
-                "story_id": c.story_id,
-                "views": c.views,
-                "forwards": c.forwards,
-                "reactions": c.reactions,
-            }
+            _interaction_counters(c, "story_id", c.story_id)
             for c in counters
             if isinstance(c, types.PostInteractionCountersStory)
         ],
