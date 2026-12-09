@@ -136,6 +136,7 @@ async def invite_to_group(
                 return "Error: A requested user could not be found."
 
         try:
+            failures = []
             if isinstance(entity, Channel):
                 # Supergroup or broadcast channel
                 result = await cl(
@@ -159,22 +160,12 @@ async def invite_to_group(
                 else:
                     invited_count = len(users_to_add) - len(missing)
                 already = len(users_to_add) - invited_count - len(missing)
-                msg = (
-                    f"Successfully invited {invited_count} users "
-                    f"to {sanitize_name(entity.title)}"
-                )
-                if already:
-                    msg += f" ({already} already a participant)"
-                if missing:
-                    msg += f" (not added: {', '.join(map(str, missing))})"
-                return msg
             else:
                 # Basic group (telethon Chat): channels.InviteToChannel cannot be used
                 # (it casts to InputChannel and fails). Add each user individually via
                 # messages.AddChatUser instead.
                 invited_count = 0
                 already = 0
-                failures = []
                 missing = []
                 for user in users_to_add:
                     try:
@@ -196,16 +187,14 @@ async def invite_to_group(
                     ) as ue:
                         failures.append(f"{getattr(user, 'id', user)}: {type(ue).__name__}")
 
-                msg = (
-                    f"Successfully invited {invited_count} users to {sanitize_name(entity.title)}"
-                )
-                if already:
-                    msg += f" ({already} already a participant)"
-                if failures:
-                    msg += f" (failed: {'; '.join(failures)})"
-                if missing:
-                    msg += f" (not added: {', '.join(map(str, missing))})"
-                return msg
+            msg = f"Successfully invited {invited_count} users to {sanitize_name(entity.title)}"
+            if already:
+                msg += f" ({already} already a participant)"
+            if failures:
+                msg += f" (failed: {'; '.join(failures)})"
+            if missing:
+                msg += f" (not added: {', '.join(map(str, missing))})"
+            return msg
         except telethon.errors.rpcerrorlist.UserNotMutualContactError:
             return (
                 "Error: Cannot invite users who are not mutual contacts. "
