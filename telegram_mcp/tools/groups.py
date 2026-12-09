@@ -8,6 +8,18 @@ from telegram_mcp.runtime import *
 from telegram_mcp.runtime import _is_flood_wait
 
 
+def _participant_record(participant) -> dict:
+    """Format the common fields shown for a group participant."""
+    record = {
+        "id": participant.id,
+        "name": sanitize_name(person_name(participant)),
+    }
+    username = getattr(participant, "username", None)
+    if username:
+        record["username"] = sanitize_name(username)
+    return record
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Create Group", openWorldHint=True, destructiveHint=True)
 )
@@ -356,16 +368,7 @@ async def get_participants(
         if not participants:
             return format_tool_result([])
 
-        records = []
-        for p in participants:
-            rec = {
-                "id": p.id,
-                "name": sanitize_name(person_name(p)),
-            }
-            uname = getattr(p, "username", None)
-            if uname:
-                rec["username"] = sanitize_name(uname)
-            records.append(rec)
+        records = [_participant_record(p) for p in participants]
         result = format_tool_result(records)
 
         # Only an actual extra participant establishes another page.
@@ -1459,16 +1462,7 @@ async def get_admins(chat_id: Union[int, str], account: Optional[str] = None) ->
             participants = await _basic_group_admins(cl, entity)
         else:
             participants = await cl.get_participants(entity, filter=ChannelParticipantsAdmins())
-        records = []
-        for p in participants:
-            rec = {
-                "id": p.id,
-                "name": sanitize_name(person_name(p)),
-            }
-            uname = getattr(p, "username", None)
-            if uname:
-                rec["username"] = sanitize_name(uname)
-            records.append(rec)
+        records = [_participant_record(p) for p in participants]
         return format_tool_result(records) if records else "No admins found."
     except Exception as e:
         return log_and_format_error("get_admins", e, chat_id=chat_id)
@@ -1592,16 +1586,7 @@ async def get_banned_users(chat_id: Union[int, str], account: Optional[str] = No
         if isinstance(entity, types.Chat):
             return "No banned users: a basic group has no ban list."
         participants = await cl.get_participants(entity, filter=ChannelParticipantsKicked(q=""))
-        records = []
-        for p in participants:
-            rec = {
-                "id": p.id,
-                "name": sanitize_name(person_name(p)),
-            }
-            uname = getattr(p, "username", None)
-            if uname:
-                rec["username"] = sanitize_name(uname)
-            records.append(rec)
+        records = [_participant_record(p) for p in participants]
         return format_tool_result(records) if records else "No banned users found."
     except Exception as e:
         return log_and_format_error("get_banned_users", e, chat_id=chat_id)
