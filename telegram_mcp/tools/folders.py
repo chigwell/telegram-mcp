@@ -11,7 +11,7 @@ class _FolderValidationError(ValidationError):
     """Validation messages authored here contain no caller or provider payload."""
 
 
-_FOLDER_FLAGS = (
+_DISPLAY_FOLDER_FLAGS = (
     "contacts",
     "non_contacts",
     "groups",
@@ -20,8 +20,8 @@ _FOLDER_FLAGS = (
     "exclude_muted",
     "exclude_read",
     "exclude_archived",
-    "title_noanimate",
 )
+_FOLDER_FLAGS = (*_DISPLAY_FOLDER_FLAGS, "title_noanimate")
 _PEER_FIELDS = {
     "include_chat_ids": "include_peers",
     "pinned_chat_ids": "pinned_peers",
@@ -116,6 +116,10 @@ async def _snapshot_self_id(cl, filters):
 
 def _folder_title_text(title):
     return title.text if isinstance(title, TextWithEntities) else title
+
+
+def _folder_display_flags(folder):
+    return {name: getattr(folder, name, False) for name in _DISPLAY_FOLDER_FLAGS}
 
 
 def _folder_state(f, self_id=None):
@@ -463,14 +467,7 @@ async def list_folders(account: Optional[str] = None) -> str:
                     "id": f.id,
                     "title": sanitize_name(_folder_title_text(f.title)),
                     "emoticon": getattr(f, "emoticon", None),
-                    "contacts": getattr(f, "contacts", False),
-                    "non_contacts": getattr(f, "non_contacts", False),
-                    "groups": getattr(f, "groups", False),
-                    "broadcasts": getattr(f, "broadcasts", False),
-                    "bots": getattr(f, "bots", False),
-                    "exclude_muted": getattr(f, "exclude_muted", False),
-                    "exclude_read": getattr(f, "exclude_read", False),
-                    "exclude_archived": getattr(f, "exclude_archived", False),
+                    **_folder_display_flags(f),
                     "included_peers_count": len(getattr(f, "include_peers", [])),
                     "excluded_peers_count": len(getattr(f, "exclude_peers", [])),
                     "pinned_peers_count": len(getattr(f, "pinned_peers", [])),
@@ -592,16 +589,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         if isinstance(target_folder, DialogFilterChatlist):
             folder_data["type"] = "shared"
         else:
-            folder_data["filters"] = {
-                "contacts": getattr(target_folder, "contacts", False),
-                "non_contacts": getattr(target_folder, "non_contacts", False),
-                "groups": getattr(target_folder, "groups", False),
-                "broadcasts": getattr(target_folder, "broadcasts", False),
-                "bots": getattr(target_folder, "bots", False),
-                "exclude_muted": getattr(target_folder, "exclude_muted", False),
-                "exclude_read": getattr(target_folder, "exclude_read", False),
-                "exclude_archived": getattr(target_folder, "exclude_archived", False),
-            }
+            folder_data["filters"] = _folder_display_flags(target_folder)
 
         return json.dumps(folder_data, indent=2, default=json_serializer, ensure_ascii=False)
     except Exception as e:

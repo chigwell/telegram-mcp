@@ -117,6 +117,39 @@ def parsed(result):
 
 
 @pytest.mark.asyncio
+async def test_private_folder_display_flags_match_and_preserve_values(client):
+    client.filters[1] = private_folder(
+        contacts=True,
+        non_contacts=False,
+        groups=None,
+        pinned_peers=[],
+        include_peers=[],
+        exclude_peers=[],
+    )
+    expected = {
+        "contacts": True,
+        "non_contacts": False,
+        "groups": None,
+        "broadcasts": False,
+        "bots": True,
+        "exclude_muted": True,
+        "exclude_read": True,
+        "exclude_archived": True,
+    }
+    listing = parsed(await folders.list_folders())["folders"][0]
+    detail = parsed(await folders.get_folder(2))
+    assert {name: listing[name] for name in expected} == expected
+    assert detail["filters"] == expected
+
+
+def test_folder_display_flags_default_only_missing_values():
+    flags = folders._folder_display_flags(SimpleNamespace(contacts=None, groups=True))
+    assert flags["contacts"] is None
+    assert flags["groups"] is True
+    assert flags["bots"] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
 async def test_folder_titles_preserve_raw_snapshot_and_sanitize_display(client, shared, wrapped):
