@@ -214,21 +214,48 @@ async def get_direct_chat_by_contact(contact_query: str, account: Optional[str] 
         return log_and_format_error("get_direct_chat_by_contact", e, contact_query=contact_query)
 
 
+_COMMON_CHATS_INCOMPLETE_REASON = "common_chats_unavailable"
+_COMMON_CHATS_INCOMPLETE_DETAIL = (
+    "Telegram did not return every shared chat; results include only the "
+    "pages fetched before the failure."
+)
+
+
 async def _list_common_chats(cl, contact):
-    """Every chat shared with a contact, read page by page (100 per request)."""
+    """Every chat shared with a contact, read page by page (100 per request).
+
+    Returns ``(chats, failed)``. ``failed`` is true when a later page could
+    not be read, so the caller can keep the chats already fetched and mark the
+    answer incomplete instead of presenting a partial list as a full one.
+    """
     common = []
     max_id = 0
-    while True:
-        page = await cl(
-            functions.messages.GetCommonChatsRequest(
-                user_id=contact, max_id=max_id, limit=_COMMON_CHATS_PAGE_LIMIT
+    try:
+        while True:
+            page = await cl(
+                functions.messages.GetCommonChatsRequest(
+                    user_id=contact, max_id=max_id, limit=_COMMON_CHATS_PAGE_LIMIT
+                )
             )
-        )
-        chats = getattr(page, "chats", None) or []
-        common.extend(chats)
-        if len(chats) < _COMMON_CHATS_PAGE_LIMIT or chats[-1].id == max_id:
-            return common
-        max_id = chats[-1].id
+            chats = getattr(page, "chats", None) or []
+            common.extend(chats)
+            if not chats:
+                return common, False
+            last_id = chats[-1].id
+            # messages.chatsSlice carries the total count, so a page shorter
+            # than the request limit can still have chats waiting behind it.
+            page_total = getattr(page, "count", None)
+            more_than_page = isinstance(page_total, int) and len(common) < page_total
+            if not more_than_page and len(chats) < _COMMON_CHATS_PAGE_LIMIT:
+                return common, False
+            if last_id == max_id:
+                # The cursor did not move; another request would replay the page.
+                return common, False
+            max_id = last_id
+    except FloodWaitError:
+        raise
+    except Exception:
+        return common, True
 
 
 @mcp.tool(
@@ -273,39 +300,42 @@ async def get_contact_chats(contact_id: Union[int, str], account: Optional[str] 
                 break
 
         # Look for common groups/channels
-        try:
-            common = await _list_common_chats(cl, contact)
-            for chat in common:
-                if (
-                    is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
-                ) and not is_chat_allowed(get_marked_id(chat), chat):
-                    continue
-                records.append(
-                    {
-                        "chat_id": get_marked_id(chat),
-                        "title": sanitize_name(chat.title),
-                        "type": get_entity_type(chat),
-                    }
-                )
-        except FloodWaitError:
-            raise
-        except Exception:
-            # Shared chats are optional context: keep the direct chat but leave a
-            # trace, so a broken common-chats read cannot hide again.
+        common, common_failed = await _list_common_chats(cl, contact)
+        if common_failed:
+            # Shared chats are optional context: keep the direct chat and the
+            # pages already fetched, but mark the answer incomplete so a failed
+            # page cannot look like the end of the list.
             logging.getLogger("telegram_mcp").warning(
-                "get_contact_chats: could not read the shared chats of this contact"
+                "get_contact_chats: shared-chat pagination stopped early"
+            )
+        for chat in common:
+            if (
+                is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
+            ) and not is_chat_allowed(get_marked_id(chat), chat):
+                continue
+            records.append(
+                {
+                    "chat_id": get_marked_id(chat),
+                    "title": sanitize_name(chat.title),
+                    "type": get_entity_type(chat),
+                }
             )
 
+        metadata = {
+            "contact_name": contact_name,
+            "contact_id": contact_id,
+        }
+        if common_failed:
+            metadata["incomplete"] = True
+            metadata["reason"] = _COMMON_CHATS_INCOMPLETE_REASON
+            metadata["detail"] = _COMMON_CHATS_INCOMPLETE_DETAIL
+
         if not records:
+            if common_failed:
+                return format_tool_result([], metadata=metadata)
             return f"No chats found with {contact_name} (ID: {contact_id})."
 
-        return format_tool_result(
-            records,
-            metadata={
-                "contact_name": contact_name,
-                "contact_id": contact_id,
-            },
-        )
+        return format_tool_result(records, metadata=metadata)
     except Exception as e:
         return log_and_format_error("get_contact_chats", e, contact_id=contact_id)
 
