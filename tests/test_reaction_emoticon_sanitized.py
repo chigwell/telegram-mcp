@@ -19,7 +19,9 @@ from telegram_mcp.tools import messages
 
 class _Client:
     def __init__(self, emoticon):
-        self.message = SimpleNamespace(reactions=SimpleNamespace(results=[SimpleNamespace(count=1)]))
+        self.message = SimpleNamespace(
+            reactions=SimpleNamespace(results=[SimpleNamespace(count=1)])
+        )
         self.reactions = [
             SimpleNamespace(
                 peer_id=PeerUser(user_id=7),
