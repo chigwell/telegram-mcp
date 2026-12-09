@@ -330,6 +330,19 @@ def _relationship_flags(user) -> dict:
     return _flags_that_are_set(user, ("contact", "mutual_contact", "close_friend", "is_self"))
 
 
+def _birthday_string(full_user):
+    """Format a visible birthday as YYYY-MM-DD or --MM-DD when year is hidden."""
+    birthday = getattr(full_user, "birthday", None)
+    if birthday is None:
+        return None
+    day = getattr(birthday, "day", None)
+    month = getattr(birthday, "month", None)
+    year = getattr(birthday, "year", None)
+    if not day or not month:
+        return None
+    return f"{year:04d}-{month:02d}-{day:02d}" if year else f"--{month:02d}-{day:02d}"
+
+
 def _business_profile(full_user) -> dict:
     profile = {}
 
@@ -395,22 +408,7 @@ async def get_full_user(username: Union[int, str], account: Optional[str] = None
             except Exception:
                 personal_channel = str(personal_channel_id)
 
-        # Birthday is exposed in UserFull for Premium users who set it and allow
-        # contacts to see it. The `year` component is optional (often hidden).
-        # Returns ISO `YYYY-MM-DD` when year is present, else `--MM-DD` (vCard
-        # RFC 6350 style for year-less dates); None when not available.
-        birthday = getattr(full_user, "birthday", None)
-        birthday_str = None
-        if birthday is not None:
-            b_day = getattr(birthday, "day", None)
-            b_month = getattr(birthday, "month", None)
-            b_year = getattr(birthday, "year", None)
-            if b_day and b_month:
-                birthday_str = (
-                    f"{b_year:04d}-{b_month:02d}-{b_day:02d}"
-                    if b_year
-                    else f"--{b_month:02d}-{b_day:02d}"
-                )
+        birthday_str = _birthday_string(full_user)
 
         result = {
             "id": user.id if user else None,
