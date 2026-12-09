@@ -1654,6 +1654,22 @@ async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = Non
         return log_and_format_error("get_invite_link", e, chat_id=chat_id)
 
 
+def _existing_invite_message(chat: Any) -> str:
+    if is_chat_blocked(get_marked_id(chat), chat):
+        return "Already a member of this chat."
+    chat_title = sanitize_name(getattr(chat, "title", "Unknown Chat"))
+    return f"You are already a member of this chat: {chat_title}"
+
+
+def _joined_invite_message(result: Any) -> str:
+    if result and hasattr(result, "chats") and result.chats:
+        if is_chat_blocked(get_marked_id(result.chats[0]), result.chats[0]):
+            return "Joined chat via invite hash."
+        chat_title = sanitize_name(getattr(result.chats[0], "title", "Unknown Chat"))
+        return f"Successfully joined chat: {chat_title}"
+    return "Joined chat via invite hash."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Join Chat By Link", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1688,19 +1704,11 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
             pass
 
         if getattr(invite_info, "chat", None):
-            if is_chat_blocked(get_marked_id(invite_info.chat), invite_info.chat):
-                return "Already a member of this chat."
-            chat_title = sanitize_name(getattr(invite_info.chat, "title", "Unknown Chat"))
-            return f"You are already a member of this chat: {chat_title}"
+            return _existing_invite_message(invite_info.chat)
 
         # Join the chat using the hash
         result = await cl(functions.messages.ImportChatInviteRequest(hash=hash_part))
-        if result and hasattr(result, "chats") and result.chats:
-            if is_chat_blocked(get_marked_id(result.chats[0]), result.chats[0]):
-                return "Joined chat via invite hash."
-            chat_title = sanitize_name(getattr(result.chats[0], "title", "Unknown Chat"))
-            return f"Successfully joined chat: {chat_title}"
-        return "Joined chat via invite hash."
+        return _joined_invite_message(result)
     except Exception as e:
         err_str = str(e).lower()
         if "expired" in err_str:
@@ -1779,20 +1787,12 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
             pass
 
         if getattr(invite_info, "chat", None):
-            if is_chat_blocked(get_marked_id(invite_info.chat), invite_info.chat):
-                return "Already a member of this chat."
-            chat_title = sanitize_name(getattr(invite_info.chat, "title", "Unknown Chat"))
-            return f"You are already a member of this chat: {chat_title}"
+            return _existing_invite_message(invite_info.chat)
 
         # Join the chat using the hash
         try:
             result = await cl(functions.messages.ImportChatInviteRequest(hash=hash))
-            if result and hasattr(result, "chats") and result.chats:
-                if is_chat_blocked(get_marked_id(result.chats[0]), result.chats[0]):
-                    return "Joined chat via invite hash."
-                chat_title = sanitize_name(getattr(result.chats[0], "title", "Unknown Chat"))
-                return f"Successfully joined chat: {chat_title}"
-            return "Joined chat via invite hash."
+            return _joined_invite_message(result)
         except Exception as join_err:
             err_str = str(join_err).lower()
             if "expired" in err_str:
