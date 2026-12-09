@@ -39,6 +39,12 @@ SEND_AS_PREMIUM_REQUIRED = (
 )
 
 
+def _peer_person_name(entity) -> str:
+    """Join the name parts present on a peer, without adding a fallback label."""
+    parts = (getattr(entity, "first_name", None), getattr(entity, "last_name", None))
+    return " ".join(part for part in parts if part)
+
+
 def _numeric_chat_id(raw_id: Union[int, str]) -> Union[int, str]:
     """A numeric string as int, the way @validate_id converts it for other tools.
 
@@ -577,11 +583,7 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
         if fo is not None:
             chat = getattr(fo, "chat", None)
             if chat is not None:
-                title = getattr(chat, "title", None) or " ".join(
-                    x
-                    for x in (getattr(chat, "first_name", None), getattr(chat, "last_name", None))
-                    if x
-                )
+                title = getattr(chat, "title", None) or _peer_person_name(chat)
                 if title:
                     finfo["from_chat"] = sanitize_name(title)
                 uname = getattr(chat, "username", None)
@@ -592,14 +594,7 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
                 finfo["from_chat_id"] = fwd_chat_id
             sender = getattr(fo, "sender", None)
             if sender is not None:
-                sname = " ".join(
-                    x
-                    for x in (
-                        getattr(sender, "first_name", None),
-                        getattr(sender, "last_name", None),
-                    )
-                    if x
-                )
+                sname = _peer_person_name(sender)
                 if sname:
                     finfo["from_user"] = sanitize_name(sname)
 
@@ -2136,14 +2131,7 @@ async def get_send_as(chat_id: Union[int, str], account: Optional[str] = None) -
         for allowed in result.peers:
             peer_id = telethon.utils.get_peer_id(allowed.peer)
             entity = entities.get(peer_id)
-            name = getattr(entity, "title", None) or " ".join(
-                part
-                for part in (
-                    getattr(entity, "first_name", None),
-                    getattr(entity, "last_name", None),
-                )
-                if part
-            )
+            name = getattr(entity, "title", None) or _peer_person_name(entity)
             records.append(
                 {
                     "id": peer_id,
