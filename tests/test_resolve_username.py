@@ -23,6 +23,76 @@ def test_normalize_username_variants():
     assert normalize_username("   ") == ""
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://t.me/durov/123",
+        "t.me/durov/123?single",
+        "https://t.me/s/durov",
+        "https://t.me/s/durov/123",
+        "https://telegram.me/durov",
+        "telegram.me/durov/123",
+        "HTTPS://T.ME/durov",
+        "https://www.t.me/durov",
+        "t.me/durov#x",
+    ],
+)
+def test_normalize_username_post_and_preview_links(link):
+    assert normalize_username(link) == "durov"
+
+
+def test_normalize_username_preview_of_reserved_word_channel():
+    assert normalize_username("https://t.me/s/share/123") == "share"
+
+
+@pytest.mark.parametrize(
+    "link, expected",
+    [
+        ("https://t.me/c/1626974925/42", "c/1626974925/42"),
+        ("https://t.me/joinchat/AAAA", "joinchat/AAAA"),
+        ("https://t.me/+AbCdEf", "+AbCdEf"),
+        ("https://t.me/addstickers/Foo", "addstickers/Foo"),
+        ("https://t.me/boost/durov", "boost/durov"),
+        ("https://t.me/login/123", "login/123"),
+        ("https://t.me/share/url", "share/url"),
+        ("https://www.t.me/share?url=https%3A%2F%2Fexample.com", "https://www.t.me/share"),
+        ("https://telegram.me/proxy?server=x&port=443&secret=abc", "https://telegram.me/proxy"),
+        ("https://t.me/c/1626974925/42/?single", "c/1626974925/42/"),
+        ("https://telegram.me/joinchat/AAAA", "https://telegram.me/joinchat/AAAA"),
+        ("https://www.t.me/+AbC", "https://www.t.me/+AbC"),
+        ("HTTPS://T.ME/c/1/2", "HTTPS://T.ME/c/1/2"),
+        ("https://t.me/S/durov", "S/durov"),
+        ("https://t.me/JoinChat/AAAA", "JoinChat/AAAA"),
+        ("https://t.me/durov/\u0661\u0662\u0663", "durov/\u0661\u0662\u0663"),
+        ("@durov#x", "durov#x"),
+        ("durov/?x", "durov/"),
+    ],
+)
+def test_normalize_username_keeps_other_link_paths(link, expected):
+    """Inputs that are not a plain username link give the same result as before."""
+    assert normalize_username(link) == expected
+
+
+@pytest.mark.asyncio
+async def test_resolve_username_accepts_post_link(monkeypatch):
+    """A post_link from a forwarded message resolves its channel."""
+    mock_response = SimpleNamespace(
+        peer=types.PeerChannel(channel_id=987654321),
+        users=[],
+        chats=[SimpleNamespace(id=987654321, title="Durov's Channel", broadcast=True)],
+    )
+    cl = AsyncMock()
+    cl.return_value = mock_response
+    monkeypatch.setattr(chats, "get_client", lambda account=None: cl)
+    monkeypatch.setattr(chats, "ensure_connected", AsyncMock())
+
+    data = json.loads(await resolve_username("https://t.me/durov/123"))
+
+    assert cl.call_args[0][0].username == "durov"
+    assert data["username"] == "durov"
+    assert data["peer_type"] == "channel"
+
+
 @pytest.mark.asyncio
 async def test_resolve_username_user_success(monkeypatch):
     mock_user = SimpleNamespace(
