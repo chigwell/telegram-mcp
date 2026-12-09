@@ -4502,6 +4502,35 @@ async def save_draft(
         return log_and_format_error("save_draft", e, chat_id=chat_id)
 
 
+def _draft_record(draft, peer_id):
+    """Prepare a draft's public fields after its chat and topic have been checked."""
+    draft_data = {
+        "peer_id": peer_id,
+        "message": sanitize_user_content(
+            getattr(draft, "message", ""),
+            max_length=MESSAGE_BODY_MAX_LENGTH,
+        ),
+        **get_custom_emoji_metadata(draft),
+        **get_link_metadata(draft),
+        "date": draft.date.isoformat() if hasattr(draft, "date") and draft.date else None,
+        "no_webpage": getattr(draft, "no_webpage", False),
+        "reply_to_msg_id": (
+            draft.reply_to.reply_to_msg_id
+            if hasattr(draft, "reply_to") and draft.reply_to
+            else None
+        ),
+    }
+    entities = getattr(draft, "entities", None)
+    if entities:
+        from telethon.extensions import html as _html
+
+        draft_data["message_html"] = sanitize_user_content(
+            _html.unparse(getattr(draft, "message", "") or "", entities),
+            max_length=16384,
+        )
+    return draft_data
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Get Drafts", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def get_drafts(account: Optional[str] = None) -> str:
@@ -4567,35 +4596,7 @@ async def get_drafts(account: Optional[str] = None) -> str:
                         if allowed_topics is not None and draft_topic not in allowed_topics:
                             continue
 
-                    draft_data = {
-                        "peer_id": peer_id,
-                        "message": sanitize_user_content(
-                            getattr(draft, "message", ""),
-                            max_length=MESSAGE_BODY_MAX_LENGTH,
-                        ),
-                        **get_custom_emoji_metadata(draft),
-                        **get_link_metadata(draft),
-                        "date": (
-                            draft.date.isoformat()
-                            if hasattr(draft, "date") and draft.date
-                            else None
-                        ),
-                        "no_webpage": getattr(draft, "no_webpage", False),
-                        "reply_to_msg_id": (
-                            draft.reply_to.reply_to_msg_id
-                            if hasattr(draft, "reply_to") and draft.reply_to
-                            else None
-                        ),
-                    }
-                    entities = getattr(draft, "entities", None)
-                    if entities:
-                        from telethon.extensions import html as _html
-
-                        draft_data["message_html"] = sanitize_user_content(
-                            _html.unparse(getattr(draft, "message", "") or "", entities),
-                            max_length=16384,
-                        )
-                    drafts_info.append(draft_data)
+                    drafts_info.append(_draft_record(draft, peer_id))
 
         if not drafts_info:
             return "No drafts found."
