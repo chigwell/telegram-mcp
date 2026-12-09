@@ -114,12 +114,16 @@ async def _snapshot_self_id(cl, filters):
     return None
 
 
+def _folder_title_text(title):
+    return title.text if isinstance(title, TextWithEntities) else title
+
+
 def _folder_state(f, self_id=None):
     if isinstance(f, DialogFilterDefault):
         return {"id": 0, "type": "system", "editable": False}
     shared = isinstance(f, DialogFilterChatlist)
     definition = {
-        "title": f.title.text if isinstance(f.title, TextWithEntities) else f.title,
+        "title": _folder_title_text(f.title),
         "title_entities": [entity.to_dict() for entity in getattr(f.title, "entities", [])],
         "emoticon": getattr(f, "emoticon", None),
         "color": getattr(f, "color", None),
@@ -455,13 +459,9 @@ async def list_folders(account: Optional[str] = None) -> str:
                 continue
 
             if isinstance(f, DialogFilter):
-                # Handle title which can be str or TextWithEntities
-                title = f.title
-                if isinstance(title, TextWithEntities):
-                    title = title.text
                 folder_data = {
                     "id": f.id,
-                    "title": sanitize_name(title),
+                    "title": sanitize_name(_folder_title_text(f.title)),
                     "emoticon": getattr(f, "emoticon", None),
                     "contacts": getattr(f, "contacts", False),
                     "non_contacts": getattr(f, "non_contacts", False),
@@ -479,12 +479,9 @@ async def list_folders(account: Optional[str] = None) -> str:
 
             elif isinstance(f, DialogFilterChatlist):
                 # Shared folders use DialogFilterChatlist type
-                title = f.title
-                if isinstance(title, TextWithEntities):
-                    title = title.text
                 folder_data = {
                     "id": f.id,
-                    "title": sanitize_name(title),
+                    "title": sanitize_name(_folder_title_text(f.title)),
                     "emoticon": getattr(f, "emoticon", None),
                     "type": "shared",
                     "included_peers_count": len(getattr(f, "include_peers", [])),
@@ -583,14 +580,9 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         excluded_chats = await _folder_chats(getattr(target_folder, "exclude_peers", []), cl)
         pinned_chats = await _folder_chats(getattr(target_folder, "pinned_peers", []), cl)
 
-        # Handle title which can be str or TextWithEntities
-        title = target_folder.title
-        if isinstance(title, TextWithEntities):
-            title = title.text
-
         folder_data = {
             "id": target_folder.id,
-            "title": sanitize_name(title),
+            "title": sanitize_name(_folder_title_text(target_folder.title)),
             "emoticon": getattr(target_folder, "emoticon", None),
             "included_chats": included_chats,
             "excluded_chats": excluded_chats,
@@ -954,11 +946,7 @@ async def delete_folder(folder_id: int, account: Optional[str] = None) -> str:
         for f in result.filters:
             if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
                 folder_exists = True
-                # Handle title which can be str or TextWithEntities
-                title = f.title
-                if isinstance(title, TextWithEntities):
-                    title = title.text
-                folder_title = title
+                folder_title = _folder_title_text(f.title)
                 break
 
         if not folder_exists:
@@ -1122,8 +1110,7 @@ async def get_chatlist_invite(link: str, account: Optional[str] = None) -> str:
             lines += _chatlist_section("Not joined yet", result.missing_peers, entities_by_peer_id)
             return "\n".join(lines)
 
-        title = result.title
-        title = title.text if isinstance(title, TextWithEntities) else title
+        title = _folder_title_text(result.title)
         lines = [f"Shared folder '{sanitize_name(title)}' (not added yet)"]
         lines += _chatlist_section("Chats", result.peers, entities_by_peer_id)
         return "\n".join(lines)
