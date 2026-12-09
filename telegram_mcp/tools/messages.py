@@ -4375,7 +4375,9 @@ async def get_message_reactions(
             user_id = reaction.peer_id.user_id if hasattr(reaction.peer_id, "user_id") else None
             emoji = None
             if isinstance(reaction.reaction, ReactionEmoji):
-                emoji = reaction.reaction.emoticon
+                emoji = sanitize_user_content(
+                    reaction.reaction.emoticon, max_length=64, preserve_emoji=True
+                )
             elif isinstance(reaction.reaction, ReactionCustomEmoji):
                 emoji = f"custom:{reaction.reaction.document_id}"
 
