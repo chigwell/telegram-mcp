@@ -81,6 +81,24 @@ async def set_profile_photo(
 _PHOTO_PAGE_SIZE = 100
 
 
+async def _find_own_profile_photo(cl, photo_id: Optional[int]):
+    """Read the current photo, or page through avatar history for a specific ID."""
+    limit = 1 if photo_id is None else _PHOTO_PAGE_SIZE
+    offset = 0
+    while True:
+        page = await cl(
+            functions.photos.GetUserPhotosRequest(
+                user_id="me", offset=offset, max_id=0, limit=limit
+            )
+        )
+        for photo in page.photos:
+            if photo_id is None or photo.id == photo_id:
+                return photo
+        if len(page.photos) < limit:
+            return None
+        offset += len(page.photos)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Delete Profile Photo", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -107,29 +125,15 @@ async def delete_profile_photo(
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        if wanted is None:
-            photos = await cl(
-                functions.photos.GetUserPhotosRequest(user_id="me", offset=0, max_id=0, limit=1)
-            )
-            if not photos.photos:
+        photo = await _find_own_profile_photo(cl, wanted)
+        if photo is None:
+            if wanted is None:
                 return "No profile photo to delete."
-            await cl(functions.photos.DeletePhotosRequest(id=[photos.photos[0]]))
-            return "Profile photo deleted."
+            return f"No profile photo with id {wanted}."
 
-        offset = 0
-        while True:
-            page = await cl(
-                functions.photos.GetUserPhotosRequest(
-                    user_id="me", offset=offset, max_id=0, limit=_PHOTO_PAGE_SIZE
-                )
-            )
-            match = next((p for p in page.photos if p.id == wanted), None)
-            if match is not None:
-                break
-            if len(page.photos) < _PHOTO_PAGE_SIZE:
-                return f"No profile photo with id {wanted}."
-            offset += len(page.photos)
-        await cl(functions.photos.DeletePhotosRequest(id=[match]))
+        await cl(functions.photos.DeletePhotosRequest(id=[photo]))
+        if wanted is None:
+            return "Profile photo deleted."
         return f"Profile photo {wanted} deleted."
     except Exception as e:
         return log_and_format_error("delete_profile_photo", e, photo_id=photo_id)
