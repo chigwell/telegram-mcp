@@ -742,6 +742,41 @@ async def create_folder(
         return log_and_format_error("create_folder", e, ErrorCategory.FOLDER, title=title)
 
 
+def _copy_folder_with_peers(target_folder, pinned_peers, include_peers):
+    # Update the folder (keep all original attributes)
+    if isinstance(target_folder, DialogFilterChatlist):
+        updated_filter = DialogFilterChatlist(
+            id=target_folder.id,
+            title=target_folder.title,
+            emoticon=getattr(target_folder, "emoticon", None),
+            pinned_peers=pinned_peers,
+            include_peers=include_peers,
+            title_noanimate=getattr(target_folder, "title_noanimate", None),
+            color=getattr(target_folder, "color", None),
+        )
+    else:
+        updated_filter = DialogFilter(
+            id=target_folder.id,
+            title=target_folder.title,
+            emoticon=getattr(target_folder, "emoticon", None),
+            pinned_peers=pinned_peers,
+            include_peers=include_peers,
+            exclude_peers=list(getattr(target_folder, "exclude_peers", [])),
+            contacts=getattr(target_folder, "contacts", False),
+            non_contacts=getattr(target_folder, "non_contacts", False),
+            groups=getattr(target_folder, "groups", False),
+            broadcasts=getattr(target_folder, "broadcasts", False),
+            bots=getattr(target_folder, "bots", False),
+            exclude_muted=getattr(target_folder, "exclude_muted", False),
+            exclude_read=getattr(target_folder, "exclude_read", False),
+            exclude_archived=getattr(target_folder, "exclude_archived", False),
+            title_noanimate=getattr(target_folder, "title_noanimate", None),
+            color=getattr(target_folder, "color", None),
+        )
+
+    return updated_filter
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Add Chat to Folder", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -799,36 +834,7 @@ async def add_chat_to_folder(
         if pinned and not already_pinned:
             pinned_peers.append(peer)
 
-        # Update the folder (keep all original attributes)
-        if isinstance(target_folder, DialogFilterChatlist):
-            updated_filter = DialogFilterChatlist(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
-        else:
-            updated_filter = DialogFilter(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                exclude_peers=list(getattr(target_folder, "exclude_peers", [])),
-                contacts=getattr(target_folder, "contacts", False),
-                non_contacts=getattr(target_folder, "non_contacts", False),
-                groups=getattr(target_folder, "groups", False),
-                broadcasts=getattr(target_folder, "broadcasts", False),
-                bots=getattr(target_folder, "bots", False),
-                exclude_muted=getattr(target_folder, "exclude_muted", False),
-                exclude_read=getattr(target_folder, "exclude_read", False),
-                exclude_archived=getattr(target_folder, "exclude_archived", False),
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
+        updated_filter = _copy_folder_with_peers(target_folder, pinned_peers, include_peers)
 
         await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=updated_filter))
 
@@ -902,36 +908,7 @@ async def remove_chat_from_folder(
         ):
             return f"Chat {chat_id} was not in folder {folder_id}."
 
-        # Update the folder (keep all original attributes)
-        if isinstance(target_folder, DialogFilterChatlist):
-            updated_filter = DialogFilterChatlist(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
-        else:
-            updated_filter = DialogFilter(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                exclude_peers=list(getattr(target_folder, "exclude_peers", [])),
-                contacts=getattr(target_folder, "contacts", False),
-                non_contacts=getattr(target_folder, "non_contacts", False),
-                groups=getattr(target_folder, "groups", False),
-                broadcasts=getattr(target_folder, "broadcasts", False),
-                bots=getattr(target_folder, "bots", False),
-                exclude_muted=getattr(target_folder, "exclude_muted", False),
-                exclude_read=getattr(target_folder, "exclude_read", False),
-                exclude_archived=getattr(target_folder, "exclude_archived", False),
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
+        updated_filter = _copy_folder_with_peers(target_folder, pinned_peers, include_peers)
 
         await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=updated_filter))
 

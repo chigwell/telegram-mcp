@@ -499,3 +499,43 @@ async def test_saved_messages_can_be_added_by_stable_account_id(client, monkeypa
     assert isinstance(client.updates[0].filter.include_peers[0], types.InputPeerSelf)
     snapshot = parsed(await folders.get_folder_snapshot())
     assert snapshot["folders"][1]["definition"]["include_chat_ids"] == [99]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_chat_updates_preserve_folder_metadata(client, shared, action):
+    original = private_folder(
+        pinned_peers=[types.InputPeerUser(1, 101)],
+        include_peers=[types.InputPeerUser(1, 101), types.InputPeerUser(2, 202)],
+    )
+    if shared:
+        original = types.DialogFilterChatlist(
+            id=original.id,
+            title=original.title,
+            emoticon=original.emoticon,
+            color=original.color,
+            title_noanimate=original.title_noanimate,
+            pinned_peers=original.pinned_peers,
+            include_peers=original.include_peers,
+        )
+    client.filters[1] = original
+    before = original.to_dict()
+
+    if action == "add":
+        result = await folders.add_chat_to_folder(folder_id=2, chat_id=3, pinned=True)
+        assert result == "Chat 3 added to folder 2 (pinned)."
+        expected_included, expected_pinned = [1, 2, 3], [1, 3]
+    else:
+        result = await folders.remove_chat_from_folder(folder_id=2, chat_id=1)
+        assert result == "Chat 1 removed from folder 2."
+        expected_included, expected_pinned = [2], []
+
+    assert len(client.updates) == 1
+    updated = client.updates[0].filter
+    assert type(updated) is type(original)
+    assert [peer.user_id for peer in updated.include_peers] == expected_included
+    assert [peer.user_id for peer in updated.pinned_peers] == expected_pinned
+    after = updated.to_dict()
+    for key in before.keys() - {"include_peers", "pinned_peers"}:
+        assert after[key] == before[key]
