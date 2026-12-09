@@ -302,6 +302,34 @@ def _title_entities(data, text):
     return result
 
 
+async def _folder_membership_error(folder, self_id, cl) -> Optional[str]:
+    """Check the proposed membership, fetching account limits only for a nonempty folder."""
+    if not (
+        folder.include_peers
+        or folder.pinned_peers
+        or any(
+            getattr(folder, name)
+            for name in ("contacts", "non_contacts", "groups", "broadcasts", "bots")
+        )
+    ):
+        return "Error: folder needs at least one included peer or inclusion rule."
+
+    limits = (await _read_folder_limits(cl))["limits"]
+    included = {_stable_peer_id(p, self_id) for p in folder.include_peers + folder.pinned_peers}
+    excluded = {_stable_peer_id(p, self_id) for p in folder.exclude_peers}
+    if included & excluded:
+        return "Error: included/pinned and excluded peer lists must not overlap."
+    chats_limit = limits["chats_per_folder"]
+    if chats_limit is not None and (len(included) > chats_limit or len(excluded) > chats_limit):
+        return (
+            f"Error: explicit peer count exceeds the configured per-folder limit ({chats_limit})."
+        )
+    pin_limit = limits["pinned_per_folder"]
+    if pin_limit is not None and len(folder.pinned_peers) > pin_limit:
+        return f"Error: pinned peer count exceeds the configured per-folder limit ({pin_limit})."
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Update Folder", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -381,35 +409,9 @@ async def update_folder(
                     )
                 peers.append(peer)
             setattr(updated, field, peers)
-        if not (
-            updated.include_peers
-            or updated.pinned_peers
-            or any(
-                getattr(updated, name)
-                for name in ("contacts", "non_contacts", "groups", "broadcasts", "bots")
-            )
-        ):
-            return "Error: folder needs at least one included peer or inclusion rule."
-        limits = (await _read_folder_limits(cl))["limits"]
-        included = {
-            _stable_peer_id(p, self_id) for p in updated.include_peers + updated.pinned_peers
-        }
-        excluded = {_stable_peer_id(p, self_id) for p in updated.exclude_peers}
-        if included & excluded:
-            return "Error: included/pinned and excluded peer lists must not overlap."
-        chats_limit = limits["chats_per_folder"]
-        if chats_limit is not None and (
-            len(included) > chats_limit or len(excluded) > chats_limit
-        ):
-            return (
-                f"Error: explicit peer count exceeds the configured "
-                f"per-folder limit ({chats_limit})."
-            )
-        pin_limit = limits["pinned_per_folder"]
-        if pin_limit is not None and len(updated.pinned_peers) > pin_limit:
-            return (
-                f"Error: pinned peer count exceeds the configured per-folder limit ({pin_limit})."
-            )
+        error = await _folder_membership_error(updated, self_id, cl)
+        if error:
+            return error
         after = _folder_state(updated, self_id)
         if before["revision"] == after["revision"]:
             return json.dumps(
