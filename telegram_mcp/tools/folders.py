@@ -931,17 +931,11 @@ async def delete_folder(folder_id: int, account: Optional[str] = None) -> str:
         # Check if folder exists
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        folder_exists = False
-        folder_title = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                folder_exists = True
-                folder_title = _folder_title_text(f.title)
-                break
-
-        if not folder_exists:
+        folder = _find_folder(result.filters, folder_id)
+        if folder is None:
             return f"Folder with ID {folder_id} not found (may already be deleted)."
 
+        folder_title = _folder_title_text(folder.title)
         # Delete by passing None as filter
         await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=None))
 

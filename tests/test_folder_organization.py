@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from telethon import functions, types
@@ -182,6 +183,42 @@ def test_find_folder_accepts_private_and_shared_filters_in_order():
     assert folders._find_folder(filters, 3) is other
     assert folders._find_folder(filters, 0) is None
     assert folders._find_folder(filters, 99) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "folder",
+    [
+        private_folder(title="Work\nChat"),
+        types.DialogFilterChatlist(2, types.TextWithEntities("Work\nChat", []), [], []),
+    ],
+    ids=["private", "shared"],
+)
+async def test_delete_folder_removes_only_the_matching_filter(monkeypatch, folder):
+    cl = AsyncMock(return_value=SimpleNamespace(filters=[types.DialogFilterDefault(), folder]))
+    monkeypatch.setattr(folders, "get_client", lambda account=None: cl)
+    monkeypatch.setattr(folders, "ensure_connected", AsyncMock())
+
+    assert (
+        await folders.delete_folder(2) == "Folder 'Work Chat' (ID 2) deleted. Chats are preserved."
+    )
+    assert [call.args[0] for call in cl.await_args_list] == [
+        functions.messages.GetDialogFiltersRequest(),
+        functions.messages.UpdateDialogFilterRequest(id=2, filter=None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delete_folder_rejects_system_and_missing_folders(client):
+    assert await folders.delete_folder(1) == (
+        "Cannot delete system folder (ID 1). Only custom folders can be deleted."
+    )
+    assert client.requests == []
+
+    assert (
+        await folders.delete_folder(99) == "Folder with ID 99 not found (may already be deleted)."
+    )
+    assert client.requests == [functions.messages.GetDialogFiltersRequest()]
 
 
 @pytest.mark.asyncio
