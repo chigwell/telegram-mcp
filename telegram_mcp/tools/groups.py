@@ -1628,6 +1628,18 @@ async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = Non
         return log_and_format_error("get_invite_link", e, chat_id=chat_id)
 
 
+def _invite_chat_result(chat, *, already_member: bool) -> str:
+    """Report invite membership without revealing blocked chat names."""
+    if is_chat_blocked(get_marked_id(chat), chat):
+        return (
+            "Already a member of this chat." if already_member else "Joined chat via invite hash."
+        )
+    chat_title = sanitize_name(getattr(chat, "title", "Unknown Chat"))
+    if already_member:
+        return f"You are already a member of this chat: {chat_title}"
+    return f"Successfully joined chat: {chat_title}"
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Join Chat By Link", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1662,18 +1674,12 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
             pass
 
         if getattr(invite_info, "chat", None):
-            if is_chat_blocked(get_marked_id(invite_info.chat), invite_info.chat):
-                return "Already a member of this chat."
-            chat_title = sanitize_name(getattr(invite_info.chat, "title", "Unknown Chat"))
-            return f"You are already a member of this chat: {chat_title}"
+            return _invite_chat_result(invite_info.chat, already_member=True)
 
         # Join the chat using the hash
         result = await cl(functions.messages.ImportChatInviteRequest(hash=hash_part))
         if result and hasattr(result, "chats") and result.chats:
-            if is_chat_blocked(get_marked_id(result.chats[0]), result.chats[0]):
-                return "Joined chat via invite hash."
-            chat_title = sanitize_name(getattr(result.chats[0], "title", "Unknown Chat"))
-            return f"Successfully joined chat: {chat_title}"
+            return _invite_chat_result(result.chats[0], already_member=False)
         return "Joined chat via invite hash."
     except Exception as e:
         err_str = str(e).lower()
@@ -1753,19 +1759,13 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
             pass
 
         if getattr(invite_info, "chat", None):
-            if is_chat_blocked(get_marked_id(invite_info.chat), invite_info.chat):
-                return "Already a member of this chat."
-            chat_title = sanitize_name(getattr(invite_info.chat, "title", "Unknown Chat"))
-            return f"You are already a member of this chat: {chat_title}"
+            return _invite_chat_result(invite_info.chat, already_member=True)
 
         # Join the chat using the hash
         try:
             result = await cl(functions.messages.ImportChatInviteRequest(hash=hash))
             if result and hasattr(result, "chats") and result.chats:
-                if is_chat_blocked(get_marked_id(result.chats[0]), result.chats[0]):
-                    return "Joined chat via invite hash."
-                chat_title = sanitize_name(getattr(result.chats[0], "title", "Unknown Chat"))
-                return f"Successfully joined chat: {chat_title}"
+                return _invite_chat_result(result.chats[0], already_member=False)
             return "Joined chat via invite hash."
         except Exception as join_err:
             err_str = str(join_err).lower()
