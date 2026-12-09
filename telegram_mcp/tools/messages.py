@@ -147,10 +147,11 @@ def _link_urls(msg):
         for e in getattr(msg, "entities", None) or []:
             u = getattr(e, "url", None)
             if u:
-                out.append(u)
+                out.append(sanitize_user_content(u, max_length=2048))
     except Exception:
         pass
     for u in rich_message_link_urls(msg):
+        u = sanitize_user_content(u, max_length=2048)
         if u not in out:
             out.append(u)
     return out
