@@ -10,6 +10,26 @@ from telegram_mcp.resolve_phone_limit import ResolvePhoneLimiter
 from telegram_mcp.tools.messages import append_first_sent_message_id
 
 
+def _contact_records(users):
+    records = []
+    for user in users:
+        if not is_chat_allowed(get_marked_id(user), user):
+            continue
+        name = person_name(user)
+        record = {
+            "id": user.id,
+            "name": sanitize_name(name),
+        }
+        username = getattr(user, "username", "")
+        if username:
+            record["username"] = username
+        phone = getattr(user, "phone", "")
+        if phone:
+            record["phone"] = phone
+        records.append(record)
+    return records
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="List Contacts", openWorldHint=True, readOnlyHint=True)
 )
@@ -28,23 +48,7 @@ async def list_contacts(account: Optional[str] = None) -> str:
         users = result.users
         if not users:
             return "No contacts found."
-        records = []
-        for user in users:
-            if not is_chat_allowed(get_marked_id(user), user):
-                continue
-            name = person_name(user)
-            record = {
-                "id": user.id,
-                "name": sanitize_name(name),
-            }
-            username = getattr(user, "username", "")
-            if username:
-                record["username"] = username
-            phone = getattr(user, "phone", "")
-            if phone:
-                record["phone"] = phone
-            records.append(record)
-        return format_tool_result(records)
+        return format_tool_result(_contact_records(users))
     except Exception as e:
         return log_and_format_error("list_contacts", e)
 
@@ -94,21 +98,7 @@ async def search_contacts(query: str, account: Optional[str] = None) -> str:
                     pass
             if is_chat_allowed(record["id"], entity):
                 records.append(record)
-        for user in users:
-            if not is_chat_allowed(get_marked_id(user), user):
-                continue
-            name = person_name(user)
-            record = {
-                "id": user.id,
-                "name": sanitize_name(name),
-            }
-            username = getattr(user, "username", "")
-            if username:
-                record["username"] = username
-            phone = getattr(user, "phone", "")
-            if phone:
-                record["phone"] = phone
-            records.append(record)
+        records.extend(_contact_records(users))
         return format_tool_result(records)
     except Exception as e:
         return log_and_format_error("search_contacts", e, query=query)
