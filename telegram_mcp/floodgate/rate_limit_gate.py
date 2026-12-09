@@ -256,18 +256,7 @@ class TelegramRateLimitGate:
             time_func if time_func is not None else time.monotonic
         )
         self._jitter_func = jitter_func  # None = limiter default (random.uniform)
-        self._limiters = {
-            category: ResolveRateLimiter(
-                max_calls=spec.max_calls,
-                window_sec=spec.window_sec,
-                jitter_sec=_effective_jitter(spec),
-                time_func=self._time_func,
-                sustained_max_calls=spec.sustained_max_calls,
-                sustained_window_sec=spec.sustained_window_sec,
-                **({"jitter_func": jitter_func} if jitter_func is not None else {}),
-            )
-            for category, spec in specs.items()
-        }
+        self._limiters = {category: self._new_limiter(spec) for category, spec in specs.items()}
         self._category_specs = dict(specs)
         # Adaptive backoff: every FLOOD_WAIT the consumer reports via
         # note_flood doubles the defers this gate hands out for that phone
@@ -301,6 +290,17 @@ class TelegramRateLimitGate:
                 raise ValueError(f"peer spec {key!r}: window_sec must be finite and > 0")
         self._peer_max_buckets = max(1, int(peer_max_buckets))
         self._peer_buckets: OrderedDict[tuple[str, str, str], ResolveRateLimiter] = OrderedDict()
+
+    def _new_limiter(self, spec: RateLimitSpec) -> ResolveRateLimiter:
+        return ResolveRateLimiter(
+            max_calls=spec.max_calls,
+            window_sec=spec.window_sec,
+            jitter_sec=_effective_jitter(spec),
+            time_func=self._time_func,
+            sustained_max_calls=spec.sustained_max_calls,
+            sustained_window_sec=spec.sustained_window_sec,
+            **({"jitter_func": self._jitter_func} if self._jitter_func is not None else {}),
+        )
 
     @staticmethod
     def category_for(operation: str) -> str:
@@ -484,15 +484,7 @@ class TelegramRateLimitGate:
         key = (phone, category, peer)
         limiter = self._peer_buckets.get(key)
         if limiter is None:
-            limiter = ResolveRateLimiter(
-                max_calls=spec.max_calls,
-                window_sec=spec.window_sec,
-                jitter_sec=_effective_jitter(spec),
-                time_func=self._time_func,
-                sustained_max_calls=spec.sustained_max_calls,
-                sustained_window_sec=spec.sustained_window_sec,
-                **({"jitter_func": self._jitter_func} if self._jitter_func is not None else {}),
-            )
+            limiter = self._new_limiter(spec)
             self._peer_buckets[key] = limiter
             while len(self._peer_buckets) > self._peer_max_buckets:
                 self._peer_buckets.popitem(last=False)
