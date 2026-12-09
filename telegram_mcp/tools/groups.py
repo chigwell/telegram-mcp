@@ -798,6 +798,25 @@ async def demote_admin(
         return log_and_format_error("demote_admin", e, group_id=group_id, user_id=user_id)
 
 
+def _ban_rights(banned: bool) -> ChatBannedRights:
+    """Build the matching restriction set for a ban or unban request."""
+    return ChatBannedRights(
+        until_date=None,
+        view_messages=banned,
+        send_messages=banned,
+        send_media=banned,
+        send_stickers=banned,
+        send_gifs=banned,
+        send_games=banned,
+        send_inline=banned,
+        embed_links=banned,
+        send_polls=banned,
+        change_info=banned,
+        invite_users=banned,
+        pin_messages=banned,
+    )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Ban User", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -826,22 +845,7 @@ async def ban_user(
             return BASIC_GROUP_NO_BANS
         user = await resolve_entity(user_id, cl)
 
-        # Create banned rights (all restrictions enabled)
-        banned_rights = ChatBannedRights(
-            until_date=None,  # Ban forever
-            view_messages=True,
-            send_messages=True,
-            send_media=True,
-            send_stickers=True,
-            send_gifs=True,
-            send_games=True,
-            send_inline=True,
-            embed_links=True,
-            send_polls=True,
-            change_info=True,
-            invite_users=True,
-            pin_messages=True,
-        )
+        banned_rights = _ban_rights(True)
 
         try:
             await cl(
@@ -889,22 +893,7 @@ async def unban_user(
             return BASIC_GROUP_NO_BANS
         user = await resolve_entity(user_id, cl)
 
-        # Create unbanned rights (no restrictions)
-        unbanned_rights = ChatBannedRights(
-            until_date=None,
-            view_messages=False,
-            send_messages=False,
-            send_media=False,
-            send_stickers=False,
-            send_gifs=False,
-            send_games=False,
-            send_inline=False,
-            embed_links=False,
-            send_polls=False,
-            change_info=False,
-            invite_users=False,
-            pin_messages=False,
-        )
+        unbanned_rights = _ban_rights(False)
 
         try:
             await cl(
