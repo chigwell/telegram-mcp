@@ -522,6 +522,17 @@ def _hidden_unknown_peer(peer) -> bool:
     return False
 
 
+def _find_folder(filters, folder_id):
+    return next(
+        (
+            folder
+            for folder in filters
+            if isinstance(folder, (DialogFilter, DialogFilterChatlist)) and folder.id == folder_id
+        ),
+        None,
+    )
+
+
 async def _folder_chats(peers, cl, include_username=False):
     chats = []
     for peer in peers:
@@ -559,11 +570,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         await ensure_connected(cl)
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        target_folder = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                target_folder = f
-                break
+        target_folder = _find_folder(result.filters, folder_id)
 
         if not target_folder:
             return (
@@ -761,11 +768,7 @@ async def add_chat_to_folder(
         # Get the folder
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        target_folder = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                target_folder = f
-                break
+        target_folder = _find_folder(result.filters, folder_id)
 
         if not target_folder:
             return (
@@ -863,11 +866,7 @@ async def remove_chat_from_folder(
         # Get the folder
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        target_folder = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                target_folder = f
-                break
+        target_folder = _find_folder(result.filters, folder_id)
 
         if not target_folder:
             return (
