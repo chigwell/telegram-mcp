@@ -1,5 +1,6 @@
 """Chats MCP tools."""
 
+import re
 import secrets
 import struct
 from datetime import timezone
@@ -1158,11 +1159,56 @@ async def search_public_chats(query: str, limit: int = 20, account: Optional[str
         return log_and_format_error("search_public_chats", e, query=query, limit=limit)
 
 
+# A t.me or telegram.me link whose path is <name>, a post link <name>/<id>,
+# or a channel web preview s/<name>[/<id>]. Only the scheme and host ignore case.
+_USERNAME_LINK_RE = re.compile(
+    r"(?i:(?:https?://)?(?:www\.)?(?:t|telegram)\.me/)"
+    r"(?:s/(?P<preview>[A-Za-z0-9_]{4,32})|(?P<name>[A-Za-z0-9_]{4,32}))"
+    r"(?:/[0-9]+)?/?(?:[?#].*)?",
+    re.ASCII | re.DOTALL,
+)
+# Telegram link routes of the same shape that are not usernames.
+_RESERVED_LINK_PATHS = frozenset(
+    {
+        "addemoji",
+        "addlist",
+        "addstickers",
+        "addstyle",
+        "addtheme",
+        "auction",
+        "boost",
+        "call",
+        "confirmphone",
+        "contact",
+        "giftcode",
+        "invoice",
+        "joinchat",
+        "login",
+        "newbot",
+        "oauth",
+        "proxy",
+        "setlanguage",
+        "share",
+        "socks",
+    }
+)
+
+
 def normalize_username(username: str) -> str:
-    """Normalize a username input by stripping @, t.me links, whitespace, query strings, and trailing slashes."""
+    """Normalize a username input by stripping @, t.me links, whitespace, query strings, and trailing slashes.
+
+    Post links (t.me/<name>/<id>), channel web previews (t.me/s/<name>) and
+    telegram.me links give <name>.
+    """
     if not username:
         return ""
     clean = str(username).strip()
+    link = _USERNAME_LINK_RE.fullmatch(clean)
+    if link:
+        if link.group("preview"):
+            return link.group("preview")
+        if link.group("name").lower() not in _RESERVED_LINK_PATHS:
+            return link.group("name")
     for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
         if clean.startswith(prefix):
             clean = clean[len(prefix) :]
@@ -1183,7 +1229,7 @@ async def resolve_username(username: str, account: Optional[str] = None) -> str:
     Resolve a username to a user, channel, or chat ID with structured metadata.
 
     Accepts bare usernames ('durov'), handles with '@' ('@durov'),
-    or Telegram links ('t.me/durov', 'https://t.me/durov').
+    or Telegram links ('t.me/durov', 'https://t.me/durov', 't.me/durov/123').
     """
     try:
         clean_user = normalize_username(username)
