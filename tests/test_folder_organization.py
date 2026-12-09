@@ -116,6 +116,29 @@ def parsed(result):
     return json.loads(result)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_folder_titles_preserve_raw_snapshot_and_sanitize_display(client, shared, wrapped):
+    title = "Work\nChat"
+    title_value = types.TextWithEntities(title, []) if wrapped else title
+    if shared:
+        definition = types.DialogFilterChatlist(2, title_value, [], [])
+    else:
+        definition = private_folder(
+            title=title_value, pinned_peers=[], include_peers=[], exclude_peers=[]
+        )
+    client.filters[1] = definition
+
+    snapshot = parsed(await folders.get_folder_snapshot())
+    listing = parsed(await folders.list_folders())
+    detail = parsed(await folders.get_folder(2))
+
+    assert snapshot["folders"][1]["definition"]["title"] == title
+    assert listing["folders"][0]["title"] == "Work Chat"
+    assert detail["title"] == "Work Chat"
+
+
 def test_find_folder_accepts_private_and_shared_filters_in_order():
     private = private_folder()
     shared = types.DialogFilterChatlist(2, types.TextWithEntities("Shared", []), [], [])
