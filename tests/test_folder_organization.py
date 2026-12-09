@@ -468,11 +468,21 @@ async def test_pinned_count_limit_and_include_exclude_overlap(client):
 
 
 @pytest.mark.asyncio
+async def test_overlap_reported_before_peer_limit(client):
+    result = await folders.update_folder(2, {"exclude_chat_ids": [1, 4, 5, 6]})
+    assert result == "Error: included/pinned and excluded peer lists must not overlap."
+    assert [type(r) for r in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_empty_inclusion_rejected_without_deleting(client):
     patch = {flag: False for flag in ("contacts", "non_contacts", "groups", "broadcasts", "bots")}
     patch.update(include_chat_ids=[], pinned_chat_ids=[])
     assert "inclusion rule" in await folders.update_folder(2, patch)
-    assert not client.updates
+    assert [type(r) for r in client.requests] == [functions.messages.GetDialogFiltersRequest]
 
 
 @pytest.mark.asyncio
