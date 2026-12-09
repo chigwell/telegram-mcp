@@ -67,28 +67,30 @@ def _patch(monkeypatch, client, entity_map):
 async def test_basic_group_invites_via_add_chat_user(monkeypatch):
     # A basic group resolves to telethon Chat (not Channel); a plain namespace
     # stands in for it since the code only branches on isinstance(entity, Channel).
-    group = SimpleNamespace(id=555, title="Basic Group")
-    ok_user = SimpleNamespace(id=41)
-    member = SimpleNamespace(id=42)
-    private = SimpleNamespace(id=43)
+    group = SimpleNamespace(id=555, title="Basic\nGroup\x00")
+    users = {user_id: SimpleNamespace(id=user_id) for user_id in range(41, 46)}
     client = FakeInviteClient(
         add_user_errors={
             42: rpcerrorlist.UserAlreadyParticipantError(request=None),
             43: rpcerrorlist.UserPrivacyRestrictedError(request=None),
-        }
+            45: rpcerrorlist.UserNotMutualContactError(request=None),
+        },
+        missing={44},
     )
-    _patch(monkeypatch, client, {555: group, 41: ok_user, 42: member, 43: private})
+    _patch(monkeypatch, client, {555: group, **users})
 
-    result = await groups.invite_to_group(group_id=555, user_ids=[41, 42, 43], account=None)
+    result = await groups.invite_to_group(group_id=555, user_ids=list(users), account=None)
 
     # Every user goes through messages.AddChatUser, never channels.InviteToChannel
     assert all(isinstance(r, functions.messages.AddChatUserRequest) for r in client.requests)
-    assert [r.user_id.id for r in client.requests] == [41, 42, 43]
+    assert [r.user_id.id for r in client.requests] == [41, 42, 43, 44, 45]
     assert all(r.chat_id == 555 and r.fwd_limit == 100 for r in client.requests)
 
-    assert "Successfully invited 1 users to Basic Group" in result
-    assert "1 already a participant" in result
-    assert "43: UserPrivacyRestrictedError" in result
+    assert result == (
+        "Successfully invited 1 users to Basic Group (1 already a participant) "
+        "(failed: 43: UserPrivacyRestrictedError; 45: UserNotMutualContactError) "
+        "(not added: 44)"
+    )
 
 
 @pytest.mark.asyncio
@@ -102,20 +104,24 @@ async def test_channel_still_uses_invite_to_channel(monkeypatch):
 
     assert len(client.requests) == 1
     assert isinstance(client.requests[0], functions.channels.InviteToChannelRequest)
-    assert "Successfully invited 2 users to Announcements" in result
+    assert client.requests[0].channel is channel
+    assert client.requests[0].users == [u1, u2]
+    assert result == "Successfully invited 2 users to Announcements"
 
 
 @pytest.mark.asyncio
 async def test_channel_reports_missing_invitees(monkeypatch):
     channel = types.Channel(id=777, title="Announcements", photo=None, date=None)
     u1, u2, u3 = SimpleNamespace(id=41), SimpleNamespace(id=42), SimpleNamespace(id=43)
-    client = FakeInviteClient(missing={43})
+    client = FakeInviteClient(missing={43}, already={42})
     _patch(monkeypatch, client, {777: channel, 41: u1, 42: u2, 43: u3})
 
     result = await groups.invite_to_group(group_id=777, user_ids=[41, 42, 43], account=None)
 
-    assert "Successfully invited 2 users to Announcements" in result
-    assert "not added: 43" in result
+    assert result == (
+        "Successfully invited 1 users to Announcements "
+        "(1 already a participant) (not added: 43)"
+    )
 
 
 @pytest.mark.asyncio
@@ -127,8 +133,7 @@ async def test_basic_group_reports_missing_invitees(monkeypatch):
 
     result = await groups.invite_to_group(group_id=555, user_ids=[41, 42], account=None)
 
-    assert "Successfully invited 1 users to Basic Group" in result
-    assert "not added: 42" in result
+    assert result == "Successfully invited 1 users to Basic Group (not added: 42)"
 
 
 @pytest.mark.asyncio
@@ -140,5 +145,70 @@ async def test_channel_does_not_count_existing_members_as_invited(monkeypatch):
 
     result = await groups.invite_to_group(group_id=777, user_ids=[41, 42], account=None)
 
-    assert "Successfully invited 1 users to Announcements" in result
-    assert "1 already a participant" in result
+    assert result == ("Successfully invited 1 users to Announcements (1 already a participant)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_channel", [False, True], ids=["basic-group", "channel"])
+@pytest.mark.parametrize("outcome", ["empty", "already", "missing"])
+async def test_zero_invites_preserve_summary_and_request_order(monkeypatch, is_channel, outcome):
+    title = "Group\nname\x00"
+    entity = (
+        types.Channel(id=555, title=title, photo=None, date=None)
+        if is_channel
+        else SimpleNamespace(id=555, title=title)
+    )
+    user_ids = [] if outcome == "empty" else [43, 41]
+    client = FakeInviteClient(
+        missing=user_ids if outcome == "missing" else (),
+        already=user_ids if outcome == "already" else (),
+        add_user_errors=(
+            {uid: rpcerrorlist.UserAlreadyParticipantError(request=None) for uid in user_ids}
+            if outcome == "already"
+            else {}
+        ),
+    )
+    _patch(
+        monkeypatch,
+        client,
+        {555: entity, **{uid: SimpleNamespace(id=uid) for uid in user_ids}},
+    )
+
+    result = await groups.invite_to_group(group_id=555, user_ids=user_ids)
+
+    suffix = {
+        "empty": "",
+        "already": " (2 already a participant)",
+        "missing": " (not added: 43, 41)",
+    }[outcome]
+    assert result == "Successfully invited 0 users to Group name" + suffix
+    if is_channel:
+        (request,) = client.requests
+        assert isinstance(request, functions.channels.InviteToChannelRequest)
+        assert request.channel is entity
+        assert [user.id for user in request.users] == user_ids
+    else:
+        assert all(isinstance(r, functions.messages.AddChatUserRequest) for r in client.requests)
+        assert [r.user_id.id for r in client.requests] == user_ids
+        assert all(r.chat_id == 555 and r.fwd_limit == 100 for r in client.requests)
+
+
+@pytest.mark.asyncio
+async def test_unknown_invitee_stops_before_sending_requests(monkeypatch):
+    client = FakeInviteClient()
+    resolved = []
+
+    async def resolve(identifier, cl):
+        resolved.append(identifier)
+        if identifier == 42:
+            raise ValueError("Unknown user")
+        return SimpleNamespace(id=identifier)
+
+    monkeypatch.setattr(groups, "get_client", lambda account=None: client)
+    monkeypatch.setattr(groups, "resolve_entity", resolve)
+
+    result = await groups.invite_to_group(group_id=555, user_ids=[41, 42, 43])
+
+    assert result == "Error: A requested user could not be found."
+    assert resolved == [555, 41, 42]
+    assert client.requests == []
