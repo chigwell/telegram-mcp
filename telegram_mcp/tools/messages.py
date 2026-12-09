@@ -4642,6 +4642,20 @@ async def clear_draft(chat_id: Union[int, str], account: Optional[str] = None) -
         return log_and_format_error("clear_draft", e, chat_id=chat_id)
 
 
+def _load_export_state(out, resume):
+    prior: dict = {}
+    if resume and out.exists():
+        try:
+            with open(out, "r", encoding="utf-8") as fh:
+                prior = json.load(fh)
+        except (json.JSONDecodeError, OSError):
+            prior = {}
+
+    result: dict = dict(prior)
+    result.setdefault("chats", {})
+    return result
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Export Unread Messages",
@@ -4693,16 +4707,7 @@ async def export_unread_messages(
             return path_error
 
         cl = get_client(account)
-        prior: dict = {}
-        if resume and out.exists():
-            try:
-                with open(out, "r", encoding="utf-8") as fh:
-                    prior = json.load(fh)
-            except (json.JSONDecodeError, OSError):
-                prior = {}
-
-        result: dict = dict(prior)
-        result.setdefault("chats", {})
+        result = _load_export_state(out, resume)
 
         stats = {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0}
 
@@ -4870,16 +4875,7 @@ async def export_chat_history(
             return "Error: limit must be a positive integer."
 
         cl = get_client(account)
-        prior: dict = {}
-        if resume and out.exists():
-            try:
-                with open(out, "r", encoding="utf-8") as fh:
-                    prior = json.load(fh)
-            except (json.JSONDecodeError, OSError):
-                prior = {}
-
-        result: dict = dict(prior)
-        result.setdefault("chats", {})
+        result = _load_export_state(out, resume)
 
         stats = {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0}
 

@@ -101,6 +101,22 @@ def _summary(result):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [True, False])
+async def test_export_unread_replaces_invalid_previous_json(monkeypatch, tmp_path, resume):
+    client = FakeExportClient()
+    _patch_export(monkeypatch, client, tmp_path)
+    out_file = tmp_path / "unread.json"
+    out_file.write_text("{invalid", encoding="utf-8")
+
+    result = await messages.export_unread_messages(
+        chat_ids=[], output_path=str(out_file), resume=resume
+    )
+
+    assert _summary(result)["status"] == "ok"
+    assert json.loads(out_file.read_text(encoding="utf-8")) == {"chats": {}}
+
+
+@pytest.mark.asyncio
 async def test_export_skips_chat_with_zero_unread(tmp_path, monkeypatch):
     """Issue #296: unread_count == 0 must export nothing, not the whole history."""
     chat_id = -100123
