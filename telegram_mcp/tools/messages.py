@@ -83,7 +83,7 @@ def get_media_label(msg) -> str:
             for attr in getattr(sticker, "attributes", []) or []:
                 a = getattr(attr, "alt", None)
                 if a:
-                    alt = a
+                    alt = sanitize_name(a)
                     break
             return f"sticker {alt}".strip()
         if getattr(msg, "photo", None) is not None:
@@ -103,7 +103,7 @@ def get_media_label(msg) -> str:
             f = getattr(msg, "file", None)
             if f is not None:
                 name = getattr(f, "name", None)
-            return f"document: {name}" if name else "document"
+            return f"document: {sanitize_name(name)}" if name else "document"
         if getattr(msg, "contact", None) is not None:
             return "contact"
         if getattr(msg, "geo", None) is not None:
