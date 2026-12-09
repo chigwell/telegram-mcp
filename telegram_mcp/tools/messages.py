@@ -3907,6 +3907,20 @@ def _call_record(msg, action, peer: dict) -> dict:
     }
 
 
+def _visible_call_record(msg, users, min_date, max_date, filter_enabled) -> Optional[dict]:
+    """Build a call record only when its type, date and chat access permit it."""
+    action = getattr(msg, "action", None)
+    if not isinstance(action, types.MessageActionPhoneCall):
+        return None
+    # The server may ignore the date bounds; enforce them here too.
+    if (max_date and msg.date >= max_date) or (min_date and msg.date < min_date):
+        return None
+    user_id = utils.get_peer_id(msg.peer_id)
+    if filter_enabled and not is_chat_allowed(user_id, users.get(user_id)):
+        return None
+    return _call_record(msg, action, _call_peer(user_id, users))
+
+
 @mcp.tool(annotations=ToolAnnotations(title="List Calls", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 @validate_id("chat_id")
@@ -3978,16 +3992,9 @@ async def list_calls(
             users = {u.id: u for u in response.users}
             for msg in response.messages:
                 offset_id = msg.id
-                action = getattr(msg, "action", None)
-                if not isinstance(action, types.MessageActionPhoneCall):
-                    continue
-                # The server may ignore the date bounds; enforce them here too.
-                if (max_date and msg.date >= max_date) or (min_date and msg.date < min_date):
-                    continue
-                user_id = utils.get_peer_id(msg.peer_id)
-                if filter_enabled and not is_chat_allowed(user_id, users.get(user_id)):
-                    continue
-                records.append(_call_record(msg, action, _call_peer(user_id, users)))
+                record = _visible_call_record(msg, users, min_date, max_date, filter_enabled)
+                if record is not None:
+                    records.append(record)
             # messages.Messages is the whole result; a short slice is its last page, and
             # a page that does not move the offset would only repeat itself.
             if (
