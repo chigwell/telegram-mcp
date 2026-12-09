@@ -116,6 +116,32 @@ def parsed(result):
     return json.loads(result)
 
 
+def test_find_folder_accepts_private_and_shared_filters_in_order():
+    private = private_folder()
+    shared = types.DialogFilterChatlist(2, types.TextWithEntities("Shared", []), [], [])
+    other = private_folder(id=3)
+    filters = [types.DialogFilterDefault(), other, shared, private]
+
+    assert folders._find_folder(filters, 2) is shared
+    assert folders._find_folder(filters, 3) is other
+    assert folders._find_folder(filters, 0) is None
+    assert folders._find_folder(filters, 99) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", ["get_folder", "add_chat_to_folder", "remove_chat_from_folder"]
+)
+async def test_folder_operations_report_missing_folder(client, operation):
+    kwargs = {"folder_id": 99}
+    if operation != "get_folder":
+        kwargs["chat_id"] = 123
+    assert await getattr(folders, operation)(**kwargs) == (
+        "Folder with ID 99 not found. Use list_folders to see available folders."
+    )
+    assert not client.updates
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("premium,folder_limit,chat_limit", [(False, 7, 3), (True, 23, 5)])
 async def test_limits_exposes_effective_tier(client, premium, folder_limit, chat_limit):
