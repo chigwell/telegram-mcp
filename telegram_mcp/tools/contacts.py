@@ -30,6 +30,16 @@ def _contact_records(users):
     return records
 
 
+async def _contact_id_is_visible(contact_id, cl, resolve_usernames):
+    entity = None
+    if resolve_usernames:
+        try:
+            entity = await resolve_entity(contact_id, cl)
+        except Exception:
+            pass
+    return is_chat_allowed(contact_id, entity)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="List Contacts", openWorldHint=True, readOnlyHint=True)
 )
@@ -90,13 +100,7 @@ async def search_contacts(query: str, account: Optional[str] = None) -> str:
         records = []
         has_blocked_usernames = any(isinstance(item, str) for item in get_blocked_chat_ids())
         for record in alias_records:
-            entity = None
-            if has_blocked_usernames:
-                try:
-                    entity = await resolve_entity(record["id"], cl)
-                except Exception:
-                    pass
-            if is_chat_allowed(record["id"], entity):
+            if await _contact_id_is_visible(record["id"], cl, has_blocked_usernames):
                 records.append(record)
         records.extend(_contact_records(users))
         return format_tool_result(records)
@@ -121,13 +125,7 @@ async def get_contact_ids(account: Optional[str] = None) -> str:
         visible = []
         has_blocked_usernames = any(isinstance(item, str) for item in get_blocked_chat_ids())
         for cid in result:
-            entity = None
-            if has_blocked_usernames:
-                try:
-                    entity = await resolve_entity(cid, cl)
-                except Exception:
-                    pass
-            if is_chat_allowed(cid, entity):
+            if await _contact_id_is_visible(cid, cl, has_blocked_usernames):
                 visible.append(str(cid))
         return "Contact IDs: " + ", ".join(visible) if visible else "No contact IDs found."
     except Exception as e:
