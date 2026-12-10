@@ -554,15 +554,27 @@ async def test_messages_after_batch_advances_peer_checkpoint_without_text_leakin
 
 
 @pytest.mark.asyncio
-async def test_messages_after_batch_rejects_duplicate_peers_before_rpc(client):
+@pytest.mark.parametrize(
+    ("first_chat_id", "second_chat_id"),
+    [
+        (MARKED_SUPERGROUP_ID, str(MARKED_SUPERGROUP_ID)),
+        (" @ExampleChat ", "examplechat"),
+    ],
+)
+async def test_messages_after_batch_rejects_duplicate_peers_before_rpc(
+    client, monkeypatch, first_chat_id, second_chat_id
+):
+    resolve = AsyncMock()
+    monkeypatch.setattr(events, "resolve_entity", resolve)
     result = await events.get_messages_after_batch(
         [
-            {"chat_id": MARKED_SUPERGROUP_ID, "after_id": 1},
-            {"chat_id": str(MARKED_SUPERGROUP_ID), "after_id": 2},
+            {"chat_id": first_chat_id, "after_id": 1},
+            {"chat_id": second_chat_id, "after_id": 2},
         ],
         account="test",
     )
     assert "VALIDATION-001" in result
+    resolve.assert_not_called()
     client.get_messages.assert_not_called()
 
 
