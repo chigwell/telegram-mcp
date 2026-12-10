@@ -45,19 +45,8 @@ def _community_record(entity) -> dict:
     }
 
 
-def _chat_role(chat_id_bare: int, participant) -> str:
-    creator_ids = set(getattr(participant, "creator_chat_ids", None) or [])
-    joined_ids = set(getattr(participant, "joined_chat_ids", None) or [])
-    if chat_id_bare in creator_ids:
-        return "creator"
-    if chat_id_bare in joined_ids:
-        return "member"
-    return "unknown"
-
-
-def _community_chat_record(chat, participant) -> dict:
+def _community_chat_record(chat, bare_id: int, role: str) -> dict:
     """Build a sanitized record for one chat inside a community."""
-    bare_id = int(getattr(chat, "id", 0) or 0)
     marked = get_marked_id(chat)
     is_broadcast = bool(getattr(chat, "broadcast", False))
     is_group = bool(getattr(chat, "megagroup", False))
@@ -75,7 +64,7 @@ def _community_chat_record(chat, participant) -> dict:
         "username": username,
         "creator": bool(getattr(chat, "creator", False)),
         "linked_community_id": int(getattr(chat, "linked_community_id", 0) or 0) or None,
-        "role_in_community": _chat_role(bare_id, participant),
+        "role_in_community": role,
         "has_photo": photo is not None and not isinstance(photo, types.ChatPhotoEmpty),
     }
 
@@ -84,6 +73,11 @@ def _collect_community_chats(participant, community) -> tuple[list[dict], int]:
     """Collect visible member chats and count those hidden by privacy filters."""
     filters_active = is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
     community_bare_id = int(getattr(community, "id", 0) or 0)
+    roles_by_chat = dict.fromkeys(getattr(participant, "joined_chat_ids", None) or [], "member")
+    # Creator takes precedence when a chat appears in both lists.
+    roles_by_chat.update(
+        dict.fromkeys(getattr(participant, "creator_chat_ids", None) or [], "creator")
+    )
     chats = []
     skipped = 0
     for chat in getattr(participant, "chats", None) or []:
@@ -92,7 +86,8 @@ def _collect_community_chats(participant, community) -> tuple[list[dict], int]:
         is_umbrella = getattr(chat, "_", "") == "Community" or chat_bare_id == community_bare_id
         if is_umbrella:
             continue
-        record = _community_chat_record(chat, participant)
+        role = roles_by_chat.get(chat_bare_id, "unknown")
+        record = _community_chat_record(chat, chat_bare_id, role)
         if filters_active and not is_chat_allowed(record["id"], chat):
             skipped += 1
             continue
