@@ -176,6 +176,25 @@ class _PrivacyRefusal(ValueError):
     """A deliberate refusal; its message is static text that is safe to show to the agent."""
 
 
+async def _resolve_privacy_users(identifiers, cl):
+    """Resolve user exceptions in order, returning None for an unresolved entry."""
+    users = []
+    for identifier in identifiers or []:
+        try:
+            user = await resolve_entity(identifier, cl)
+        except Exception:
+            logger.warning("Could not resolve a requested privacy-rule user")
+            return None
+        if not isinstance(user, User):
+            return None
+        if user.is_self:
+            # utils.get_input_user would give InputUserSelf, which has no user_id,
+            # and an exception for your own account means nothing anyway.
+            raise _PrivacyRefusal("Your own account cannot be a privacy exception.")
+        users.append(utils.get_input_user(user))
+    return users
+
+
 def _input_privacy_rule(rule):
     """The Input* form of a non-user PrivacyValue* rule read back from Telegram."""
     twin = getattr(types, "Input" + type(rule).__name__, None)
@@ -264,25 +283,8 @@ async def set_privacy_settings(
             )
         privacy_key = key_mapping[key]()
 
-        async def input_users(identifiers):
-            users = []
-            for identifier in identifiers or []:
-                try:
-                    user = await resolve_entity(identifier, cl)
-                except Exception:
-                    logger.warning("Could not resolve a requested privacy-rule user")
-                    return None
-                if not isinstance(user, User):
-                    return None
-                if user.is_self:
-                    # utils.get_input_user would give InputUserSelf, which has no user_id,
-                    # and an exception for your own account means nothing anyway.
-                    raise _PrivacyRefusal("Your own account cannot be a privacy exception.")
-                users.append(utils.get_input_user(user))
-            return users
-
-        allow = await input_users(allow_users)
-        disallow = await input_users(disallow_users)
+        allow = await _resolve_privacy_users(allow_users, cl)
+        disallow = await _resolve_privacy_users(disallow_users, cl)
         if allow is None or disallow is None:
             return "Error: Could not find a requested user; privacy settings were not changed."
 
