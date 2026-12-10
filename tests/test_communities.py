@@ -154,10 +154,14 @@ async def test_get_community_chats_skips_tagged_umbrella_without_counting_it(cli
 
 
 @pytest.mark.asyncio
-async def test_get_community_chats_accepts_marked_and_bare_ids(client):
-    for ident in (1095183913239, -1001095183913239, "Нейросельди"):
-        result = parsed(await communities.get_community_chats(ident, account="default"))
-        assert result["title"] == "Нейросельди и все-все-все"
+@pytest.mark.parametrize(
+    "identifier",
+    [1095183913239, -2095183913239, "  -1001095183913239  ", "  нЕЙРОСЕЛЬДИ  "],
+)
+async def test_get_community_chats_accepts_marked_and_bare_ids_and_titles(client, identifier):
+    result = parsed(await communities.get_community_chats(identifier, account="default"))
+    assert result["title"] == "Нейросельди и все-все-все"
+    assert client.participant_calls == 1
 
 
 @pytest.mark.asyncio
@@ -168,20 +172,24 @@ async def test_get_community_chats_reports_unknown_community(client):
 
 
 @pytest.mark.asyncio
-async def test_get_community_chats_generic_refusal_for_empty_input(client, monkeypatch):
+@pytest.mark.parametrize("identifier", ["", "  нЕЙРОСЕЛЬДИ  "])
+async def test_get_community_chats_generic_refusal_for_title_lookup(
+    client, monkeypatch, identifier
+):
     monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
     monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", {9999})
 
-    # An empty string matches the first joined community; if it is restricted,
-    # the refusal must stay generic and never reveal its id.
-    refused = await communities.get_community_chats("", account="default")
+    # Title queries, including the empty prefix, must never reveal a restricted community's id.
+    refused = await communities.get_community_chats(identifier, account="default")
     assert "restricted by privacy policy" in refused
     assert "TELEGRAM_ALLOWED_CHAT_IDS" in refused
     assert "1095183913239" not in refused
     assert client.participant_calls == 0
 
     # The numeric form may name the id: the caller already supplied it.
-    refused_by_id = await communities.get_community_chats(1095183913239, account="default")
+    refused_by_id = await communities.get_community_chats(
+        "  -1001095183913239  ", account="default"
+    )
     assert "restricted by privacy policy" in refused_by_id
     assert "1095183913239" in refused_by_id
     assert client.participant_calls == 0
@@ -206,11 +214,3 @@ async def test_get_community_chats_respects_privacy_filters(client, monkeypatch)
     assert result["privacy_skipped"] == 1
     assert [chat["id"] for chat in result["chats"]] == [-1004400960484]
     assert client.participant_calls == 1
-
-
-def test_find_community_matches_bare_marked_and_title():
-    comms = [community()]
-    assert communities._find_community(comms, 1095183913239) is comms[0]
-    assert communities._find_community(comms, -1001095183913239) is comms[0]
-    assert communities._find_community(comms, "Нейросельди") is comms[0]
-    assert communities._find_community(comms, "нет такого") is None
