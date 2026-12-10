@@ -244,6 +244,34 @@ def test_find_folder_accepts_private_and_shared_filters_in_order():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "folder_ids, expected, writes_order",
+    [
+        ([3, 2, 3], "Folders reordered: [3, 2, 3]", True),
+        ([3], "All folder IDs must be included. Missing: {2}", False),
+        ([3, 0, 2], "Folder ID 0 not found. Use list_folders to see available folders.", False),
+    ],
+)
+async def test_reorder_folders_uses_private_and_shared_filters(
+    monkeypatch, folder_ids, expected, writes_order
+):
+    filters = [
+        types.DialogFilterDefault(),
+        private_folder(),
+        types.DialogFilterChatlist(3, types.TextWithEntities("Shared", []), [], []),
+    ]
+    cl = AsyncMock(return_value=SimpleNamespace(filters=filters))
+    monkeypatch.setattr(folders, "get_client", lambda account=None: cl)
+    monkeypatch.setattr(folders, "ensure_connected", AsyncMock())
+
+    assert await folders.reorder_folders(folder_ids) == expected
+    requests = [functions.messages.GetDialogFiltersRequest()]
+    if writes_order:
+        requests.append(functions.messages.UpdateDialogFiltersOrderRequest(order=folder_ids))
+    assert [call.args[0] for call in cl.await_args_list] == requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "folder",
     [
         private_folder(title="Work\nChat"),
