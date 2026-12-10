@@ -325,6 +325,32 @@ async def test_membership_patch_preserves_pins_excludes_flags(client):
 
 
 @pytest.mark.asyncio
+async def test_membership_patch_reuses_peers_across_lists(client, monkeypatch):
+    new_peer = types.InputPeerUser(7, 707)
+    resolve = AsyncMock(return_value=new_peer)
+    monkeypatch.setattr(folders, "resolve_input_entity", resolve)
+
+    result = parsed(
+        await folders.update_folder(
+            2, {"include_chat_ids": [2, 1], "pinned_chat_ids": [2, 1], "exclude_chat_ids": [7]}
+        )
+    )
+
+    assert result["changed"] is True
+    resolve.assert_awaited_once_with(7, client)
+    sent = client.updates[0].filter
+    expected = [types.InputPeerUser(2, 202), types.InputPeerUser(1, 101)]
+    assert sent.include_peers == sent.pinned_peers == expected
+    assert sent.exclude_peers == [new_peer]
+    assert [type(request) for request in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+        functions.messages.GetDialogFiltersRequest,
+        functions.messages.UpdateDialogFilterRequest,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_archived_inclusion_only_changes_filter_rule(client):
     result = parsed(await folders.update_folder(2, {"exclude_archived": False}))
     assert result["success"] is True

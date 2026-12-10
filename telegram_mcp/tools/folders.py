@@ -330,6 +330,45 @@ async def _folder_membership_error(folder, self_id, cl) -> Optional[str]:
     return None
 
 
+async def _apply_folder_patch(target, patch, self_id, cl):
+    """Build the proposed folder and carry forward the ID used for Saved Messages."""
+    updated = copy.deepcopy(target)
+    if "title" in patch:
+        updated.title = TextWithEntities(patch["title"], [])
+    if "title_entities" in patch:
+        updated.title = TextWithEntities(
+            updated.title.text, _title_entities(patch["title_entities"], updated.title.text)
+        )
+    for name in set(_FOLDER_FLAGS) | {"emoticon", "color"}:
+        if name in patch:
+            setattr(updated, name, patch[name])
+    known = {
+        _stable_peer_id(peer, self_id): peer
+        for field in _PEER_FIELDS.values()
+        for peer in getattr(target, field)
+    }
+    for name, field in _PEER_FIELDS.items():
+        if name not in patch:
+            continue
+        peers = []
+        for peer_id in patch[name]:
+            peer = known.get(peer_id)
+            if peer is None:
+                peer = await resolve_input_entity(peer_id, cl)
+            if isinstance(peer, types.InputPeerSelf) and self_id is None:
+                me = await cl.get_me()
+                if me is None:
+                    raise _FolderValidationError("Error: account identity is unavailable.")
+                self_id = me.id
+            if _stable_peer_id(peer, self_id) != peer_id:
+                raise _FolderValidationError(
+                    "Error: resolved peer identity differs from requested ID."
+                )
+            peers.append(peer)
+        setattr(updated, field, peers)
+    return updated, self_id
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Update Folder", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -375,40 +414,7 @@ async def update_folder(
         before = _folder_state(target, self_id)
         if expected_revision is not None and expected_revision != before["revision"]:
             return "Error: folder changed since the snapshot; read a fresh snapshot first."
-        updated = copy.deepcopy(target)
-        if "title" in patch:
-            updated.title = TextWithEntities(patch["title"], [])
-        if "title_entities" in patch:
-            updated.title = TextWithEntities(
-                updated.title.text, _title_entities(patch["title_entities"], updated.title.text)
-            )
-        for name in set(_FOLDER_FLAGS) | {"emoticon", "color"}:
-            if name in patch:
-                setattr(updated, name, patch[name])
-        known = {
-            _stable_peer_id(peer, self_id): peer
-            for field in _PEER_FIELDS.values()
-            for peer in getattr(target, field)
-        }
-        for name, field in _PEER_FIELDS.items():
-            if name not in patch:
-                continue
-            peers = []
-            for peer_id in patch[name]:
-                peer = known.get(peer_id)
-                if peer is None:
-                    peer = await resolve_input_entity(peer_id, cl)
-                if isinstance(peer, types.InputPeerSelf) and self_id is None:
-                    me = await cl.get_me()
-                    if me is None:
-                        raise _FolderValidationError("Error: account identity is unavailable.")
-                    self_id = me.id
-                if _stable_peer_id(peer, self_id) != peer_id:
-                    raise _FolderValidationError(
-                        "Error: resolved peer identity differs from requested ID."
-                    )
-                peers.append(peer)
-            setattr(updated, field, peers)
+        updated, self_id = await _apply_folder_patch(target, patch, self_id, cl)
         error = await _folder_membership_error(updated, self_id, cl)
         if error:
             return error
