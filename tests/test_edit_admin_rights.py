@@ -109,6 +109,10 @@ async def test_patch_changes_only_the_passed_rights(install):
 
     assert result.startswith("Admin rights patched for user 7 in Supergroup.")
     assert "Turned on: invite_users." in result and "Turned off: delete_messages." in result
+    assert [type(request) for request in client.requests] == [
+        functions.channels.GetParticipantRequest,
+        functions.channels.EditAdminRequest,
+    ]
     (edit,) = client.edits()
     # post_stories is not a parameter of the tool and is kept too.
     assert _granted(edit) == {"ban_users", "other", "post_stories", "invite_users"}
@@ -137,7 +141,8 @@ async def test_patch_that_changes_nothing_sends_nothing(install):
     )
 
     assert result.startswith("Nothing to change for user 7")
-    assert client.edits() == []
+    (request,) = client.requests
+    assert isinstance(request, functions.channels.GetParticipantRequest)
 
 
 @pytest.mark.asyncio
