@@ -124,6 +124,25 @@ async def test_get_community_chats_lists_member_chats_without_umbrella(client):
 
 
 @pytest.mark.asyncio
+async def test_get_community_chats_reports_roles_in_chat_order(client):
+    chats = client.participant.chats
+    first, second = chats[:2]
+    third = channel(1234567890, "Role unknown")
+    chats.insert(2, third)
+    client.participant.creator_chat_ids = [second.id, second.id]
+    client.participant.joined_chat_ids = [first.id, second.id]
+
+    result = parsed(await communities.get_community_chats(1095183913239, account="default"))
+
+    assert [(chat["raw_id"], chat["role_in_community"]) for chat in result["chats"]] == [
+        (first.id, "member"),
+        (second.id, "creator"),
+        (third.id, "unknown"),
+    ]
+    assert client.participant_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_skips_tagged_umbrella_without_counting_it(client):
     client.participant.chats.insert(0, SimpleNamespace(id=123, _="Community"))
 
@@ -195,10 +214,3 @@ def test_find_community_matches_bare_marked_and_title():
     assert communities._find_community(comms, -1001095183913239) is comms[0]
     assert communities._find_community(comms, "Нейросельди") is comms[0]
     assert communities._find_community(comms, "нет такого") is None
-
-
-def test_chat_roles_cover_creator_member_and_unknown():
-    p = participant([], creator_ids=[1], joined_ids=[2])
-    assert communities._chat_role(1, p) == "creator"
-    assert communities._chat_role(2, p) == "member"
-    assert communities._chat_role(3, p) == "unknown"
