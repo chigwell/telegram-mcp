@@ -80,6 +80,26 @@ def _community_chat_record(chat, participant) -> dict:
     }
 
 
+def _collect_community_chats(participant, community) -> tuple[list[dict], int]:
+    """Collect visible member chats and count those hidden by privacy filters."""
+    filters_active = is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
+    community_bare_id = int(getattr(community, "id", 0) or 0)
+    chats = []
+    skipped = 0
+    for chat in getattr(participant, "chats", None) or []:
+        # The participant listing includes the community itself alongside its chats.
+        chat_bare_id = int(getattr(chat, "id", 0) or 0)
+        is_umbrella = getattr(chat, "_", "") == "Community" or chat_bare_id == community_bare_id
+        if is_umbrella:
+            continue
+        record = _community_chat_record(chat, participant)
+        if filters_active and not is_chat_allowed(record["id"], chat):
+            skipped += 1
+            continue
+        chats.append(record)
+    return chats, skipped
+
+
 def _community_id_probes(identifier: Union[int, str]):
     """Expand a numeric identifier into candidate bare community ids.
 
@@ -232,25 +252,7 @@ async def get_community_chats(
             )
         )
 
-        filters_active = is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
-        community_bare_id = int(getattr(target, "id", 0) or 0)
-        chats = []
-        skipped = 0
-        for chat in getattr(participant, "chats", None) or []:
-            # Skip the Community umbrella object itself: the participant listing
-            # includes it alongside the member chats.
-            chat_bare_id = int(getattr(chat, "id", 0) or 0)
-            is_umbrella = (
-                getattr(chat, "_", "") == "Community" or chat_bare_id == community_bare_id
-            )
-            if is_umbrella:
-                continue
-            record = _community_chat_record(chat, participant)
-            if filters_active and not is_chat_allowed(record["id"], chat):
-                skipped += 1
-                continue
-            chats.append(record)
-
+        chats, skipped = _collect_community_chats(participant, target)
         payload = _community_record(target)
         payload["chats"] = chats
         payload["privacy_skipped"] = skipped
