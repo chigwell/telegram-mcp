@@ -1172,9 +1172,13 @@ AdminRightsMode = Literal["replace", "patch"]
 CREATOR_SELF_EDITABLE_RIGHTS = ("anonymous",)
 
 
-def _admin_right_names() -> List[str]:
-    """Every right of the installed ChatAdminRights schema, in constructor order."""
-    return [key for key in ChatAdminRights().to_dict() if key != "_"]
+def _format_admin_rights(admin_rights) -> Dict[str, bool]:
+    """Every right in the installed ChatAdminRights schema as an explicit bool."""
+    return {
+        name: bool(getattr(admin_rights, name, False))
+        for name in ChatAdminRights().to_dict()
+        if name != "_"
+    }
 
 
 def _rank_text(rank: str) -> str:
@@ -1268,9 +1272,7 @@ async def _patch_admin_rights(
     if error:
         return error
 
-    before = {
-        name: bool(getattr(participant.admin_rights, name, False)) for name in _admin_right_names()
-    }
+    before = _format_admin_rights(participant.admin_rights)
     after = {**before, **changes}
     if not any(after.values()):
         return (
@@ -1459,12 +1461,6 @@ async def _basic_group_admins(cl, chat) -> list:
         if isinstance(p, (types.ChatParticipantCreator, types.ChatParticipantAdmin))
         and p.user_id in users
     ]
-
-
-def _format_admin_rights(admin_rights) -> dict:
-    """Every right in the installed ChatAdminRights schema as an explicit bool."""
-    right_names = [key for key in ChatAdminRights().to_dict() if key != "_"]
-    return {name: bool(getattr(admin_rights, name, False)) for name in right_names}
 
 
 def _participant_role(participant) -> str:
