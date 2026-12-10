@@ -143,8 +143,8 @@ async def test_private_folder_display_flags_match_and_preserve_values(client):
     assert detail["filters"] == expected
 
 
-def test_folder_display_flags_default_only_missing_values():
-    flags = folders._folder_display_flags(SimpleNamespace(contacts=None, groups=True))
+def test_folder_rule_flags_default_only_missing_values():
+    flags = folders._folder_rule_flags(SimpleNamespace(contacts=None, groups=True))
     assert flags["contacts"] is None
     assert flags["groups"] is True
     assert flags["bots"] is False
@@ -769,6 +769,7 @@ async def test_saved_messages_can_be_added_by_stable_account_id(client, monkeypa
 @pytest.mark.parametrize("action", ["add", "remove"])
 async def test_chat_updates_preserve_folder_metadata(client, shared, action):
     original = private_folder(
+        groups=None,
         pinned_peers=[types.InputPeerUser(1, 101)],
         include_peers=[types.InputPeerUser(1, 101), types.InputPeerUser(2, 202)],
     )
