@@ -218,12 +218,11 @@ def _merged_privacy_rules(current, allow, disallow):
             bucket.update((user_id, known[user_id]) for user_id in rule.users)
         else:
             rest.append(_input_privacy_rule(rule))
-    for user in allow:
-        disallowed.pop(user.user_id, None)
-        allowed[user.user_id] = user
-    for user in disallow:
-        allowed.pop(user.user_id, None)
-        disallowed[user.user_id] = user
+    # Apply disallow second so it wins when both lists name the same user.
+    for users, target, opposite in ((allow, allowed, disallowed), (disallow, disallowed, allowed)):
+        for user in users:
+            opposite.pop(user.user_id, None)
+            target[user.user_id] = user
     rules = []
     if allowed:
         rules.append(types.InputPrivacyValueAllowUsers(users=list(allowed.values())))
