@@ -11,7 +11,7 @@ class _FolderValidationError(ValidationError):
     """Validation messages authored here contain no caller or provider payload."""
 
 
-_DISPLAY_FOLDER_FLAGS = (
+_FOLDER_RULE_FLAGS = (
     "contacts",
     "non_contacts",
     "groups",
@@ -21,7 +21,7 @@ _DISPLAY_FOLDER_FLAGS = (
     "exclude_read",
     "exclude_archived",
 )
-_FOLDER_FLAGS = (*_DISPLAY_FOLDER_FLAGS, "title_noanimate")
+_FOLDER_FLAGS = (*_FOLDER_RULE_FLAGS, "title_noanimate")
 _PEER_FIELDS = {
     "include_chat_ids": "include_peers",
     "pinned_chat_ids": "pinned_peers",
@@ -127,8 +127,8 @@ def _folder_display_fields(folder):
     }
 
 
-def _folder_display_flags(folder):
-    return {name: getattr(folder, name, False) for name in _DISPLAY_FOLDER_FLAGS}
+def _folder_rule_flags(folder):
+    return {name: getattr(folder, name, False) for name in _FOLDER_RULE_FLAGS}
 
 
 def _folder_state(f, self_id=None):
@@ -477,7 +477,7 @@ async def list_folders(account: Optional[str] = None) -> str:
             folder_data = _folder_display_fields(folder)
             private = isinstance(folder, DialogFilter)
             if private:
-                folder_data.update(_folder_display_flags(folder))
+                folder_data.update(_folder_rule_flags(folder))
             else:
                 folder_data["type"] = "shared"
             folder_data["included_peers_count"] = len(getattr(folder, "include_peers", []))
@@ -582,7 +582,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         if isinstance(target_folder, DialogFilterChatlist):
             folder_data["type"] = "shared"
         else:
-            folder_data["filters"] = _folder_display_flags(target_folder)
+            folder_data["filters"] = _folder_rule_flags(target_folder)
 
         return json.dumps(folder_data, indent=2, default=json_serializer, ensure_ascii=False)
     except Exception as e:
@@ -729,14 +729,7 @@ def _copy_folder_with_peers(target_folder, pinned_peers, include_peers):
     return DialogFilter(
         **common_fields,
         exclude_peers=list(getattr(target_folder, "exclude_peers", [])),
-        contacts=getattr(target_folder, "contacts", False),
-        non_contacts=getattr(target_folder, "non_contacts", False),
-        groups=getattr(target_folder, "groups", False),
-        broadcasts=getattr(target_folder, "broadcasts", False),
-        bots=getattr(target_folder, "bots", False),
-        exclude_muted=getattr(target_folder, "exclude_muted", False),
-        exclude_read=getattr(target_folder, "exclude_read", False),
-        exclude_archived=getattr(target_folder, "exclude_archived", False),
+        **_folder_rule_flags(target_folder),
     )
 
 
