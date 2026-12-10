@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import tempfile
 import time
 from pathlib import Path
 from typing import IO, Optional
@@ -115,41 +114,20 @@ class SessionLockError(RuntimeError):
     """Raised when a session lock isn't acquired before its grace period elapses."""
 
 
-def legacy_lock_dirs(name: str) -> list[Path]:
-    """Include the temporary directories used by older clients during a rolling upgrade."""
-    extra = os.environ.get("TELEGRAM_LEGACY_TMPDIRS", "")
-    roots = [Path(tempfile.gettempdir()), *(Path(p) for p in extra.split(os.pathsep) if p)]
-    dirs = []
-    for root in roots:
-        if not root.is_absolute() or not root.is_dir():
-            raise ValueError(
-                f"Legacy temporary directory must be an existing absolute path: {root}"
-            )
-        directory = root.resolve() / name
-        if directory not in dirs:
-            directory.mkdir(exist_ok=True)
-            dirs.append(directory)
-    return dirs
-
-
 class LockBusyError(Exception):
-    """A competing process owns one of the requested lock files."""
+    """A competing process holds the requested lock."""
 
 
-def acquire_lock_files(paths: list[Path], *, shared: bool = False) -> list[IO]:
-    """Acquire every file or release the partial claim before returning control."""
-    handles = []
+def acquire_lock_file(path: Path, *, shared: bool = False) -> IO:
+    """Open and lock a file, closing it if the lock cannot be acquired."""
+    fh = open(path, "a+")
     try:
-        for path in paths:
-            fh = open(path, "a+")
-            handles.append(fh)
-            if not _try_lock(fh, shared=shared):
-                raise LockBusyError(path)
+        if not _try_lock(fh, shared=shared):
+            raise LockBusyError(path)
     except BaseException:
-        for fh in handles:
-            fh.close()  # The OS releases any locks already acquired.
+        fh.close()
         raise
-    return handles
+    return fh
 
 
 class SessionLock:
@@ -157,18 +135,13 @@ class SessionLock:
 
     def __init__(self, label: str, session_identity: str, *, lock_dir: Optional[Path] = None):
         digest = hashlib.sha256(session_identity.encode("utf-8")).hexdigest()[:16]
-        directories = (
-            [DEFAULT_LOCK_DIR, *legacy_lock_dirs("telegram-mcp-locks")]
-            if lock_dir is None
-            else [lock_dir]
-        )
-        directories[0].mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = DEFAULT_LOCK_DIR if lock_dir is None else lock_dir
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keyed by the session alone: with the label in the name, renaming an
         # account (e.g. "default" -> "work") let an old and a new process both
         # connect the same session, each holding its own lock file.
-        self._paths = [d / f"session-{digest}.lock" for d in directories]
-        self.path = self._paths[0]
-        self._handles = []
+        self.path = directory / f"session-{digest}.lock"
+        self._handle: Optional[IO] = None
 
     def acquire(
         self,
@@ -187,18 +160,19 @@ class SessionLock:
         deadline = time.monotonic() + grace_seconds
         while True:
             try:
-                self._handles = acquire_lock_files(self._paths, shared=shared)
-            except LockBusyError as exc:
-                busy_path = exc.args[0]
+                fh = acquire_lock_file(self.path, shared=shared)
+            except LockBusyError:
+                pass
             else:
-                self._record_holder(shared)
+                self._handle = fh
+                self._record_holder(fh, shared)
                 return
             if time.monotonic() >= deadline:
-                holder = self._read_holder_pid(busy_path)
+                holder = self.holder_pid()
                 where = (
-                    f"lock {busy_path} held by PID {holder}"
+                    f"lock {self.path} held by PID {holder}"
                     if holder
-                    else f"lock held: {busy_path}"
+                    else f"lock held: {self.path}"
                 )
                 raise SessionLockError(
                     "Another telegram-mcp process is already connected with this "
@@ -213,12 +187,12 @@ class SessionLock:
             time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
 
     def release(self) -> None:
-        if self._handles:
-            self._clear_holder()
-        for fh in self._handles:
+        fh = self._handle
+        if fh is not None:
+            self._clear_holder(fh)
             _unlock(fh)
             fh.close()
-        self._handles.clear()
+            self._handle = None
 
     def holder_pid(self) -> Optional[int]:
         """PID left in the lock file by the current exclusive holder, if any.
@@ -240,23 +214,24 @@ class SessionLock:
             return int(parts[0])
         return None
 
-    def _record_holder(self, shared: bool) -> None:
+    def _record_holder(self, fh: IO, shared: bool) -> None:
         # Exclusive holders leave their PID for a refused contender to report;
         # shared holders wipe whatever a previous exclusive holder left behind.
-        self._clear_holder()
+        self._clear_holder(fh)
         if not shared:
             try:
-                self._handles[0].seek(0)
-                self._handles[0].write(" " * _PID_OFFSET + str(os.getpid()))
-                self._handles[0].flush()
+                fh.seek(0)
+                fh.write(" " * _PID_OFFSET + str(os.getpid()))
+                fh.flush()
             except OSError:
                 pass
 
-    def _clear_holder(self) -> None:
+    @staticmethod
+    def _clear_holder(fh: IO) -> None:
         try:
-            self._handles[0].seek(0)
-            self._handles[0].truncate(0)
-            self._handles[0].flush()
+            fh.seek(0)
+            fh.truncate(0)
+            fh.flush()
         except OSError:
             pass
 
