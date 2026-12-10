@@ -511,6 +511,15 @@ async def edit_chat_title(
         return log_and_format_error("edit_chat_title", e, chat_id=chat_id, title=title)
 
 
+def _chat_photo_request(entity, photo):
+    """Use the resolved channel or the positive ID of a basic group."""
+    if isinstance(entity, Channel):
+        return functions.channels.EditPhotoRequest(channel=entity, photo=photo)
+    if isinstance(entity, Chat):
+        return functions.messages.EditChatPhotoRequest(chat_id=entity.id, photo=photo)
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Edit Chat Photo", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -540,18 +549,11 @@ async def edit_chat_photo(
 
         entity = await resolve_entity(chat_id, cl)
         uploaded_file = await cl.upload_file(str(safe_path))
-
-        if isinstance(entity, Channel):
-            # For channels/supergroups, use EditPhotoRequest with InputChatUploadedPhoto
-            input_photo = InputChatUploadedPhoto(file=uploaded_file)
-            await cl(functions.channels.EditPhotoRequest(channel=entity, photo=input_photo))
-        elif isinstance(entity, Chat):
-            # For basic groups, use EditChatPhotoRequest with InputChatUploadedPhoto
-            input_photo = InputChatUploadedPhoto(file=uploaded_file)
-            await cl(functions.messages.EditChatPhotoRequest(chat_id=entity.id, photo=input_photo))
-        else:
+        request = _chat_photo_request(entity, InputChatUploadedPhoto(file=uploaded_file))
+        if request is None:
             return f"Cannot edit photo for this entity type ({type(entity)})."
 
+        await cl(request)
         return f"Chat {chat_id} photo updated from {safe_path}."
     except Exception as e:
         return log_and_format_error("edit_chat_photo", e, chat_id=chat_id, file_path=file_path)
@@ -609,21 +611,11 @@ async def delete_chat_photo(chat_id: Union[int, str], account: Optional[str] = N
     try:
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
-        if isinstance(entity, Channel):
-            # Use InputChatPhotoEmpty for channels/supergroups
-            await cl(
-                functions.channels.EditPhotoRequest(channel=entity, photo=InputChatPhotoEmpty())
-            )
-        elif isinstance(entity, Chat):
-            # Use None (or InputChatPhotoEmpty) for basic groups
-            await cl(
-                functions.messages.EditChatPhotoRequest(
-                    chat_id=entity.id, photo=InputChatPhotoEmpty()
-                )
-            )
-        else:
+        request = _chat_photo_request(entity, InputChatPhotoEmpty())
+        if request is None:
             return f"Cannot delete photo for this entity type ({type(entity)})."
 
+        await cl(request)
         return f"Chat {chat_id} photo deleted."
     except Exception as e:
         return log_and_format_error("delete_chat_photo", e, chat_id=chat_id)
