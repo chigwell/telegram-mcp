@@ -363,7 +363,19 @@ async def test_snapshot_resolves_self_to_stable_id(client):
 async def test_partial_patch_preserves_unspecified_fields_and_target_id(client):
     before = client.filters[1].to_dict()
     result = parsed(await folders.update_folder(2, {"title": "New"}))
-    assert result["success"] is True
+    assert [type(request) for request in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+        functions.messages.GetDialogFiltersRequest,
+        functions.messages.UpdateDialogFilterRequest,
+    ]
+    snapshot = parsed(await folders.get_folder_snapshot())["folders"][1]
+    assert result == {
+        "success": True,
+        "folder_id": 2,
+        "changed": True,
+        "revision": snapshot["revision"],
+    }
     after = client.updates[0].filter.to_dict()
     before["title"] = types.TextWithEntities("New", []).to_dict()
     assert after == before
@@ -534,8 +546,15 @@ async def test_expected_revision_refuses_stale_plan(client):
 @pytest.mark.asyncio
 async def test_refetch_detects_changes_during_resolution(client):
     client.on_resolve = lambda: setattr(client.filters[1], "exclude_archived", False)
-    assert "changed" in await folders.update_folder(2, {"include_chat_ids": [9]})
-    assert not client.updates
+    result = await folders.update_folder(2, {"include_chat_ids": [9]})
+    assert (
+        result == "Error: folder changed while preparing the update; read a fresh snapshot first."
+    )
+    assert [type(request) for request in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+        functions.messages.GetDialogFiltersRequest,
+    ]
 
 
 @pytest.mark.asyncio
@@ -558,9 +577,18 @@ async def test_tools_registered_with_correct_readonly_annotations():
 @pytest.mark.asyncio
 async def test_noop_patch_does_not_write(client):
     snapshot = parsed(await folders.get_folder_snapshot())["folders"][1]
+    client.requests.clear()
     result = parsed(await folders.update_folder(2, snapshot["definition"], snapshot["revision"]))
-    assert result["changed"] is False
-    assert not client.updates
+    assert result == {
+        "success": True,
+        "folder_id": 2,
+        "changed": False,
+        "revision": snapshot["revision"],
+    }
+    assert [type(request) for request in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+    ]
 
 
 @pytest.mark.asyncio

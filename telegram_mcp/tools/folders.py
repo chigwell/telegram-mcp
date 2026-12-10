@@ -419,38 +419,30 @@ async def update_folder(
         if not isinstance(target, DialogFilter):
             return "Error: shared folders cannot be edited by update_folder."
         self_id = await _snapshot_self_id(cl, [target])
-        before = _folder_state(target, self_id)
-        if expected_revision is not None and expected_revision != before["revision"]:
+        before_revision = _folder_state(target, self_id)["revision"]
+        if expected_revision is not None and expected_revision != before_revision:
             return "Error: folder changed since the snapshot; read a fresh snapshot first."
         updated, self_id = await _apply_folder_patch(target, patch, self_id, cl)
         error = await _folder_membership_error(updated, self_id, cl)
         if error:
             return error
-        after = _folder_state(updated, self_id)
-        if before["revision"] == after["revision"]:
-            return json.dumps(
-                {
-                    "success": True,
-                    "folder_id": folder_id,
-                    "changed": False,
-                    "revision": before["revision"],
-                },
-                ensure_ascii=False,
-            )
-        latest = await cl(functions.messages.GetDialogFiltersRequest())
-        current = _find_folder(latest.filters, folder_id)
-        if (
-            not isinstance(current, DialogFilter)
-            or _folder_state(current, self_id)["revision"] != before["revision"]
-        ):
-            return "Error: folder changed while preparing the update; read a fresh snapshot first."
-        await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=updated))
+        revision = _folder_state(updated, self_id)["revision"]
+        changed = revision != before_revision
+        if changed:
+            latest = await cl(functions.messages.GetDialogFiltersRequest())
+            current = _find_folder(latest.filters, folder_id)
+            if (
+                not isinstance(current, DialogFilter)
+                or _folder_state(current, self_id)["revision"] != before_revision
+            ):
+                return "Error: folder changed while preparing the update; read a fresh snapshot first."
+            await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=updated))
         return json.dumps(
             {
                 "success": True,
                 "folder_id": folder_id,
-                "changed": True,
-                "revision": after["revision"],
+                "changed": changed,
+                "revision": revision,
             },
             ensure_ascii=False,
         )
