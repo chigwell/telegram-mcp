@@ -553,6 +553,20 @@ async def test_invalid_patch_never_writes(client, patch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "peer_ids, expected",
+    [
+        ([9], "Error: title_entities must be a list."),
+        ([0], "Error: peer lists require unique, nonzero marked integer chat IDs."),
+    ],
+)
+async def test_title_entity_list_validation_follows_other_patch_fields(client, peer_ids, expected):
+    patch = {"title_entities": None, "include_chat_ids": peer_ids}
+    assert await folders.update_folder(2, patch) == expected
+    assert not client.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "premium,count,allowed",
     [(False, 2, True), (False, 3, False), (True, 4, True), (True, 5, False)],
 )
@@ -683,7 +697,9 @@ async def test_empty_inclusion_rejected_without_deleting(client):
 
 
 @pytest.mark.asyncio
-async def test_invalid_title_entity_bounds(client):
+async def test_invalid_title_entity_bounds(client, monkeypatch):
+    resolve = AsyncMock()
+    monkeypatch.setattr(folders, "resolve_input_entity", resolve)
     result = await folders.update_folder(
         2,
         {
@@ -691,10 +707,12 @@ async def test_invalid_title_entity_bounds(client):
             "title_entities": [
                 {"_": "MessageEntityCustomEmoji", "offset": 1, "length": 2, "document_id": 123}
             ],
+            "include_chat_ids": [9],
         },
     )
-    assert "UTF-16" in result
-    assert not client.updates
+    assert result == "Error: title entity is outside the UTF-16 text range."
+    assert client.requests == [functions.messages.GetDialogFiltersRequest()]
+    resolve.assert_not_awaited()
 
 
 @pytest.mark.asyncio
