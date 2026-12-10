@@ -124,6 +124,17 @@ async def test_get_community_chats_lists_member_chats_without_umbrella(client):
 
 
 @pytest.mark.asyncio
+async def test_get_community_chats_skips_tagged_umbrella_without_counting_it(client):
+    client.participant.chats.insert(0, SimpleNamespace(id=123, _="Community"))
+
+    result = parsed(await communities.get_community_chats(1095183913239, account="default"))
+
+    assert [chat["id"] for chat in result["chats"]] == [-1004400960484, -1002844399029]
+    assert result["privacy_skipped"] == 0
+    assert client.participant_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_accepts_marked_and_bare_ids(client):
     for ident in (1095183913239, -1001095183913239, "Нейросельди"):
         result = parsed(await communities.get_community_chats(ident, account="default"))
