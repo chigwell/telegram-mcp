@@ -2267,28 +2267,16 @@ async def forward_message(
         destination_note = ""
         if topic_id is not None or send_as is not None or drop_author or silent:
             sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
-            request = functions.messages.ForwardMessagesRequest(
-                from_peer=from_entity,
-                id=ids_to_forward if isinstance(ids_to_forward, list) else [ids_to_forward],
-                to_peer=to_entity,
-                top_msg_id=topic_id,
+            destination_ids = await _forward_with_options(
+                cl,
+                from_entity,
+                to_entity,
+                ids_to_forward if isinstance(ids_to_forward, list) else [ids_to_forward],
+                topic_id=topic_id,
                 send_as=sender,
                 drop_author=drop_author,
                 silent=silent,
             )
-            result = await cl(request)
-            # Correlate only this request's random IDs, in request order; never
-            # infer destination IDs from unrelated updates in the response.
-            returned_ids = {
-                update.random_id: update.id
-                for update in getattr(result, "updates", None) or []
-                if isinstance(update, types.UpdateMessageID)
-            }
-            destination_ids = [
-                returned_ids[random_id]
-                for random_id in request.random_id
-                if random_id in returned_ids
-            ]
             destination_note = (
                 f" Destination message IDs: {destination_ids or 'not returned by Telegram'}."
             )
@@ -2358,7 +2346,7 @@ async def _forward_with_options(
         silent=silent,
     )
     result = await cl(request)
-    # Correlate only this request's random IDs, as forward_message does.
+    # Correlate only this request's random IDs, in request order.
     returned_ids = {
         update.random_id: update.id
         for update in getattr(result, "updates", None) or []
