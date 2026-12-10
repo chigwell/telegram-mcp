@@ -2134,7 +2134,7 @@ wheels = [
 
 [[package]]
 name = "telegram-mcp"
-version = "3.4.38"
+version = "3.4.39"
 source = { editable = "." }
 dependencies = [
     { name = "dotenv" },
