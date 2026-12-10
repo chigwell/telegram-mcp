@@ -24,17 +24,6 @@ Connect an MCP client to your Telegram account through Telethon. Search conversa
 
 </details>
 
-## Upgrading running clients
-
-> [!IMPORTANT]
-> When upgrading clients that share a Telegram session or session pool, keep their lock files in place. Starting two processes with the same session can trigger Telegram's `AuthKeyDuplicatedError` and invalidate the session for both.
-
-On the same host, you can upgrade one client at a time when both versions see the same temporary directory. The new client holds both the per-user locks and the older temporary-directory locks. An active exclusive session stays with its current client. The replacement can connect after that client exits, or immediately with a different free pool slot.
-
-If older clients use different temporary directories, run `python -c "import tempfile; print(tempfile.gettempdir())"` in **each old launch environment**. Set `TELEGRAM_LEGACY_TMPDIRS` on **every upgraded client** to the absolute paths it must share, separated by `:` on Unix or `;` on Windows. For example, `TELEGRAM_LEGACY_TMPDIRS=/srv/agent/tmp:/srv/service/tmp`. Keep the setting until the last old client exits and can no longer restart. Two old clients in different temporary directories still cannot see each other's locks.
-
-If any old lock directory is unknown, inaccessible, in another filesystem namespace, or an old client used its fallback directly in the temporary directory, stop the old clients using those sessions and disable their automatic restart before starting replacements. Other accounts can stay online.
-
 ## Quick start
 
 Use Python 3.11+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install from this repository. The `telegram-mcp` package on PyPI belongs to a different project.

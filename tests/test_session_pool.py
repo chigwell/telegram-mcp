@@ -2,7 +2,6 @@ import hashlib
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -28,8 +27,6 @@ def test_parse_session_pool_empty_when_unset(monkeypatch):
 
 @pytest.fixture
 def isolated_lock_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.delenv("TELEGRAM_LEGACY_TMPDIRS", raising=False)
     monkeypatch.setattr(runtime, "SESSION_LOCK_ROOT", tmp_path)
     monkeypatch.setattr(runtime, "_SESSION_LOCKS", [])
     yield tmp_path / "session-locks"
@@ -90,17 +87,7 @@ def test_acquire_session_refuses_unusable_lock_dir(isolated_lock_dir):
         runtime._acquire_session(["AAA"])
 
 
-@pytest.mark.parametrize(
-    ("holder_version", "contender_version", "same_tmpdir"),
-    [
-        ("new", "new", False),
-        ("old", "new", True),
-        ("new", "old", True),
-        ("old", "new", False),
-        ("new", "old", False),
-    ],
-)
-def test_processes_share_locks(tmp_path, holder_version, contender_version, same_tmpdir):
+def test_processes_share_locks_across_different_temp_dirs(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("TELEGRAM_")}
@@ -113,53 +100,27 @@ def test_processes_share_locks(tmp_path, holder_version, contender_version, same
         TELEGRAM_API_HASH="dummy_hash",
     )
 
-    old_tmp = tmp_path / "old-tmp"
-    new_tmp = tmp_path / "new-tmp"
-    old_tmp.mkdir()
-    new_tmp.mkdir()
+    def process_env(name):
+        directory = tmp_path / f"{name}-tmp"
+        directory.mkdir()
+        return dict(env, TMPDIR=str(directory), TELEGRAM_SESSION_NAME=str(tmp_path / name))
 
-    def process_env(name, version):
-        mixed = holder_version != contender_version
-        use_old_tmp = same_tmpdir or (version == "old" if mixed else name == "first")
-        directory = old_tmp if use_old_tmp else new_tmp
-        child_env = dict(env, TMPDIR=str(directory), TELEGRAM_SESSION_NAME=str(tmp_path / name))
-        if mixed and version == "new" and not same_tmpdir:
-            child_env["TELEGRAM_LEGACY_TMPDIRS"] = str(old_tmp)
-        return child_env
+    first_env = process_env("first")
+    second_env = process_env("second")
 
-    # The old side uses only the released temp-file names and locking primitives.
-    legacy = """
-import hashlib
-import tempfile
-from pathlib import Path
-from telegram_mcp.singleton import SessionLock, SessionLockError, try_lock_exclusive
-root = Path(tempfile.gettempdir())
-pool_dir = root / "telegram-mcp-session-locks"
-pool_dir.mkdir(exist_ok=True)
-for slot in ["AAA", "BBB"]:
-    digest = hashlib.sha1(slot.encode(), usedforsecurity=False).hexdigest()[:16]
-    fh = (pool_dir / f"session-{digest}.lock").open("a+")
-    if try_lock_exclusive(fh):
-        break
-    fh.close()
-else:
-    raise AssertionError("pool exhausted")
-lock = SessionLock("default", "shared-session", lock_dir=root / "telegram-mcp-locks")
-"""
     current = """
 from telegram_mcp.runtime import _acquire_session
 from telegram_mcp.singleton import SessionLock, SessionLockError
 slot = _acquire_session(["AAA", "BBB"])
 lock = SessionLock("default", "shared-session")
 """
-    scripts = {"old": legacy, "new": current}
-    holder = scripts[holder_version] + """
+    holder = current + """
 assert slot == "AAA"
 lock.acquire()
 print("ready", flush=True)
 input()
 """
-    contender = scripts[contender_version] + """
+    contender = current + """
 assert slot == "BBB", slot
 try:
     lock.acquire(grace_seconds=0)
@@ -171,7 +132,7 @@ else:
     with subprocess.Popen(
         [sys.executable, "-c", holder],
         cwd=tmp_path,
-        env=process_env("first", holder_version),
+        env=first_env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -181,12 +142,17 @@ else:
             subprocess.run(
                 [sys.executable, "-c", contender],
                 cwd=tmp_path,
-                env=process_env("second", contender_version),
+                env=second_env,
                 check=True,
                 timeout=30,
             )
         finally:
             proc.communicate("\n", timeout=10)
+
+    for child_env in (first_env, second_env):
+        directory = Path(child_env["TMPDIR"])
+        assert not (directory / "telegram-mcp-locks").exists()
+        assert not (directory / "telegram-mcp-session-locks").exists()
 
 
 # --- _discover_accounts prefers the pool for the default account -------------

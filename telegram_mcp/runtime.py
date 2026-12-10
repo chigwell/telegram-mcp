@@ -83,8 +83,7 @@ from telegram_mcp.floodgate import (
 from telegram_mcp.singleton import (
     SESSION_LOCK_ROOT,
     LockBusyError,
-    acquire_lock_files,
-    legacy_lock_dirs,
+    acquire_lock_file,
 )
 
 from functools import lru_cache, wraps
@@ -814,17 +813,15 @@ def _acquire_session(pool: List[str]) -> str:
     """Claim the first free session in the pool via an advisory file lock."""
     lock_dir = SESSION_LOCK_ROOT / "session-locks"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directories = [lock_dir, *legacy_lock_dirs("telegram-mcp-session-locks")]
     for idx, session in enumerate(pool):
         # Preserve lock names across versions. This digest only identifies a local file.
         digest = hashlib.sha1(session.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
         filename = f"session-{digest}.lock"
         try:
-            handles = acquire_lock_files([directory / filename for directory in directories])
+            fh = acquire_lock_file(lock_dir / filename)
         except LockBusyError:
             continue
-        _SESSION_LOCKS.extend(handles)
-        fh = handles[0]
+        _SESSION_LOCKS.append(fh)
         try:
             fh.seek(0)
             fh.truncate()
