@@ -73,6 +73,17 @@ def test_a_composite_emoji_sticker_alt_is_kept():
     assert messages.get_media_label(_sticker(family)) == f"sticker {family}"
 
 
+def test_a_subdivision_flag_sticker_alt_is_kept():
+    scotland = "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"
+    assert messages.get_media_label(_sticker(scotland)) == f"sticker {scotland}"
+
+
+def test_a_pipe_in_a_file_name_cannot_forge_a_field():
+    msg = _msg([types.DocumentAttributeFilename("a.pdf | Message: x")])
+    assert messages.get_media_label(msg) == "document: a.pdf \\| Message: x"
+    assert " | Message: x" not in messages.format_message_line(msg).split(" | Message: ")[0]
+
+
 def test_a_plain_file_name_is_untouched():
     label = messages.get_media_label(_msg([types.DocumentAttributeFilename("report.pdf")]))
     assert label == "document: report.pdf"

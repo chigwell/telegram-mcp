@@ -83,7 +83,11 @@ def get_media_label(msg) -> str:
             for attr in getattr(sticker, "attributes", []) or []:
                 a = getattr(attr, "alt", None)
                 if a:
-                    alt = sanitize_name(a)
+                    # preserve_emoji keeps the tag characters of subdivision flags;
+                    # split/join keeps the label on one line.
+                    alt = " ".join(
+                        sanitize_user_content(a, max_length=64, preserve_emoji=True).split()
+                    )
                     break
             return f"sticker {alt}".strip()
         if getattr(msg, "photo", None) is not None:
@@ -103,7 +107,10 @@ def get_media_label(msg) -> str:
             f = getattr(msg, "file", None)
             if f is not None:
                 name = getattr(f, "name", None)
-            return f"document: {sanitize_name(name)}" if name else "document"
+            if not name:
+                return "document"
+            # " | " separates fields of a get_messages line; escape it in the name.
+            return "document: " + sanitize_name(name).replace("|", "\\|")
         if getattr(msg, "contact", None) is not None:
             return "contact"
         if getattr(msg, "geo", None) is not None:
