@@ -4636,6 +4636,38 @@ def _export_access_error(chat_id, entity, tool_name):
     return None
 
 
+def _export_records(batch, numeric_id, include_media_metadata):
+    """Turn one page of messages into export records, with media labels."""
+    records = []
+    for msg in batch:
+        record = message_to_dict(msg, int(numeric_id))
+        if include_media_metadata:
+            label = get_media_label(msg)
+            if label:
+                record.setdefault("media", label)
+        records.append(record)
+    return records
+
+
+def _write_export(out, result, stats):
+    """Write the export file and build the summary both history exports return."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "output_path": str(out.resolve()),
+            "chats_processed": stats["chats_processed"],
+            "chats_skipped": stats["chats_skipped"],
+            "messages_exported": stats["messages_exported"],
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Export Unread Messages",
@@ -4730,13 +4762,7 @@ async def export_unread_messages(
                 if not batch:
                     break
 
-                for msg in batch:
-                    record = message_to_dict(msg, int(numeric_id))
-                    if include_media_metadata:
-                        label = get_media_label(msg)
-                        if label:
-                            record.setdefault("media", label)
-                    exported_msgs.append(record)
+                exported_msgs.extend(_export_records(batch, numeric_id, include_media_metadata))
 
                 collected += len(batch)
 
@@ -4753,22 +4779,8 @@ async def export_unread_messages(
             stats["chats_processed"] += 1
             stats["messages_exported"] += len(exported_msgs)
 
-        # Persist to output file
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
-
-        return json.dumps(
-            {
-                "status": "ok",
-                "output_path": str(out.resolve()),
-                "chats_processed": stats["chats_processed"],
-                "chats_skipped": stats["chats_skipped"],
-                "messages_exported": stats["messages_exported"],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        # Persist to output file and report the summary
+        return _write_export(out, result, stats)
     except Exception as e:
         return log_and_format_error(
             "export_unread_messages",
@@ -4881,13 +4893,7 @@ async def export_chat_history(
                 if not batch:
                     break
 
-                for msg in batch:
-                    record = message_to_dict(msg, int(numeric_id))
-                    if include_media_metadata:
-                        label = get_media_label(msg)
-                        if label:
-                            record.setdefault("media", label)
-                    exported_msgs.append(record)
+                exported_msgs.extend(_export_records(batch, numeric_id, include_media_metadata))
 
                 collected += len(batch)
                 offset_id = getattr(batch[-1], "id", 0)
@@ -4911,22 +4917,8 @@ async def export_chat_history(
             stats["chats_processed"] += 1
             stats["messages_exported"] += len(exported_msgs)
 
-        # Persist to output file
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
-
-        return json.dumps(
-            {
-                "status": "ok",
-                "output_path": str(out.resolve()),
-                "chats_processed": stats["chats_processed"],
-                "chats_skipped": stats["chats_skipped"],
-                "messages_exported": stats["messages_exported"],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        # Persist to output file and report the summary
+        return _write_export(out, result, stats)
     except Exception as e:
         return log_and_format_error(
             "export_chat_history",
