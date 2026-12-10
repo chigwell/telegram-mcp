@@ -118,6 +118,14 @@ def _folder_title_text(title):
     return title.text if isinstance(title, TextWithEntities) else title
 
 
+def _folder_display_fields(folder):
+    return {
+        "id": folder.id,
+        "title": sanitize_name(_folder_title_text(folder.title)),
+        "emoticon": getattr(folder, "emoticon", None),
+    }
+
+
 def _folder_display_flags(folder):
     return {name: getattr(folder, name, False) for name in _DISPLAY_FOLDER_FLAGS}
 
@@ -465,34 +473,21 @@ async def list_folders(account: Optional[str] = None) -> str:
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
         folders = []
-        for f in result.filters:
-            # Skip system default folder
-            if isinstance(f, DialogFilterDefault):
+        for folder in result.filters:
+            if not isinstance(folder, (DialogFilter, DialogFilterChatlist)):
                 continue
 
-            if isinstance(f, DialogFilter):
-                folder_data = {
-                    "id": f.id,
-                    "title": sanitize_name(_folder_title_text(f.title)),
-                    "emoticon": getattr(f, "emoticon", None),
-                    **_folder_display_flags(f),
-                    "included_peers_count": len(getattr(f, "include_peers", [])),
-                    "excluded_peers_count": len(getattr(f, "exclude_peers", [])),
-                    "pinned_peers_count": len(getattr(f, "pinned_peers", [])),
-                }
-                folders.append(folder_data)
-
-            elif isinstance(f, DialogFilterChatlist):
-                # Shared folders use DialogFilterChatlist type
-                folder_data = {
-                    "id": f.id,
-                    "title": sanitize_name(_folder_title_text(f.title)),
-                    "emoticon": getattr(f, "emoticon", None),
-                    "type": "shared",
-                    "included_peers_count": len(getattr(f, "include_peers", [])),
-                    "pinned_peers_count": len(getattr(f, "pinned_peers", [])),
-                }
-                folders.append(folder_data)
+            folder_data = _folder_display_fields(folder)
+            private = isinstance(folder, DialogFilter)
+            if private:
+                folder_data.update(_folder_display_flags(folder))
+            else:
+                folder_data["type"] = "shared"
+            folder_data["included_peers_count"] = len(getattr(folder, "include_peers", []))
+            if private:
+                folder_data["excluded_peers_count"] = len(getattr(folder, "exclude_peers", []))
+            folder_data["pinned_peers_count"] = len(getattr(folder, "pinned_peers", []))
+            folders.append(folder_data)
 
         if not folders:
             return "No folders found. Create one with create_folder tool."
@@ -586,9 +581,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         pinned_chats = await _folder_chats(getattr(target_folder, "pinned_peers", []), cl)
 
         folder_data = {
-            "id": target_folder.id,
-            "title": sanitize_name(_folder_title_text(target_folder.title)),
-            "emoticon": getattr(target_folder, "emoticon", None),
+            **_folder_display_fields(target_folder),
             "included_chats": included_chats,
             "excluded_chats": excluded_chats,
             "pinned_chats": pinned_chats,
