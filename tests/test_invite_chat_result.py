@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from telethon import functions, types
+from telethon.errors import FloodWaitError
 
 from telegram_mcp.tools import groups
 
@@ -110,6 +111,18 @@ async def test_invite_empty_result_and_failed_check(invite_call, tool_name, join
         functions.messages.ImportChatInviteRequest,
     ]
     assert all(request.hash == "example" for request in client.requests)
+
+
+@pytest.mark.asyncio
+async def test_import_chat_invite_continues_after_check_flood_wait(invite_call):
+    check = functions.messages.CheckChatInviteRequest(hash="example")
+    client = InviteClient(FloodWaitError(request=check, capture=1200))
+
+    assert await invite_call("import_chat_invite", client) == "Joined chat via invite hash."
+    assert [type(request) for request in client.requests] == [
+        functions.messages.CheckChatInviteRequest,
+        functions.messages.ImportChatInviteRequest,
+    ]
 
 
 @pytest.mark.asyncio

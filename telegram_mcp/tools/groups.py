@@ -1623,6 +1623,25 @@ def _invite_chat_result(chat, *, already_member: bool) -> str:
     return f"Successfully joined chat: {chat_title}"
 
 
+async def _check_chat_invite(cl, invite_hash, *, raise_on_flood_wait: bool):
+    """Check membership before joining, with the caller's flood-wait policy."""
+    try:
+        return await cl(functions.messages.CheckChatInviteRequest(hash=invite_hash))
+    except Exception as e:
+        if raise_on_flood_wait and _is_flood_wait(e):
+            raise
+        # The check can fail for a nonmember; let the join request decide.
+        return None
+
+
+async def _join_invited_chat(cl, invite_hash) -> str:
+    """Import the invite and report the joined chat when Telegram returns it."""
+    result = await cl(functions.messages.ImportChatInviteRequest(hash=invite_hash))
+    if result and hasattr(result, "chats") and result.chats:
+        return _invite_chat_result(result.chats[0], already_member=False)
+    return "Joined chat via invite hash."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Join Chat By Link", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1645,25 +1664,11 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
         else:
             hash_part = link
 
-        # Try checking the invite before joining
-        invite_info = None
-        try:
-            # Try to check invite info first (will often fail if not a member)
-            invite_info = await cl(functions.messages.CheckChatInviteRequest(hash=hash_part))
-        except Exception as check_err:
-            if _is_flood_wait(check_err):
-                raise
-            # This often fails if not a member - just continue
-            pass
-
+        invite_info = await _check_chat_invite(cl, hash_part, raise_on_flood_wait=True)
         if getattr(invite_info, "chat", None):
             return _invite_chat_result(invite_info.chat, already_member=True)
 
-        # Join the chat using the hash
-        result = await cl(functions.messages.ImportChatInviteRequest(hash=hash_part))
-        if result and hasattr(result, "chats") and result.chats:
-            return _invite_chat_result(result.chats[0], already_member=False)
-        return "Joined chat via invite hash."
+        return await _join_invited_chat(cl, hash_part)
     except Exception as e:
         err_str = str(e).lower()
         if "expired" in err_str:
@@ -1712,24 +1717,12 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
         if hash.startswith("+"):
             hash = hash[1:]
 
-        # Try checking the invite before joining
-        invite_info = None
-        try:
-            # Try to check invite info first (will often fail if not a member)
-            invite_info = await cl(functions.messages.CheckChatInviteRequest(hash=hash))
-        except Exception:
-            # This often fails if not a member - just continue
-            pass
-
+        invite_info = await _check_chat_invite(cl, hash, raise_on_flood_wait=False)
         if getattr(invite_info, "chat", None):
             return _invite_chat_result(invite_info.chat, already_member=True)
 
-        # Join the chat using the hash
         try:
-            result = await cl(functions.messages.ImportChatInviteRequest(hash=hash))
-            if result and hasattr(result, "chats") and result.chats:
-                return _invite_chat_result(result.chats[0], already_member=False)
-            return "Joined chat via invite hash."
+            return await _join_invited_chat(cl, hash)
         except Exception as join_err:
             err_str = str(join_err).lower()
             if "expired" in err_str:
