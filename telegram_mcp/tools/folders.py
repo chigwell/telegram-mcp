@@ -70,13 +70,14 @@ async def _read_folder_limits(cl):
         "pinned_per_folder": "dialogs_folder_pinned_limit",
     }
     tier = None if premium is None else "premium" if premium else "default"
+    config_keys = {name: f"{key}_{tier}" if tier else None for name, key in keys.items()}
     return {
         "premium": premium,
         "config_available": available,
         "limits": {
-            name: values.get(f"{key}_{tier}") if tier else None for name, key in keys.items()
+            name: values.get(key) if key is not None else None for name, key in config_keys.items()
         },
-        "config_keys": {name: f"{key}_{tier}" if tier else None for name, key in keys.items()},
+        "config_keys": config_keys,
         "title_limit_utf16": _TITLE_LIMIT_UTF16,
         "unknown_limits": "Unknown limits defer to Telegram's server validation.",
     }

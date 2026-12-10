@@ -293,13 +293,26 @@ async def test_folder_operations_report_missing_folder(client, operation):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("premium,folder_limit,chat_limit", [(False, 7, 3), (True, 23, 5)])
-async def test_limits_exposes_effective_tier(client, premium, folder_limit, chat_limit):
+@pytest.mark.parametrize(
+    "premium,tier,folder_limit,chat_limit,pin_limit",
+    [(False, "default", 7, 3, 2), (True, "premium", 23, 5, 4)],
+)
+async def test_limits_exposes_effective_tier(
+    client, premium, tier, folder_limit, chat_limit, pin_limit
+):
     client.premium = premium
     result = parsed(await folders.get_folder_limits())
     assert result["premium"] is premium
-    assert result["limits"]["folders"] == folder_limit
-    assert result["limits"]["chats_per_folder"] == chat_limit
+    assert result["limits"] == {
+        "folders": folder_limit,
+        "chats_per_folder": chat_limit,
+        "pinned_per_folder": pin_limit,
+    }
+    assert result["config_keys"] == {
+        "folders": f"dialog_filters_limit_{tier}",
+        "chats_per_folder": f"dialog_filters_chats_limit_{tier}",
+        "pinned_per_folder": f"dialogs_folder_pinned_limit_{tier}",
+    }
     assert result["title_limit_utf16"] == 12
     assert not client.updates
 
@@ -316,8 +329,16 @@ async def test_limits_reports_unknown_without_invented_defaults(client, failure)
     else:
         client.config = types.help.AppConfig(1, types.JsonObject([]))
     result = parsed(await folders.get_folder_limits())
-    assert result["limits"]["folders"] is None
-    assert result["limits"]["chats_per_folder"] is None
+    default_keys = {
+        "folders": "dialog_filters_limit_default",
+        "chats_per_folder": "dialog_filters_chats_limit_default",
+        "pinned_per_folder": "dialogs_folder_pinned_limit_default",
+    }
+    assert result["limits"] == dict.fromkeys(default_keys)
+    assert result["config_keys"] == (
+        dict.fromkeys(default_keys) if failure == "account" else default_keys
+    )
+    assert result["config_available"] is (failure in {"account", "missing"})
     assert not client.updates
 
 
