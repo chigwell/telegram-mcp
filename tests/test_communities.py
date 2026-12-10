@@ -1,0 +1,149 @@
+"""Communities MCP tools on synthetic data (no network)."""
+
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+from telethon import functions, types
+
+from telegram_mcp.tools import communities
+
+
+def community(id=1095183913239, title="Нейросельди и все-все-все", creator=True):
+    return types.Community(
+        id=id,
+        title=title,
+        photo=types.ChatPhotoEmpty(),
+        date=datetime(2026, 11, 14, 21, 49, 57, tzinfo=timezone.utc),
+        creator=creator,
+        left=False,
+        min=False,
+        access_hash=123,
+    )
+
+
+def channel(id=4400960484, title="Нейросельди - саммари", broadcast=True, megagroup=False):
+    return types.Channel(
+        id=id,
+        title=title,
+        photo=types.ChatPhotoEmpty(),
+        date=datetime(2026, 11, 9, 11, 22, 50, tzinfo=timezone.utc),
+        creator=True,
+        left=False,
+        broadcast=broadcast,
+        megagroup=megagroup,
+        access_hash=456,
+        username="onec_neurofish_summary",
+        linked_community_id=1095183913239,
+    )
+
+
+def participant(chats, creator_ids=None, joined_ids=None):
+    return types.communities.ParticipantJoinedChats(
+        creator_chat_ids=creator_ids or [],
+        joined_chat_ids=joined_ids or [],
+        chats=chats,
+        users=[],
+    )
+
+
+class FakeClient:
+    def __init__(self, joined, participant):
+        self.joined = joined
+        self.participant = participant
+
+    async def get_me(self):
+        return SimpleNamespace(id=99)
+
+    async def __call__(self, request):
+        if isinstance(request, functions.communities.GetJoinedCommunitiesRequest):
+            return SimpleNamespace(chats=self.joined)
+        if isinstance(request, functions.communities.GetParticipantJoinedChatsRequest):
+            return self.participant
+        raise AssertionError(f"unexpected request {request!r}")
+
+
+@pytest.fixture
+def client(monkeypatch):
+    cl = FakeClient(
+        joined=[community()],
+        participant=participant(
+            chats=[
+                channel(),
+                channel(2844399029, "Нейросельди в жёлтой банке (1С)", False, True),
+                community(),
+            ],
+            creator_ids=[4400960484, 2844399029],
+        ),
+    )
+    monkeypatch.setattr(communities, "get_client", lambda account=None: cl)
+
+    async def connected(cl=None):
+        return None
+
+    monkeypatch.setattr(communities, "ensure_connected", connected)
+    return cl
+
+
+def parsed(result):
+    # With an explicit account the wrapper returns the bare JSON payload.
+    return json.loads(result)
+
+
+@pytest.mark.asyncio
+async def test_list_communities_marks_and_sanitizes(client):
+    result = parsed(await communities.list_communities(account="default"))
+    assert result["count"] == 1
+    item = result["communities"][0]
+    # Community ids are bare channel-like ids (no -100 marker).
+    assert item["id"] == 1095183913239
+    assert item["title"] == "Нейросельди и все-все-все"
+    assert item["creator"] is True
+    assert item["created"].startswith("2026-11-14")
+    assert item["has_photo"] is False
+
+
+@pytest.mark.asyncio
+async def test_get_community_chats_lists_member_chats_without_umbrella(client):
+    result = parsed(await communities.get_community_chats("Нейросельди", account="default"))
+    assert result["title"] == "Нейросельди и все-все-все"
+    ids = [chat["id"] for chat in result["chats"]]
+    # The Community umbrella object must not appear as its own chat entry.
+    assert 1095183913239 not in ids
+    assert ids == [-1004400960484, -1002844399029]
+    roles = {chat["id"]: chat["role_in_community"] for chat in result["chats"]}
+    assert roles[-1004400960484] == "creator"
+    assert roles[-1002844399029] == "creator"
+    kinds = {chat["id"]: chat["type"] for chat in result["chats"]}
+    assert kinds[-1004400960484] == "channel"
+    assert kinds[-1002844399029] == "group"
+
+
+@pytest.mark.asyncio
+async def test_get_community_chats_accepts_marked_and_bare_ids(client):
+    for ident in (1095183913239, -1001095183913239, "Нейросельди"):
+        result = parsed(await communities.get_community_chats(ident, account="default"))
+        assert result["title"] == "Нейросельди и все-все-все"
+
+
+@pytest.mark.asyncio
+async def test_get_community_chats_reports_unknown_community(client):
+    result = await communities.get_community_chats("Нет такого сообщества", account="default")
+    # Errors are redacted to stable codes, e.g. CHAT-ERR-225.
+    assert result.startswith("An error occurred (code: CHAT-ERR-")
+
+
+def test_find_community_matches_bare_marked_and_title():
+    comms = [community()]
+    assert communities._find_community(comms, 1095183913239) is comms[0]
+    assert communities._find_community(comms, -1001095183913239) is comms[0]
+    assert communities._find_community(comms, "Нейросельди") is comms[0]
+    assert communities._find_community(comms, "нет такого") is None
+
+
+def test_chat_roles_cover_creator_member_and_unknown():
+    p = participant([], creator_ids=[1], joined_ids=[2])
+    assert communities._chat_role(1, p) == "creator"
+    assert communities._chat_role(2, p) == "member"
+    assert communities._chat_role(3, p) == "unknown"
