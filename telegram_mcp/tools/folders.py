@@ -366,7 +366,7 @@ async def update_folder(
             return "Error: complete folder updates are unavailable with a chat allowlist."
         cl = get_client(account)
         result = await cl(functions.messages.GetDialogFiltersRequest())
-        target = next((f for f in result.filters if getattr(f, "id", None) == folder_id), None)
+        target = _find_folder(result.filters, folder_id)
         if target is None:
             return f"Error: folder {folder_id} not found."
         if not isinstance(target, DialogFilter):
@@ -424,7 +424,7 @@ async def update_folder(
                 ensure_ascii=False,
             )
         latest = await cl(functions.messages.GetDialogFiltersRequest())
-        current = next((f for f in latest.filters if getattr(f, "id", None) == folder_id), None)
+        current = _find_folder(latest.filters, folder_id)
         if (
             not isinstance(current, DialogFilter)
             or _folder_state(current, self_id)["revision"] != before["revision"]
