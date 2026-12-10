@@ -1084,6 +1084,21 @@ async def test_resolve_input_entity_retries_after_connection_error(monkeypatch):
     assert client.dialogs_loaded == 1
 
 
+@pytest.mark.asyncio
+async def test_resolve_input_entity_falls_back_to_marked_id_after_reconnect(monkeypatch):
+    async def noop(_client):
+        return None
+
+    client = _ResolvingClient(
+        "input", [ConnectionError(), ValueError("cold cache"), ValueError("still cold")]
+    )
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+
+    assert await runtime.resolve_input_entity(123, client) == "input:-1000000000123"
+    assert client.dialogs_loaded == 1
+    assert client.calls == [123, 123, 123, -1000000000123]
+
+
 def test_marked_id_candidates_only_for_positive_integers():
     assert runtime._marked_id_candidates(123) == [-1000000000123, -123]
     assert runtime._marked_id_candidates(0) == []
