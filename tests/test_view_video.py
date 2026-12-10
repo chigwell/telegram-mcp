@@ -229,6 +229,27 @@ async def test_view_video_without_transcript(tool):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cuts", "expected"),
+    [
+        ([2.49, 2.5, 10.5], [0.5, 2.5, 10.5]),
+        ([7.5, 3.5, 10.5], [0.5, 7.5, 10.5]),
+    ],
+    ids=["minimum-gap-is-inclusive", "equal-distance-keeps-first-cut"],
+)
+async def test_view_video_selects_cuts_in_distance_order(tool, monkeypatch, cuts, expected):
+    async def _scenes(path, start, end, timeout):
+        return cuts
+
+    monkeypatch.setattr(video_tools, "scene_times", _scenes)
+    text, _, _ = _split(
+        await media.view_video(-100123, 77, end=12, transcribe=False, max_frames=3)
+    )
+    assert tool.calls == [("frame", at) for at in expected]
+    assert "3 frame(s), 2 at picture changes" in text
+
+
+@pytest.mark.asyncio
 async def test_view_video_caps_frames(tool):
     _, _, images = _split(await media.view_video(-100123, 77, max_frames=500))
     assert len(images) <= video_tools.MAX_FRAMES
