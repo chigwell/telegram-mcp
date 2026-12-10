@@ -99,7 +99,11 @@ def get_media_label(msg) -> str:
             for attr in getattr(sticker, "attributes", []) or []:
                 a = getattr(attr, "alt", None)
                 if a:
-                    alt = a
+                    # preserve_emoji keeps the tag characters of subdivision flags;
+                    # split/join keeps the label on one line.
+                    alt = " ".join(
+                        sanitize_user_content(a, max_length=64, preserve_emoji=True).split()
+                    )
                     break
             return f"sticker {alt}".strip()
         if getattr(msg, "photo", None) is not None:
@@ -119,7 +123,10 @@ def get_media_label(msg) -> str:
             f = getattr(msg, "file", None)
             if f is not None:
                 name = getattr(f, "name", None)
-            return f"document: {name}" if name else "document"
+            if not name:
+                return "document"
+            # " | " separates fields of a get_messages line; escape it in the name.
+            return "document: " + sanitize_name(name).replace("|", "\\|")
         if getattr(msg, "contact", None) is not None:
             return "contact"
         if getattr(msg, "geo", None) is not None:
@@ -163,10 +170,11 @@ def _link_urls(msg):
         for e in getattr(msg, "entities", None) or []:
             u = getattr(e, "url", None)
             if u:
-                out.append(u)
+                out.append(sanitize_user_content(u, max_length=2048))
     except Exception:
         pass
     for u in rich_message_link_urls(msg):
+        u = sanitize_user_content(u, max_length=2048)
         if u not in out:
             out.append(u)
     return out
@@ -4336,7 +4344,9 @@ async def get_message_reactions(
             user_id = reaction.peer_id.user_id if hasattr(reaction.peer_id, "user_id") else None
             emoji = None
             if isinstance(reaction.reaction, ReactionEmoji):
-                emoji = reaction.reaction.emoticon
+                emoji = sanitize_user_content(
+                    reaction.reaction.emoticon, max_length=64, preserve_emoji=True
+                )
             elif isinstance(reaction.reaction, ReactionCustomEmoji):
                 emoji = f"custom:{reaction.reaction.document_id}"
 
