@@ -110,20 +110,19 @@ async def test_delete_chat_photo_basic_group_uses_resolved_id(monkeypatch):
 @pytest.mark.parametrize(
     ("tool", "kwargs", "action", "operations"),
     [
-        (groups.edit_chat_photo, {"file_path": "avatar.jpg"}, "edit", ["upload"]),
-        (groups.delete_chat_photo, {}, "delete", []),
+        (groups.edit_chat_title, {"title": "Title"}, "edit title", []),
+        (groups.edit_chat_photo, {"file_path": "avatar.jpg"}, "edit photo", ["upload"]),
+        (groups.delete_chat_photo, {}, "delete photo", []),
     ],
 )
-async def test_chat_photo_refuses_unsupported_entity(
-    monkeypatch, tool, kwargs, action, operations
-):
+async def test_chat_edit_refuses_unsupported_entity(monkeypatch, tool, kwargs, action, operations):
     client = FakeClient()
     user = types.User(id=777)
     _patch(monkeypatch, client, user)
 
     result = await tool(chat_id=user.id, **kwargs)
 
-    assert result == f"Cannot {action} photo for this entity type ({type(user)})."
+    assert result == f"Cannot {action} for this entity type ({type(user)})."
     assert client.operations == operations
 
 
