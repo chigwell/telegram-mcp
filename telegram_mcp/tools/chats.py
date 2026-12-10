@@ -1356,6 +1356,43 @@ async def get_full_chat(chat_id: Union[int, str], account: Optional[str] = None)
         return log_and_format_error("get_full_chat", e, chat_id=chat_id)
 
 
+async def _set_chat_muted(chat_id: Union[int, str], account: Optional[str], muted: bool) -> str:
+    """Update notification settings, retaining the raw API fallback."""
+    mute_until = 2**31 - 1 if muted else 0
+    action = "mute_chat" if muted else "unmute_chat"
+    result = "muted" if muted else "unmuted"
+    try:
+        cl = get_client(account)
+        from telethon.tl.types import InputPeerNotifySettings
+
+        peer = await resolve_entity(chat_id, cl)
+        await cl(
+            functions.account.UpdateNotifySettingsRequest(
+                peer=peer, settings=InputPeerNotifySettings(mute_until=mute_until)
+            )
+        )
+        return f"Chat {chat_id} {result}."
+    except (ImportError, AttributeError):
+        try:
+            # Alternative approach directly using raw API
+            peer = await resolve_input_entity(chat_id, cl)
+            await cl(
+                functions.account.UpdateNotifySettingsRequest(
+                    peer=peer,
+                    settings={
+                        "mute_until": mute_until,
+                        "show_previews": not muted,
+                        "silent": muted,
+                    },
+                )
+            )
+            return f"Chat {chat_id} {result} (using alternative method)."
+        except Exception as alt_e:
+            return log_and_format_error(action, alt_e, chat_id=chat_id)
+    except Exception as e:
+        return log_and_format_error(action, e, chat_id=chat_id)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Mute Chat", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1367,36 +1404,7 @@ async def mute_chat(chat_id: Union[int, str], account: Optional[str] = None) -> 
     """
     Mute notifications for a chat.
     """
-    try:
-        cl = get_client(account)
-        from telethon.tl.types import InputPeerNotifySettings
-
-        peer = await resolve_entity(chat_id, cl)
-        await cl(
-            functions.account.UpdateNotifySettingsRequest(
-                peer=peer, settings=InputPeerNotifySettings(mute_until=2**31 - 1)
-            )
-        )
-        return f"Chat {chat_id} muted."
-    except (ImportError, AttributeError):
-        try:
-            # Alternative approach directly using raw API
-            peer = await resolve_input_entity(chat_id, cl)
-            await cl(
-                functions.account.UpdateNotifySettingsRequest(
-                    peer=peer,
-                    settings={
-                        "mute_until": 2**31 - 1,  # Far future
-                        "show_previews": False,
-                        "silent": True,
-                    },
-                )
-            )
-            return f"Chat {chat_id} muted (using alternative method)."
-        except Exception as alt_e:
-            return log_and_format_error("mute_chat", alt_e, chat_id=chat_id)
-    except Exception as e:
-        return log_and_format_error("mute_chat", e, chat_id=chat_id)
+    return await _set_chat_muted(chat_id, account, True)
 
 
 @mcp.tool(
@@ -1410,36 +1418,7 @@ async def unmute_chat(chat_id: Union[int, str], account: Optional[str] = None) -
     """
     Unmute notifications for a chat.
     """
-    try:
-        cl = get_client(account)
-        from telethon.tl.types import InputPeerNotifySettings
-
-        peer = await resolve_entity(chat_id, cl)
-        await cl(
-            functions.account.UpdateNotifySettingsRequest(
-                peer=peer, settings=InputPeerNotifySettings(mute_until=0)
-            )
-        )
-        return f"Chat {chat_id} unmuted."
-    except (ImportError, AttributeError):
-        try:
-            # Alternative approach directly using raw API
-            peer = await resolve_input_entity(chat_id, cl)
-            await cl(
-                functions.account.UpdateNotifySettingsRequest(
-                    peer=peer,
-                    settings={
-                        "mute_until": 0,  # Unmute (current time)
-                        "show_previews": True,
-                        "silent": False,
-                    },
-                )
-            )
-            return f"Chat {chat_id} unmuted (using alternative method)."
-        except Exception as alt_e:
-            return log_and_format_error("unmute_chat", alt_e, chat_id=chat_id)
-    except Exception as e:
-        return log_and_format_error("unmute_chat", e, chat_id=chat_id)
+    return await _set_chat_muted(chat_id, account, False)
 
 
 @mcp.tool(
