@@ -201,11 +201,25 @@ async def get_community_chats(
 
         # The selected community must pass the privacy filters before any of its
         # metadata is returned or its chats are fetched, so a restricted community
-        # is refused exactly like a chat would be.
+        # is refused exactly like a chat would be. A caller who passed a numeric id
+        # already knows it, so the refusal may name it; a title or empty-string
+        # match must stay generic so the id of a restricted community is never
+        # revealed.
         marked_community_id = get_marked_id(target)
         access_error = check_chat_access(marked_community_id, target)
         if access_error:
-            return privacy_refusal("get_community_chats", marked_community_id, access_error)
+            if _community_id_probes(community) is not None:
+                return privacy_refusal("get_community_chats", marked_community_id, access_error)
+            policy = (
+                "TELEGRAM_BLOCKED_CHAT_IDS"
+                if "TELEGRAM_BLOCKED_CHAT_IDS" in access_error
+                else "TELEGRAM_ALLOWED_CHAT_IDS"
+            )
+            return privacy_refusal(
+                "get_community_chats",
+                None,
+                "Access to the selected community is restricted by privacy policy " f"({policy}).",
+            )
 
         me = await cl.get_me()
         participant = await cl(

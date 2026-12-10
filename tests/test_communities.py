@@ -138,6 +138,26 @@ async def test_get_community_chats_reports_unknown_community(client):
 
 
 @pytest.mark.asyncio
+async def test_get_community_chats_generic_refusal_for_empty_input(client, monkeypatch):
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", {9999})
+
+    # An empty string matches the first joined community; if it is restricted,
+    # the refusal must stay generic and never reveal its id.
+    refused = await communities.get_community_chats("", account="default")
+    assert "restricted by privacy policy" in refused
+    assert "TELEGRAM_ALLOWED_CHAT_IDS" in refused
+    assert "1095183913239" not in refused
+    assert client.participant_calls == 0
+
+    # The numeric form may name the id: the caller already supplied it.
+    refused_by_id = await communities.get_community_chats(1095183913239, account="default")
+    assert "restricted by privacy policy" in refused_by_id
+    assert "1095183913239" in refused_by_id
+    assert client.participant_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_respects_privacy_filters(client, monkeypatch):
     monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
 
