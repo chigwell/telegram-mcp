@@ -1,15 +1,20 @@
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
 repos:
-  - repo: https://github.com/psf/black
-    rev: 25.9.0
+  - repo: local
     hooks:
       - id: black
-        language_version: python3
+        name: Black
+        entry: uv run --locked black
+        language: system
+        types_or: [python, pyi]
 
-  - repo: https://github.com/pycqa/flake8
-    rev: 7.3.0
-    hooks:
       - id: flake8
-        args: ["--count", "--select=E9,F63,F7,F82", "--show-source", "--statistics"]
+        name: Flake8
+        entry: uv run --locked flake8
+        args: ["--select=E9,F63,F7,F82,F401,F841"]
+        language: system
+        types: [python]
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
@@ -22,25 +27,13 @@ repos:
     rev: v2.12.0
     hooks:
       - id: hadolint-docker
-        args: ["--failure-threshold", "error", "Dockerfile"]
+        args: ["--failure-threshold", "error"]
 
   - repo: local
     hooks:
       - id: docker-compose-config
         name: docker compose config
-        entry: docker compose --env-file .env.example config
+        entry: docker compose --env-file .env.example config --no-env-resolution --quiet
         language: system
+        files: ^(docker-compose\.yml|\.env\.example)$
         pass_filenames: false
-        stages: [pre-commit]
-      - id: docker-build-ci
-        name: docker build (ci parity)
-        entry: docker build --file Dockerfile --tag telegram-mcp:ci .
-        language: system
-        pass_filenames: false
-        stages: [pre-push]
-      - id: pytest-coverage-ci
-        name: pytest with coverage (ci parity)
-        entry: uv run --env-file .env.example pytest --cov --cov-report=term-missing --cov-report=xml
-        language: system
-        pass_filenames: false
-        stages: [pre-push]

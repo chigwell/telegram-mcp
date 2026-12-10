@@ -1,5 +1,8 @@
 import hashlib
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -24,15 +27,17 @@ def test_parse_session_pool_empty_when_unset(monkeypatch):
 
 @pytest.fixture
 def isolated_lock_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(runtime, "SESSION_LOCK_ROOT", tmp_path)
     monkeypatch.setattr(runtime, "_SESSION_LOCKS", [])
-    return tmp_path
+    yield tmp_path / "session-locks"
+    for fh in runtime._SESSION_LOCKS:
+        fh.close()
 
 
 def _lock_slot(lock_dir, session):
     """Simulate another live client holding the slot for ``session``."""
     digest = hashlib.sha1(session.encode("utf-8")).hexdigest()[:16]
-    path = os.path.join(str(lock_dir), "telegram-mcp-session-locks", f"session-{digest}.lock")
+    path = lock_dir / f"session-{digest}.lock"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fh = open(path, "a+")
     assert try_lock_exclusive(fh), "test could not take the lock it means to hold"
@@ -71,11 +76,83 @@ def test_acquire_session_locks_are_visible_to_other_clients(isolated_lock_dir):
     """
     assert runtime._acquire_session(["AAA", "BBB"]) == "AAA"
     digest = hashlib.sha1(b"AAA").hexdigest()[:16]
-    path = os.path.join(
-        str(isolated_lock_dir), "telegram-mcp-session-locks", f"session-{digest}.lock"
-    )
+    path = isolated_lock_dir / f"session-{digest}.lock"
     with open(path, "a+") as rival:
         assert not try_lock_exclusive(rival)
+
+
+def test_acquire_session_refuses_unusable_lock_dir(isolated_lock_dir):
+    isolated_lock_dir.touch()
+    with pytest.raises(FileExistsError):
+        runtime._acquire_session(["AAA"])
+
+
+def test_processes_share_locks_across_different_temp_dirs(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TELEGRAM_")}
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        PYTHONPATH=str(Path(runtime.__file__).resolve().parents[1]),
+        PYTHON_DOTENV_DISABLED="1",
+        TELEGRAM_API_ID="12345",
+        TELEGRAM_API_HASH="dummy_hash",
+    )
+
+    def process_env(name):
+        directory = tmp_path / f"{name}-tmp"
+        directory.mkdir()
+        return dict(env, TMPDIR=str(directory), TELEGRAM_SESSION_NAME=str(tmp_path / name))
+
+    first_env = process_env("first")
+    second_env = process_env("second")
+
+    current = """
+from telegram_mcp.runtime import _acquire_session
+from telegram_mcp.singleton import SessionLock, SessionLockError
+slot = _acquire_session(["AAA", "BBB"])
+lock = SessionLock("default", "shared-session")
+"""
+    holder = current + """
+assert slot == "AAA"
+lock.acquire()
+print("ready", flush=True)
+input()
+"""
+    contender = current + """
+assert slot == "BBB", slot
+try:
+    lock.acquire(grace_seconds=0)
+except SessionLockError:
+    pass
+else:
+    raise AssertionError("both processes acquired the singleton lock")
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", holder],
+        cwd=tmp_path,
+        env=first_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout.readline().strip() == "ready"
+            subprocess.run(
+                [sys.executable, "-c", contender],
+                cwd=tmp_path,
+                env=second_env,
+                check=True,
+                timeout=30,
+            )
+        finally:
+            proc.communicate("\n", timeout=10)
+
+    for child_env in (first_env, second_env):
+        directory = Path(child_env["TMPDIR"])
+        assert not (directory / "telegram-mcp-locks").exists()
+        assert not (directory / "telegram-mcp-session-locks").exists()
 
 
 # --- _discover_accounts prefers the pool for the default account -------------

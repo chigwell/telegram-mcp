@@ -39,6 +39,12 @@ SEND_AS_PREMIUM_REQUIRED = (
 )
 
 
+def _peer_person_name(entity) -> str:
+    """Join the name parts present on a peer, without adding a fallback label."""
+    parts = (getattr(entity, "first_name", None), getattr(entity, "last_name", None))
+    return " ".join(part for part in parts if part)
+
+
 def _numeric_chat_id(raw_id: Union[int, str]) -> Union[int, str]:
     """A numeric string as int, the way @validate_id converts it for other tools.
 
@@ -52,6 +58,22 @@ def _numeric_chat_id(raw_id: Union[int, str]) -> Union[int, str]:
         except ValueError:
             pass
     return raw_id
+
+
+DAY_FORMAT_ERROR = "Invalid {name} format. Use YYYY-MM-DD."
+
+
+def _utc_day(value: str, name: str) -> datetime:
+    """A YYYY-MM-DD filter bound as the UTC instant its day starts at.
+
+    Every date filter of the message tools reads a day, so they share this one
+    parse: a bound is always midnight UTC, and a bad one is always refused the
+    same way.
+    """
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError(DAY_FORMAT_ERROR.format(name=name)) from None
 
 
 def get_media_label(msg) -> str:
@@ -77,7 +99,11 @@ def get_media_label(msg) -> str:
             for attr in getattr(sticker, "attributes", []) or []:
                 a = getattr(attr, "alt", None)
                 if a:
-                    alt = a
+                    # preserve_emoji keeps the tag characters of subdivision flags;
+                    # split/join keeps the label on one line.
+                    alt = " ".join(
+                        sanitize_user_content(a, max_length=64, preserve_emoji=True).split()
+                    )
                     break
             return f"sticker {alt}".strip()
         if getattr(msg, "photo", None) is not None:
@@ -97,7 +123,10 @@ def get_media_label(msg) -> str:
             f = getattr(msg, "file", None)
             if f is not None:
                 name = getattr(f, "name", None)
-            return f"document: {name}" if name else "document"
+            if not name:
+                return "document"
+            # " | " separates fields of a get_messages line; escape it in the name.
+            return "document: " + sanitize_name(name).replace("|", "\\|")
         if getattr(msg, "contact", None) is not None:
             return "contact"
         if getattr(msg, "geo", None) is not None:
@@ -141,10 +170,11 @@ def _link_urls(msg):
         for e in getattr(msg, "entities", None) or []:
             u = getattr(e, "url", None)
             if u:
-                out.append(u)
+                out.append(sanitize_user_content(u, max_length=2048))
     except Exception:
         pass
     for u in rich_message_link_urls(msg):
+        u = sanitize_user_content(u, max_length=2048)
         if u not in out:
             out.append(u)
     return out
@@ -350,13 +380,7 @@ async def collect_allowed_topics(messages, topics: Optional[frozenset], limit: i
 def topic_refusal(tool_name: str, chat_id, topics, subject: str) -> str:
     """Logged privacy refusal for a message or topic outside a chat's allowed topics."""
     err = topic_outside_message(chat_id, topics, subject)
-    return log_and_format_error(
-        tool_name,
-        ChatAccessDeniedError(err),
-        prefix=ErrorCategory.PRIVACY,
-        user_message=err,
-        chat_id=chat_id,
-    )
+    return privacy_refusal(tool_name, chat_id, err)
 
 
 def _effective_read_topics(tool_name, chat_id, topic_id, allowed_topics):
@@ -528,11 +552,11 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
     # every captioned note. When there is text only the duration is added, read
     # off the message itself - opening the transcript cache for a record that
     # already carries a caption would cost one connection per listed message.
-    if text:
+    if text and transcription.is_transcribable(msg):
         duration = transcription.voice_duration(msg)
         if duration is not None:
             d["duration"] = duration
-    else:
+    elif not text:
         voice_info = transcription.voice_attachment_info(msg, chat_id)
         if voice_info is not None:
             if voice_info["duration"] is not None:
@@ -577,11 +601,7 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
         if fo is not None:
             chat = getattr(fo, "chat", None)
             if chat is not None:
-                title = getattr(chat, "title", None) or " ".join(
-                    x
-                    for x in (getattr(chat, "first_name", None), getattr(chat, "last_name", None))
-                    if x
-                )
+                title = getattr(chat, "title", None) or _peer_person_name(chat)
                 if title:
                     finfo["from_chat"] = sanitize_name(title)
                 uname = getattr(chat, "username", None)
@@ -592,14 +612,7 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
                 finfo["from_chat_id"] = fwd_chat_id
             sender = getattr(fo, "sender", None)
             if sender is not None:
-                sname = " ".join(
-                    x
-                    for x in (
-                        getattr(sender, "first_name", None),
-                        getattr(sender, "last_name", None),
-                    )
-                    if x
-                )
+                sname = _peer_person_name(sender)
                 if sname:
                     finfo["from_user"] = sanitize_name(sname)
 
@@ -679,7 +692,7 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
         parts.append(f"reply to {reply_to_id}")
     reply_quote = get_reply_quote(msg)
     if reply_quote:
-        preview = reply_quote["text"].replace("\n", " ")
+        preview = reply_quote["text"].replace("\n", " ").replace("\t", " ")
         if len(preview) > 60:
             preview = preview[:60] + "…"
         parts.append(f'quoting "{preview}"')
@@ -731,18 +744,16 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
         if rich_text:
             raw = sanitize_user_content(rich_text, max_length=MESSAGE_BODY_MAX_LENGTH)
             parts.append("rich")
-    voice_info = transcription.voice_attachment_info(msg, chat_id)
     if raw:
-        # A captioned video note keeps its caption as the text, but the duration is
-        # still part of what the message is: drop it and the line hides that the
-        # "text" came with a nine-second recording.
-        # The line joins fields with " | ", so every whitespace control that would
-        # break that shape is escaped, not just the newline.
-        safe_text = raw.replace("\n", "\\n").replace("\t", "\\t")
-        if voice_info is not None and voice_info["duration"] is not None:
-            parts.append(f"voice {transcription.format_duration(voice_info['duration'])}")
+        text = raw
+        if transcription.is_transcribable(msg):
+            duration = transcription.voice_duration(msg)
+            if duration is not None:
+                parts.append(f"voice {transcription.format_duration(duration)}")
     else:
-        safe_text = transcription.render_voice_text(voice_info) if voice_info else "[empty]"
+        voice_info = transcription.voice_attachment_info(msg, chat_id)
+        text = transcription.render_voice_text(voice_info) if voice_info else "[empty]"
+    safe_text = text.replace("\n", "\\n").replace("\t", "\\t")
     return " | ".join(parts) + f" | Message: {safe_text}"
 
 
@@ -790,13 +801,7 @@ async def get_messages(
             chat_id, entity
         ):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "get_messages",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("get_messages", chat_id, err)
 
         offset = (page - 1) * page_size
         allowed_topics = get_allowed_topics(chat_id, entity)
@@ -806,11 +811,12 @@ async def get_messages(
         missing: List[int] = []
         if message_ids:
             wanted = [int(i) for i in message_ids]
+            # Telethon batches exact-ID reads and paces large requests.
             fetched = await cl.get_messages(entity, ids=wanted)
-            found = keep_allowed_topics([m for m in fetched if m is not None], effective)
-            found_ids = {m.id for m in found}
-            missing = [i for i in wanted if i not in found_ids]
-            messages = found
+            allowed = keep_allowed_topics([m for m in fetched if m is not None], effective)
+            by_id = {message.id: message for message in allowed}
+            missing = [message_id for message_id in wanted if message_id not in by_id]
+            messages = [by_id[message_id] for message_id in wanted if message_id in by_id]
         else:
             messages = await cl.get_messages(
                 entity,
@@ -1203,13 +1209,7 @@ async def send_message(
 
         if is_chat_allowlist_enabled() and not is_chat_allowed(chat_id, entity):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "send_message",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("send_message", chat_id, err)
 
         conflict = _plain_text_conflict(parse_mode, format_date, custom_emojis)
         if conflict:
@@ -1749,37 +1749,19 @@ async def list_messages(
         # Parse date filters if provided
         from_date_obj = None
         to_date_obj = None
-
         if from_date:
             try:
-                from_date_obj = datetime.strptime(from_date, "%Y-%m-%d")
-                # Make it timezone aware by adding UTC timezone info
-                # Use datetime.timezone.utc for Python 3.9+ or import timezone directly for 3.13+
-                try:
-                    # For Python 3.9+
-                    from_date_obj = from_date_obj.replace(tzinfo=datetime.timezone.utc)
-                except AttributeError:
-                    # For Python 3.13+
-                    from datetime import timezone
-
-                    from_date_obj = from_date_obj.replace(tzinfo=timezone.utc)
+                from_date_obj = _utc_day(from_date, "from_date")
             except ValueError:
-                return "Invalid from_date format. Use YYYY-MM-DD."
-
+                return DAY_FORMAT_ERROR.format(name="from_date")
         if to_date:
             try:
-                to_date_obj = datetime.strptime(to_date, "%Y-%m-%d")
-                # Set to end of day and make timezone aware
-                to_date_obj = to_date_obj + timedelta(days=1, microseconds=-1)
-                # Add timezone info
-                try:
-                    to_date_obj = to_date_obj.replace(tzinfo=datetime.timezone.utc)
-                except AttributeError:
-                    from datetime import timezone
-
-                    to_date_obj = to_date_obj.replace(tzinfo=timezone.utc)
+                day = _utc_day(to_date, "to_date")
             except ValueError:
-                return "Invalid to_date format. Use YYYY-MM-DD."
+                return DAY_FORMAT_ERROR.format(name="to_date")
+            # The bound covers the whole day, so it ends one microsecond
+            # before the next midnight.
+            to_date_obj = day + timedelta(days=1, microseconds=-1)
 
         # Prepare filter parameters
         params = {}
@@ -1989,7 +1971,7 @@ async def transcribe_voice(
         if result["status"] == "error":
             return log_and_format_error(
                 "transcribe_voice",
-                RuntimeError(result.get("error", "unknown error")),
+                result.get("exception") or RuntimeError(result.get("error", "unknown error")),
                 chat_id=chat_id,
                 message_id=message_id,
                 engine=chosen_engine,
@@ -2083,7 +2065,12 @@ async def get_message_context(
             record["is_target"] = msg.id == message_id
 
             replied_id = message_reply_id(msg)
-            if replied_id:
+            reply_peer = getattr(getattr(msg, "reply_to", None), "reply_to_peer_id", None)
+            # This tool only expands replies within the requested chat. Telegram's
+            # reply ID refers to the peer in the header when that field is present.
+            if replied_id and (
+                reply_peer is None or utils.get_peer_id(reply_peer) == numeric_chat_id
+            ):
                 try:
                     replied_msg = await cl.get_messages(chat, ids=replied_id)
                     if replied_msg and in_allowed_topics(replied_msg, allowed_topics):
@@ -2132,14 +2119,7 @@ async def get_send_as(chat_id: Union[int, str], account: Optional[str] = None) -
         for allowed in result.peers:
             peer_id = telethon.utils.get_peer_id(allowed.peer)
             entity = entities.get(peer_id)
-            name = getattr(entity, "title", None) or " ".join(
-                part
-                for part in (
-                    getattr(entity, "first_name", None),
-                    getattr(entity, "last_name", None),
-                )
-                if part
-            )
+            name = getattr(entity, "title", None) or _peer_person_name(entity)
             records.append(
                 {
                     "id": peer_id,
@@ -2287,28 +2267,16 @@ async def forward_message(
         destination_note = ""
         if topic_id is not None or send_as is not None or drop_author or silent:
             sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
-            request = functions.messages.ForwardMessagesRequest(
-                from_peer=from_entity,
-                id=ids_to_forward if isinstance(ids_to_forward, list) else [ids_to_forward],
-                to_peer=to_entity,
-                top_msg_id=topic_id,
+            destination_ids = await _forward_with_options(
+                cl,
+                from_entity,
+                to_entity,
+                ids_to_forward if isinstance(ids_to_forward, list) else [ids_to_forward],
+                topic_id=topic_id,
                 send_as=sender,
                 drop_author=drop_author,
                 silent=silent,
             )
-            result = await cl(request)
-            # Correlate only this request's random IDs, in request order; never
-            # infer destination IDs from unrelated updates in the response.
-            returned_ids = {
-                update.random_id: update.id
-                for update in getattr(result, "updates", None) or []
-                if isinstance(update, types.UpdateMessageID)
-            }
-            destination_ids = [
-                returned_ids[random_id]
-                for random_id in request.random_id
-                if random_id in returned_ids
-            ]
             destination_note = (
                 f" Destination message IDs: {destination_ids or 'not returned by Telegram'}."
             )
@@ -2337,10 +2305,31 @@ async def forward_message(
         )
 
 
-async def _forward_in_batches(cl, from_entity, to_entity, batches, silent):
-    """Forward each batch through Telethon's own helper."""
-    for batch in batches:
-        await cl.forward_messages(to_entity, batch, from_entity, silent=silent)
+async def _forward_batches(cl, source, ids: List[int]) -> List[List[int]]:
+    """Plan requests without splitting selected messages from the same album."""
+    if len(ids) <= FORWARD_MESSAGES_CHUNK:
+        return [ids]
+
+    messages = await cl.get_messages(source, ids=ids)
+    by_id = {msg.id: msg for msg in messages if msg is not None}
+    missing = [message_id for message_id in ids if message_id not in by_id]
+    if missing:
+        raise ToolError(f"Source message IDs not found: {missing}. Nothing was forwarded.")
+
+    groups: dict[tuple[str, int], list[int]] = {}
+    for index, message_id in enumerate(ids):
+        album_id = getattr(by_id[message_id], "grouped_id", None)
+        key = ("album", album_id) if album_id is not None else ("message", index)
+        groups.setdefault(key, []).append(message_id)
+
+    batches: list[list[int]] = [[]]
+    for group in groups.values():
+        if len(group) > FORWARD_MESSAGES_CHUNK:
+            raise ToolError("An album selection exceeds Telegram's per-request forward limit.")
+        if len(batches[-1]) + len(group) > FORWARD_MESSAGES_CHUNK:
+            batches.append([])
+        batches[-1].extend(group)
+    return batches
 
 
 async def _forward_with_options(
@@ -2357,7 +2346,7 @@ async def _forward_with_options(
         silent=silent,
     )
     result = await cl(request)
-    # Correlate only this request's random IDs, as forward_message does.
+    # Correlate only this request's random IDs, in request order.
     returned_ids = {
         update.random_id: update.id
         for update in getattr(result, "updates", None) or []
@@ -2387,15 +2376,13 @@ async def forward_messages(
     drop_author: bool = False,
 ) -> str:
     """
-    Forward a BATCH of messages from a source chat to a destination chat in
-    a single atomic call.
+    Forward messages from a source chat to a destination chat.
 
-    Use this whenever you need to forward more than one message. Pass all
-    message ids as a list (e.g. message_ids=[12345, 12346, 12347]). Calling
-    this once with a list is strictly better than calling forward_message
-    multiple times: it preserves Telegram album grouping (siblings sharing
-    `grouped_id` arrive as one grouped album), is atomic, and counts as a
-    single forward op for Telegram rate limits.
+    Telegram accepts up to 100 IDs per request. For a longer list, the tool
+    verifies the IDs and keeps selected siblings of each album in the same
+    request, ordered by the first occurrence of the album in the list.
+    Batches can take effect separately. After a failure, check the destination
+    before repeating any unconfirmed request.
 
     For exactly one message, you may use either this tool with a one-item
     list or `forward_message` with an int.
@@ -2422,6 +2409,9 @@ async def forward_messages(
     destination message IDs Telegram returned for this request, or says that
     none were returned.
     """
+    acknowledged: list[int] = []
+    destination_ids: list[int] = []
+    unavailable: list[int] = []
     try:
         if not message_ids:
             return "Error: message_ids must contain at least one id."
@@ -2435,18 +2425,11 @@ async def forward_messages(
             raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
         to_entity = await resolve_entity(to_chat_id, cl)
 
-        # ForwardMessagesRequest takes at most 100 ids, so a longer batch is sent as
-        # consecutive requests in the caller's order; siblings of one album stay
-        # inside the same request.
-        ids = list(message_ids)
-        batches = [
-            ids[i : i + FORWARD_MESSAGES_CHUNK] for i in range(0, len(ids), FORWARD_MESSAGES_CHUNK)
-        ]
-
-        if topic_id is not None or send_as is not None or drop_author:
-            sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
-            destination_ids = []
-            for batch in batches:
+        routed = topic_id is not None or send_as is not None or drop_author
+        sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
+        batches = await _forward_batches(cl, from_entity, list(message_ids))
+        for batch in batches:
+            if routed:
                 destination_ids.extend(
                     await _forward_with_options(
                         cl,
@@ -2459,20 +2442,36 @@ async def forward_messages(
                         drop_author=drop_author,
                     )
                 )
-            topic_note = f" (topic {topic_id})" if topic_id is not None else ""
+            else:
+                forwarded = await cl.forward_messages(to_entity, batch, from_entity, silent=silent)
+                for message_id, result in zip(batch, forwarded):
+                    if result is None:
+                        unavailable.append(message_id)
+                    else:
+                        destination_ids.append(result.id)
+            acknowledged.extend(batch)
+
+        topic_note = f" (topic {topic_id})" if topic_id is not None else ""
+        route = f"from {from_chat_id} to {to_chat_id}{topic_note}."
+        if routed and len(destination_ids) != len(message_ids):
+            summary = f"Telegram acknowledged forward requests for {len(message_ids)} IDs {route}"
+        else:
+            count = len(message_ids) - len(unavailable)
+            summary = f"{count} messages forwarded {route}"
+        if routed:
             return (
-                f"{len(ids)} messages forwarded from {from_chat_id} "
-                f"to {to_chat_id}{topic_note}. "
-                f"Destination message IDs: {destination_ids or 'not returned by Telegram'}."
+                summary
+                + f" Destination message IDs: {destination_ids or 'not returned by Telegram'}."
             )
-        await _forward_in_batches(cl, from_entity, to_entity, batches, silent)
-        return f"{len(ids)} messages forwarded from " f"{from_chat_id} to {to_chat_id}."
+        if unavailable:
+            return summary + f" Source message IDs not forwarded: {unavailable}."
+        return summary
     except ToolError:
         raise
-    except Exception as e:
-        return log_and_format_error(
+    except Exception as error:
+        reply = log_and_format_error(
             "forward_messages",
-            e,
+            error,
             from_chat_id=from_chat_id,
             message_ids=message_ids,
             to_chat_id=to_chat_id,
@@ -2481,6 +2480,15 @@ async def forward_messages(
             send_as=send_as,
             drop_author=drop_author,
         )
+        if acknowledged:
+            reply += (
+                f" Telegram acknowledged requests for source message IDs {acknowledged}."
+                f" Destination message IDs: {destination_ids or 'not returned by Telegram'}."
+                " Check the destination before retrying an unconfirmed batch."
+            )
+            if unavailable:
+                reply += f" Source message IDs not forwarded: {unavailable}."
+        return reply
 
 
 @mcp.tool(
@@ -2573,14 +2581,11 @@ async def _ids_outside_chat(cl, entity, message_ids: List[int]) -> List[int]:
     """
     if isinstance(entity, Channel):
         return []
-    outside = []
-    # GetMessagesRequest is capped at 100 IDs per request as well, so the ownership
-    # check has to walk the same batches the delete does.
-    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
-        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
-        found = await cl.get_messages(entity, ids=list(chunk))
-        outside.extend(message_id for message_id, msg in zip(chunk, found) if msg is None)
-    return outside
+    # Telethon chunks ID lookups and filters out messages from other chats.
+    # Require a matching returned row for every ID before an unscoped delete.
+    found = await cl.get_messages(entity, ids=list(message_ids))
+    confirmed = {msg.id for msg in found if msg is not None}
+    return [message_id for message_id in message_ids if message_id not in confirmed]
 
 
 @mcp.tool(
@@ -2701,17 +2706,12 @@ async def delete_chat_history(
         )
 
 
-async def _delete_messages_in_batches(cl, entity, message_ids, revoke) -> int:
-    """Delete in the 100-ID batches Telegram accepts; return the affected count."""
-    pts_count = 0
-    for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
-        chunk = message_ids[start : start + DELETE_MESSAGES_CHUNK]
-        if isinstance(entity, Channel):
-            result = await cl(functions.channels.DeleteMessagesRequest(channel=entity, id=chunk))
-        else:
-            result = await cl(functions.messages.DeleteMessagesRequest(id=chunk, revoke=revoke))
-        pts_count += getattr(result, "pts_count", 0)
-    return pts_count
+async def _delete_message_batch(cl, entity, message_ids, revoke):
+    if isinstance(entity, Channel):
+        request = functions.channels.DeleteMessagesRequest(channel=entity, id=message_ids)
+    else:
+        request = functions.messages.DeleteMessagesRequest(id=message_ids, revoke=revoke)
+    return await cl(request)
 
 
 @mcp.tool(
@@ -2732,15 +2732,21 @@ async def delete_messages_bulk(
     account: Optional[str] = None,
 ) -> str:
     """
-    Delete multiple messages in a single call. If any ID is not a message of chat_id,
-    nothing is deleted. Lists longer than 100 IDs are sent in batches, the limit
-    Telegram accepts per request.
+    Delete messages from a chat in batches of up to 100 IDs.
+
+    Before deleting from a private chat or basic group, the tool verifies that
+    every ID belongs to that chat. Telegram scopes channel and supergroup
+    deletions to the supplied peer. Each batch takes effect independently.
+    If a later request fails, check the chat before retrying that batch.
 
     Args:
         chat_id: Chat ID or username.
         message_ids: List of message IDs to delete.
         revoke: If True, delete for both parties (default True). Ignored for channels.
     """
+    acknowledged = 0
+    submitted = 0
+    pts_count = 0
     try:
         cl = get_client(account)
         await ensure_connected(cl)
@@ -2759,7 +2765,12 @@ async def delete_messages_bulk(
                 f"Message(s) {', '.join(map(str, outside))} are not in chat {chat_id}; "
                 "nothing was deleted."
             )
-        pts_count = await _delete_messages_in_batches(cl, entity, message_ids, revoke)
+        for start in range(0, len(message_ids), DELETE_MESSAGES_CHUNK):
+            batch = message_ids[start : start + DELETE_MESSAGES_CHUNK]
+            submitted += len(batch)
+            affected = await _delete_message_batch(cl, entity, batch, revoke)
+            acknowledged += len(batch)
+            pts_count += getattr(affected, "pts_count", 0)
         record_audit_event(
             tool="delete_messages_bulk",
             chat_id=chat_id,
@@ -2770,42 +2781,48 @@ async def delete_messages_bulk(
             extra={"pts_count": pts_count},
         )
         return f"Deleted {pts_count} of {len(message_ids)} messages from chat {chat_id}."
-    except telethon.errors.rpcerrorlist.MessageIdInvalidError:
+    except (Exception, asyncio.CancelledError) as error:
+        refusals = {
+            telethon.errors.rpcerrorlist.MessageIdInvalidError: (
+                "Cannot delete messages: one or more message IDs are invalid."
+            ),
+            telethon.errors.rpcerrorlist.ChatAdminRequiredError: (
+                "Cannot delete messages: admin privileges are required."
+            ),
+        }
+        reply = refusals.get(type(error))
+        outcome = "refused" if reply else "error"
+        if acknowledged:
+            outcome = "partial"
         record_audit_event(
             tool="delete_messages_bulk",
             chat_id=chat_id,
-            outcome="refused: MessageIdInvalidError",
+            outcome=f"{outcome}: {type(error).__name__}",
             account=account,
             message_ids=message_ids,
             revoke=revoke,
+            extra={
+                "acknowledged_ids": acknowledged,
+                "submitted_ids": submitted,
+                "pts_count": pts_count,
+            },
         )
-        return "Cannot delete messages: one or more message IDs are invalid."
-    except telethon.errors.rpcerrorlist.ChatAdminRequiredError:
-        record_audit_event(
-            tool="delete_messages_bulk",
-            chat_id=chat_id,
-            outcome="refused: ChatAdminRequiredError",
-            account=account,
-            message_ids=message_ids,
-            revoke=revoke,
-        )
-        return "Cannot delete messages: admin privileges are required."
-    except Exception as e:
-        record_audit_event(
-            tool="delete_messages_bulk",
-            chat_id=chat_id,
-            outcome=f"error: {type(e).__name__}",
-            account=account,
-            message_ids=message_ids,
-            revoke=revoke,
-        )
-        return log_and_format_error(
-            "delete_messages_bulk",
-            e,
-            chat_id=chat_id,
-            message_ids=message_ids,
-            revoke=revoke,
-        )
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        if reply is None:
+            reply = log_and_format_error(
+                "delete_messages_bulk",
+                error,
+                chat_id=chat_id,
+                message_ids=message_ids,
+                revoke=revoke,
+            )
+        if acknowledged:
+            reply += (
+                f" Telegram acknowledged deletion requests for the first {acknowledged} of "
+                f"{len(message_ids)} IDs. Check the chat before retrying the failed batch."
+            )
+        return reply
 
 
 @mcp.tool(
@@ -2935,13 +2952,7 @@ async def send_typing(
 
         if is_chat_allowlist_enabled() and not is_chat_allowed(chat_id, entity):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "send_typing",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("send_typing", chat_id, err)
 
         peer = await resolve_input_entity(chat_id, cl)
         typing = functions.messages.SetTypingRequest(
@@ -3832,13 +3843,6 @@ CALLS_MAX_LIMIT = 500
 DELETE_MESSAGES_CHUNK = 100
 
 
-def _utc_day(value: str, name: str) -> datetime:
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    except ValueError:
-        raise ValueError(f"Invalid {name} format. Use YYYY-MM-DD.") from None
-
-
 def _call_peer(user_id: int, users: dict) -> dict:
     user = users.get(user_id)
     peer = {"id": user_id, "name": sanitize_name(person_name(user)) if user else ""}
@@ -3864,6 +3868,20 @@ def _call_record(msg, action, peer: dict) -> dict:
         ),
         "video": bool(action.video),
     }
+
+
+def _visible_call_record(msg, users, min_date, max_date, filter_enabled) -> Optional[dict]:
+    """Build a call record only when its type, date and chat access permit it."""
+    action = getattr(msg, "action", None)
+    if not isinstance(action, types.MessageActionPhoneCall):
+        return None
+    # The server may ignore the date bounds; enforce them here too.
+    if (max_date and msg.date >= max_date) or (min_date and msg.date < min_date):
+        return None
+    user_id = utils.get_peer_id(msg.peer_id)
+    if filter_enabled and not is_chat_allowed(user_id, users.get(user_id)):
+        return None
+    return _call_record(msg, action, _call_peer(user_id, users))
 
 
 @mcp.tool(annotations=ToolAnnotations(title="List Calls", openWorldHint=True, readOnlyHint=True))
@@ -3937,16 +3955,9 @@ async def list_calls(
             users = {u.id: u for u in response.users}
             for msg in response.messages:
                 offset_id = msg.id
-                action = getattr(msg, "action", None)
-                if not isinstance(action, types.MessageActionPhoneCall):
-                    continue
-                # The server may ignore the date bounds; enforce them here too.
-                if (max_date and msg.date >= max_date) or (min_date and msg.date < min_date):
-                    continue
-                user_id = utils.get_peer_id(msg.peer_id)
-                if filter_enabled and not is_chat_allowed(user_id, users.get(user_id)):
-                    continue
-                records.append(_call_record(msg, action, _call_peer(user_id, users)))
+                record = _visible_call_record(msg, users, min_date, max_date, filter_enabled)
+                if record is not None:
+                    records.append(record)
             # messages.Messages is the whole result; a short slice is its last page, and
             # a page that does not move the offset would only repeat itself.
             if (
@@ -4075,13 +4086,7 @@ async def create_poll(
 
         if is_chat_allowlist_enabled() and not is_chat_allowed(chat_id, entity):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "create_poll",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("create_poll", chat_id, err)
 
         # Create the poll using InputMediaPoll with SendMediaRequest
         from telethon.tl.types import InputMediaPoll, Poll, PollAnswer, TextWithEntities
@@ -4481,6 +4486,35 @@ async def save_draft(
         return log_and_format_error("save_draft", e, chat_id=chat_id)
 
 
+def _draft_record(draft, peer_id):
+    """Prepare a draft's public fields after its chat and topic have been checked."""
+    draft_data = {
+        "peer_id": peer_id,
+        "message": sanitize_user_content(
+            getattr(draft, "message", ""),
+            max_length=MESSAGE_BODY_MAX_LENGTH,
+        ),
+        **get_custom_emoji_metadata(draft),
+        **get_link_metadata(draft),
+        "date": draft.date.isoformat() if hasattr(draft, "date") and draft.date else None,
+        "no_webpage": getattr(draft, "no_webpage", False),
+        "reply_to_msg_id": (
+            draft.reply_to.reply_to_msg_id
+            if hasattr(draft, "reply_to") and draft.reply_to
+            else None
+        ),
+    }
+    entities = getattr(draft, "entities", None)
+    if entities:
+        from telethon.extensions import html as _html
+
+        draft_data["message_html"] = sanitize_user_content(
+            _html.unparse(getattr(draft, "message", "") or "", entities),
+            max_length=16384,
+        )
+    return draft_data
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Get Drafts", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def get_drafts(account: Optional[str] = None) -> str:
@@ -4546,35 +4580,7 @@ async def get_drafts(account: Optional[str] = None) -> str:
                         if allowed_topics is not None and draft_topic not in allowed_topics:
                             continue
 
-                    draft_data = {
-                        "peer_id": peer_id,
-                        "message": sanitize_user_content(
-                            getattr(draft, "message", ""),
-                            max_length=MESSAGE_BODY_MAX_LENGTH,
-                        ),
-                        **get_custom_emoji_metadata(draft),
-                        **get_link_metadata(draft),
-                        "date": (
-                            draft.date.isoformat()
-                            if hasattr(draft, "date") and draft.date
-                            else None
-                        ),
-                        "no_webpage": getattr(draft, "no_webpage", False),
-                        "reply_to_msg_id": (
-                            draft.reply_to.reply_to_msg_id
-                            if hasattr(draft, "reply_to") and draft.reply_to
-                            else None
-                        ),
-                    }
-                    entities = getattr(draft, "entities", None)
-                    if entities:
-                        from telethon.extensions import html as _html
-
-                        draft_data["message_html"] = sanitize_user_content(
-                            _html.unparse(getattr(draft, "message", "") or "", entities),
-                            max_length=16384,
-                        )
-                    drafts_info.append(draft_data)
+                    drafts_info.append(_draft_record(draft, peer_id))
 
         if not drafts_info:
             return "No drafts found."
@@ -4619,6 +4625,63 @@ async def clear_draft(chat_id: Union[int, str], account: Optional[str] = None) -
         return f"Draft cleared from chat {chat_id}."
     except Exception as e:
         return log_and_format_error("clear_draft", e, chat_id=chat_id)
+
+
+def _load_export_state(out, resume):
+    prior: dict = {}
+    if resume and out.exists():
+        try:
+            with open(out, "r", encoding="utf-8") as fh:
+                prior = json.load(fh)
+        except (json.JSONDecodeError, OSError):
+            prior = {}
+
+    result: dict = dict(prior)
+    result.setdefault("chats", {})
+    return result
+
+
+def _export_access_error(chat_id, entity, tool_name):
+    """Build the per-chat refusal shared by the two history exports."""
+    if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+        if not is_chat_allowed(chat_id, entity):
+            return {"error": check_chat_access(chat_id, entity)}
+    topic_limit = get_allowed_topics(chat_id, entity)
+    if topic_limit is not None:
+        return {"error": topic_limited_tool_message(chat_id, topic_limit, tool_name)}
+    return None
+
+
+def _export_records(batch, numeric_id, include_media_metadata):
+    """Turn one page of messages into export records, with media labels."""
+    records = []
+    for msg in batch:
+        record = message_to_dict(msg, int(numeric_id))
+        if include_media_metadata:
+            label = get_media_label(msg)
+            if label:
+                record.setdefault("media", label)
+        records.append(record)
+    return records
+
+
+def _write_export(out, result, stats):
+    """Write the export file and build the summary both history exports return."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "output_path": str(out.resolve()),
+            "chats_processed": stats["chats_processed"],
+            "chats_skipped": stats["chats_skipped"],
+            "messages_exported": stats["messages_exported"],
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 @mcp.tool(
@@ -4672,35 +4735,16 @@ async def export_unread_messages(
             return path_error
 
         cl = get_client(account)
-        prior: dict = {}
-        if resume and out.exists():
-            try:
-                with open(out, "r", encoding="utf-8") as fh:
-                    prior = json.load(fh)
-            except (json.JSONDecodeError, OSError):
-                prior = {}
-
-        result: dict = dict(prior)
-        result.setdefault("chats", {})
+        result = _load_export_state(out, resume)
 
         stats = {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0}
 
         for raw_id in chat_ids:
             raw_id = _numeric_chat_id(raw_id)
             entity = await resolve_entity(raw_id, cl)
-            if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
-                if not is_chat_allowed(raw_id, entity):
-                    err = check_chat_access(raw_id, entity)
-                    result["chats"][str(raw_id)] = {"error": err}
-                    continue
-            # chat_ids is not a validate_id parameter, so the topic limit is checked here.
-            topic_limit = get_allowed_topics(raw_id, entity)
-            if topic_limit is not None:
-                result["chats"][str(raw_id)] = {
-                    "error": topic_limited_tool_message(
-                        raw_id, topic_limit, "export_unread_messages"
-                    )
-                }
+            refusal = _export_access_error(raw_id, entity, "export_unread_messages")
+            if refusal is not None:
+                result["chats"][str(raw_id)] = refusal
                 continue
 
             numeric_id = str(get_marked_id(entity))
@@ -4734,13 +4778,7 @@ async def export_unread_messages(
                 if not batch:
                     break
 
-                for msg in batch:
-                    record = message_to_dict(msg, int(numeric_id))
-                    if include_media_metadata:
-                        label = get_media_label(msg)
-                        if label:
-                            record.setdefault("media", label)
-                    exported_msgs.append(record)
+                exported_msgs.extend(_export_records(batch, numeric_id, include_media_metadata))
 
                 collected += len(batch)
 
@@ -4757,26 +4795,11 @@ async def export_unread_messages(
             stats["chats_processed"] += 1
             stats["messages_exported"] += len(exported_msgs)
 
-        # Persist to output file
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
-
-        return json.dumps(
-            {
-                "status": "ok",
-                "output_path": str(out.resolve()),
-                "chats_processed": stats["chats_processed"],
-                "chats_skipped": stats["chats_skipped"],
-                "messages_exported": stats["messages_exported"],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        # Persist to output file and report the summary
+        return _write_export(out, result, stats)
     except Exception as e:
         return log_and_format_error(
             "export_unread_messages",
-            "export_chat_history",
             e,
             chat_ids=chat_ids,
             output_path=output_path,
@@ -4840,9 +4863,7 @@ async def export_chat_history(
                 parsed_offset_date = datetime.fromisoformat(offset_date.replace("Z", "+00:00"))
             except (ValueError, TypeError):
                 try:
-                    parsed_offset_date = datetime.strptime(offset_date, "%Y-%m-%d").replace(
-                        tzinfo=timezone.utc
-                    )
+                    parsed_offset_date = _utc_day(offset_date, "offset_date")
                 except (ValueError, TypeError):
                     return f"Error: offset_date must be in ISO format (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS), got '{offset_date}'."
 
@@ -4850,16 +4871,7 @@ async def export_chat_history(
             return "Error: limit must be a positive integer."
 
         cl = get_client(account)
-        prior: dict = {}
-        if resume and out.exists():
-            try:
-                with open(out, "r", encoding="utf-8") as fh:
-                    prior = json.load(fh)
-            except (json.JSONDecodeError, OSError):
-                prior = {}
-
-        result: dict = dict(prior)
-        result.setdefault("chats", {})
+        result = _load_export_state(out, resume)
 
         stats = {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0}
 
@@ -4868,17 +4880,9 @@ async def export_chat_history(
         for raw_id in chat_list:
             raw_id = _numeric_chat_id(raw_id)
             entity = await resolve_entity(raw_id, cl)
-            if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
-                if not is_chat_allowed(raw_id, entity):
-                    err = check_chat_access(raw_id, entity)
-                    result["chats"][str(raw_id)] = {"error": err}
-                    continue
-            # chat_id is not validated by validate_id here, so the topic limit is checked here.
-            topic_limit = get_allowed_topics(raw_id, entity)
-            if topic_limit is not None:
-                result["chats"][str(raw_id)] = {
-                    "error": topic_limited_tool_message(raw_id, topic_limit, "export_chat_history")
-                }
+            refusal = _export_access_error(raw_id, entity, "export_chat_history")
+            if refusal is not None:
+                result["chats"][str(raw_id)] = refusal
                 continue
 
             numeric_id = str(get_marked_id(entity))
@@ -4905,13 +4909,7 @@ async def export_chat_history(
                 if not batch:
                     break
 
-                for msg in batch:
-                    record = message_to_dict(msg, int(numeric_id))
-                    if include_media_metadata:
-                        label = get_media_label(msg)
-                        if label:
-                            record.setdefault("media", label)
-                    exported_msgs.append(record)
+                exported_msgs.extend(_export_records(batch, numeric_id, include_media_metadata))
 
                 collected += len(batch)
                 offset_id = getattr(batch[-1], "id", 0)
@@ -4935,22 +4933,8 @@ async def export_chat_history(
             stats["chats_processed"] += 1
             stats["messages_exported"] += len(exported_msgs)
 
-        # Persist to output file
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
-
-        return json.dumps(
-            {
-                "status": "ok",
-                "output_path": str(out.resolve()),
-                "chats_processed": stats["chats_processed"],
-                "chats_skipped": stats["chats_skipped"],
-                "messages_exported": stats["messages_exported"],
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        # Persist to output file and report the summary
+        return _write_export(out, result, stats)
     except Exception as e:
         return log_and_format_error(
             "export_chat_history",

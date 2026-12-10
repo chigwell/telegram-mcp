@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import os
 import sys
@@ -1085,6 +1084,21 @@ async def test_resolve_input_entity_retries_after_connection_error(monkeypatch):
     assert client.dialogs_loaded == 1
 
 
+@pytest.mark.asyncio
+async def test_resolve_input_entity_falls_back_to_marked_id_after_reconnect(monkeypatch):
+    async def noop(_client):
+        return None
+
+    client = _ResolvingClient(
+        "input", [ConnectionError(), ValueError("cold cache"), ValueError("still cold")]
+    )
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+
+    assert await runtime.resolve_input_entity(123, client) == "input:-1000000000123"
+    assert client.dialogs_loaded == 1
+    assert client.calls == [123, 123, 123, -1000000000123]
+
+
 def test_marked_id_candidates_only_for_positive_integers():
     assert runtime._marked_id_candidates(123) == [-1000000000123, -123]
     assert runtime._marked_id_candidates(0) == []
@@ -1277,6 +1291,23 @@ def test_message_formatting_sender_and_engagement_helpers():
     assert runtime.get_engagement_dict(message) == {"views": 10, "forwards": 2, "reactions": 3}
     assert runtime.get_engagement_info(SimpleNamespace()) == ""
     assert runtime.get_engagement_dict(SimpleNamespace()) is None
+
+
+@pytest.mark.parametrize(
+    ("message", "expected", "text"),
+    [
+        (
+            SimpleNamespace(views=0, forwards=0),
+            {"views": 0, "forwards": 0},
+            " | views:0, forwards:0",
+        ),
+        (SimpleNamespace(reactions=SimpleNamespace()), {"reactions": 0}, " | reactions:0"),
+        (SimpleNamespace(views=None, forwards=4), {"forwards": 4}, " | forwards:4"),
+    ],
+)
+def test_engagement_formats_preserve_zero_and_missing_values(message, expected, text):
+    assert runtime.get_engagement_dict(message) == expected
+    assert runtime.get_engagement_info(message) == text
 
 
 def test_log_and_format_error_returns_custom_and_generated_messages(caplog):

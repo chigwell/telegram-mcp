@@ -127,6 +127,27 @@ async def test_message_photos_are_addressed_by_message_id_and_keep_captions():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caption", ["on the balcony", "", None])
+async def test_listed_and_direct_message_photo_references_match(caption):
+    when = datetime.datetime(2026, 8, 22, tzinfo=datetime.timezone.utc)
+    message = _PhotoMessage(9001, _Photo(1), caption=caption, date=when)
+    client = _Client(messages=[message])
+    entity = _Channel()
+
+    listed = await photo_source.list_photo_references(
+        client, entity, photo_source.MESSAGE_SOURCE, 10
+    )
+    found = await photo_source.find_photo_reference(
+        client, entity, photo_source.MESSAGE_SOURCE, message.id, 10
+    )
+
+    assert found == listed[0]
+    assert found.photo is message.photo
+    assert found.taken_at == when
+    assert found.caption == (caption or "")
+
+
+@pytest.mark.asyncio
 async def test_message_source_applies_to_users_too_without_hitting_avatar_history():
     client = _Client(messages=[_PhotoMessage(5, _Photo(1))])
 
@@ -259,6 +280,12 @@ async def test_thumbnail_download_picks_the_largest_size_within_target():
     await photo_source.download_photo_bytes(client, reference, thumbnail=True)
 
     assert client.requested_thumb == 1
+
+
+def test_thumbnail_selection_uses_last_matching_size_in_original_order():
+    photo = _Photo(1, sizes=[_Size(320), _Size(1280), _Size(90), _Size(0)])
+
+    assert photo_source._thumbnail_size_index(photo) == 2
 
 
 @pytest.mark.asyncio

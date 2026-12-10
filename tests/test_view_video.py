@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 from mcp.server.fastmcp import Image
 from PIL import Image as PillowImage
+from telethon.errors import rpc_message_to_error
+from telethon.tl import types
 
 from telegram_mcp import runtime, transcription
 from telegram_mcp import video as video_tools
@@ -71,6 +73,14 @@ def test_parse_probe():
     assert info.has_video and info.has_audio
     silent = video_tools.parse_probe({"streams": [{"codec_type": "video", "duration": "2.5"}]})
     assert silent.duration == 2.5 and not silent.has_audio
+
+
+@pytest.mark.parametrize("duration", [None, "N/A", "0", "-1", "nan"])
+def test_parse_probe_ignores_invalid_or_nonpositive_durations(duration):
+    info = video_tools.parse_probe(
+        {"format": {"duration": duration}, "streams": [{"duration": duration}]}
+    )
+    assert info.duration is None
 
 
 def test_clock():
@@ -355,6 +365,33 @@ async def test_view_video_engine_error_keeps_frames_and_hides_details(tool, monk
     assert "secret" not in text and "/private/path" not in text
 
 
+@pytest.mark.asyncio
+async def test_view_video_names_a_telegram_engine_error(tool, monkeypatch, transcript_cache_dir):
+    async def _premium(cl):
+        return True
+
+    async def _peer(self, entity):
+        return types.InputPeerEmpty()
+
+    async def _refuse(self, request):
+        rpc_error = types.RpcError(error_code=400, error_message="TRANSCRIPTION_FAILED")
+        raise rpc_message_to_error(rpc_error, request)
+
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
+    monkeypatch.setattr(transcription, "account_is_premium", _premium)
+    client_type = type(media.get_client())
+    monkeypatch.setattr(client_type, "get_input_entity", _peer, raising=False)
+    monkeypatch.setattr(client_type, "__call__", _refuse, raising=False)
+    tool.msg = _video_msg(video=None, video_note=object())
+
+    text, _, images = _split(await media.view_video(-100123, 77))
+
+    assert images
+    assert "Speech: transcription failed: An error occurred (code: " in text
+    assert "Telegram returned TRANSCRIPTION_FAILED (" in text
+    assert "caused by" not in text and "TranscribeAudioRequest" not in text
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="no ffmpeg")
 @pytest.mark.asyncio
 async def test_streamed_webm_without_duration_is_measured(tmp_path):
@@ -475,6 +512,7 @@ def test_packet_span_includes_the_last_frame():
         video_tools.packet_span("0.000000,0.500000\n0.500000,0.500000\n1.000000,0.500000") == 1.5
     )
     assert video_tools.packet_span("10.0,1.0\n11.0,1.0") == 2.0  # timestamps need not start at 0
+    assert video_tools.packet_span("-1.0,1.0\n0.0,1.0") == 2.0
     assert video_tools.packet_span("N/A,N/A\n") is None
 
 

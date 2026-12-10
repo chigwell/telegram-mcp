@@ -13,7 +13,7 @@ from starlette.testclient import TestClient
 from telethon.tl.types import User
 
 from telegram_mcp import event_source as source, runtime as rt
-from telegram_mcp.event_protocol import EventParams, EventRequest, install_events, EVENTS_EXTENSION
+from telegram_mcp.event_protocol import install_events, EVENTS_EXTENSION
 from telegram_mcp.tools import events
 from telegram_mcp.transport.http import create_streamable_http_app
 from test_mcp_events import params, response_json

@@ -18,7 +18,7 @@ import shutil
 import stat
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import quote, urlencode
 
 MEDIA_ROUTE_PREFIX = "/media/"
@@ -95,20 +95,48 @@ def download_url(
     return _signed("media", MEDIA_ROUTE_PREFIX, rel, now)
 
 
-def resolve_download(
-    rel_path: str, expires: str, sig: str, root: Optional[Path], now: Optional[float] = None
+def _is_existing_file(path: Path) -> bool:
+    return path.is_file()
+
+
+def _is_unused_path(path: Path) -> bool:
+    return not path.exists()
+
+
+def _resolve_signed_path(
+    kind: str,
+    rel_path: str,
+    expires: str,
+    sig: str,
+    root: Optional[Path],
+    accept: Callable[[Path], bool],
+    *,
+    subdir: str = "",
+    now: Optional[float] = None,
 ) -> Optional[Path]:
-    """The file a download URL names, or None if it is invalid, expired or gone."""
-    if root is None or "\x00" in rel_path or not _verified("media", rel_path, expires, sig, now):
+    """The path a signed URL names inside root/subdir, or None when it is unsafe.
+
+    A signed URL may only reach a path inside its base directory, and `accept`
+    decides whether that path may be used: a download needs an existing file,
+    a new upload needs a path that is still free.
+    """
+    if root is None or "\x00" in rel_path or not _verified(kind, rel_path, expires, sig, now):
         return None
     try:
-        root = root.resolve()
-        target = (root / rel_path).resolve()
-        if not target.is_relative_to(root) or not target.is_file():
+        base = (root / subdir).resolve() if subdir else root.resolve()
+        target = (base / rel_path).resolve()
+        if not target.is_relative_to(base) or not accept(target):
             return None
     except (OSError, RuntimeError, ValueError):
         return None
     return target
+
+
+def resolve_download(
+    rel_path: str, expires: str, sig: str, root: Optional[Path], now: Optional[float] = None
+) -> Optional[Path]:
+    """The file a download URL names, or None if it is invalid, expired or gone."""
+    return _resolve_signed_path("media", rel_path, expires, sig, root, _is_existing_file, now=now)
 
 
 def _clean_slot_entry(entry: Path) -> None:
@@ -194,13 +222,6 @@ def resolve_upload(
     rel_path: str, expires: str, sig: str, root: Optional[Path], now: Optional[float] = None
 ) -> Optional[Path]:
     """Where an upload URL writes, or None if it is invalid, expired or already used."""
-    if root is None or "\x00" in rel_path or not _verified("upload", rel_path, expires, sig, now):
-        return None
-    try:
-        uploads = (root / UPLOAD_SUBDIR).resolve()
-        target = (uploads / rel_path).resolve()
-        if not target.is_relative_to(uploads) or target.exists():
-            return None
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return target
+    return _resolve_signed_path(
+        "upload", rel_path, expires, sig, root, _is_unused_path, subdir=UPLOAD_SUBDIR, now=now
+    )

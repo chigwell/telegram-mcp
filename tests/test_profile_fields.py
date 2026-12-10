@@ -1,5 +1,3 @@
-import pytest
-
 from telegram_mcp.tools import profile
 
 
@@ -96,3 +94,13 @@ def test_business_profile_surfaces_location_hours_and_intro(monkeypatch):
         "intro_title": "Studio",
         "intro_description": "By appointment",
     }
+
+
+def test_birthday_format_including_hidden_year_and_missing_parts():
+    assert profile._birthday_string(_FullUser()) is None
+    assert profile._birthday_string(_FullUser(birthday=_FullUser(day=5, month=2, year=1991))) == (
+        "1991-02-05"
+    )
+    assert profile._birthday_string(_FullUser(birthday=_FullUser(day=5, month=2))) == "--02-05"
+    assert profile._birthday_string(_FullUser(birthday=_FullUser(day=5))) is None
+    assert profile._birthday_string(_FullUser(birthday=_FullUser(day=0, month=2))) is None

@@ -5,12 +5,9 @@ import sys
 import json
 import time
 import asyncio
-import sqlite3
 import logging
-import mimetypes
 import unicodedata
 import inspect
-from contextvars import ContextVar
 
 # Ensure sys.stderr is reconfigured for UTF-8 on Windows where possible
 if hasattr(sys.stderr, "reconfigure"):
@@ -21,7 +18,8 @@ if hasattr(sys.stderr, "reconfigure"):
 from contextlib import contextmanager
 from contextvars import ContextVar
 from difflib import SequenceMatcher
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from datetime import timedelta  # noqa: F401 - re-exported for tool modules
 from enum import Enum
 from typing import List, Dict, NamedTuple, Optional, Union, Any, Iterable, get_args
 from pathlib import Path
@@ -29,11 +27,13 @@ from urllib.parse import unquote, urlparse
 
 # Third-party libraries
 from dotenv import find_dotenv, load_dotenv
-from mcp.server.fastmcp import FastMCP, Context, Image
+from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.fastmcp import Image  # noqa: F401 - re-exported for media tools
 from mcp.server.fastmcp.exceptions import ToolError
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-from mcp.types import Annotations, ImageContent, TextContent, ToolAnnotations
+from mcp.types import Annotations, ImageContent, TextContent
+from mcp.types import ToolAnnotations  # noqa: F401 - used by tool decorators
 from mcp.shared.exceptions import McpError
 from pythonjsonlogger.json import JsonFormatter
 from telethon import TelegramClient, functions, types, utils
@@ -46,6 +46,8 @@ from telethon.tl.types import (
     ChatForbidden,
     Channel,
     ChannelForbidden,
+)
+from telethon.tl.types import (  # noqa: F401 - shared types exported to tool modules
     ChatAdminRights,
     ChatBannedRights,
     ChannelParticipantsKicked,
@@ -78,14 +80,20 @@ from telegram_mcp.floodgate import (
     TelegramRateLimitedError,
     TelegramRateLimitGate,
 )
-from telegram_mcp.singleton import try_lock_exclusive
+from telegram_mcp.singleton import (
+    SESSION_LOCK_ROOT,
+    LockBusyError,
+    acquire_lock_file,
+)
 
-from functools import wraps
+from functools import lru_cache, wraps
 import telethon.errors.rpcerrorlist
 from sanitize import (
     MESSAGE_BODY_MAX_LENGTH,
     sanitize_user_content,
     sanitize_name,
+)
+from sanitize import (  # noqa: F401 - shared helpers exported to tool modules
     sanitize_dict,
     format_tool_result,
 )
@@ -803,26 +811,15 @@ def _parse_session_pool() -> List[str]:
 
 def _acquire_session(pool: List[str]) -> str:
     """Claim the first free session in the pool via an advisory file lock."""
-    lock_dir = os.path.join(tempfile.gettempdir(), "telegram-mcp-session-locks")
-    try:
-        os.makedirs(lock_dir, exist_ok=True)
-    except OSError:
-        lock_dir = tempfile.gettempdir()
+    lock_dir = SESSION_LOCK_ROOT / "session-locks"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for idx, session in enumerate(pool):
-        digest = hashlib.sha1(session.encode("utf-8")).hexdigest()[:16]
-        lock_path = os.path.join(lock_dir, f"session-{digest}.lock")
+        # Preserve lock names across versions. This digest only identifies a local file.
+        digest = hashlib.sha1(session.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+        filename = f"session-{digest}.lock"
         try:
-            # "a+", not "w": on Windows the lock covers the first byte, and
-            # truncating a file another live client holds is refused.
-            fh = open(lock_path, "a+")
-        except OSError:
-            continue
-        if not try_lock_exclusive(fh):
-            # Locked by another live client — try the next session.
-            try:
-                fh.close()
-            except Exception:
-                pass
+            fh = acquire_lock_file(lock_dir / filename)
+        except LockBusyError:
             continue
         _SESSION_LOCKS.append(fh)
         try:
@@ -1563,6 +1560,19 @@ def _parse_allowed_chat_ids(
     allowed: set[Union[int, str]] = set()
     for token in tokens:
         if allow_topics:
+            if ":" in token and _TOPIC_ENTRY_RE.fullmatch(token) is None:
+                # A `chat:topic` entry whose topic is 0, negative or malformed falls
+                # through to the username path and matches no chat, so the allowlist
+                # stays enabled and refuses everything. Say so: the logger's level is
+                # ERROR, which is why this is reported at that level and not as a
+                # warning nobody would see. The message stays a constant literal and
+                # never carries the entry: every persistent log line in this package
+                # is privacy-safe (tests/test_error_logging.py).
+                logger.error(
+                    "TELEGRAM_ALLOWED_CHAT_IDS has a chat:topic entry whose topic is "
+                    "not a positive integer; it matches no chat, and while the "
+                    "allowlist is enabled that entry allows nothing"
+                )
             token, _topic = _split_topic_entry(token)
         if _NUMERIC_CHAT_ID_RE.fullmatch(token):
             allowed.add(int(token))
@@ -1574,20 +1584,27 @@ def _parse_allowed_chat_ids(
     return allowed if allowed else None
 
 
-def _load_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
-    """Load ALLOWED_CHAT_IDS from the TELEGRAM_ALLOWED_CHAT_IDS environment variable."""
-    return _parse_allowed_chat_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS"), allow_topics=True)
+@lru_cache(maxsize=1)
+def _cached_env_allowed_chat_ids(raw: Optional[str]) -> Optional[frozenset[Union[int, str]]]:
+    """Reuse parsing and its diagnostics while the environment value stays the same."""
+    parsed = _parse_allowed_chat_ids(raw, allow_topics=True)
+    return frozenset(parsed) if parsed is not None else None
+
+
+def _load_allowed_chat_ids(raw: Optional[str]) -> Optional[set[Union[int, str]]]:
+    parsed = _cached_env_allowed_chat_ids(raw)
+    return set(parsed) if parsed is not None else None
 
 
 # Initial load from environment
-ALLOWED_CHAT_IDS = _load_allowed_chat_ids()
+ALLOWED_CHAT_IDS = _load_allowed_chat_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS"))
 
 
 def get_effective_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
     """Return the currently effective set of allowed chat IDs, or None if allowlist is disabled."""
     env_raw = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
     if env_raw is not None:
-        return _parse_allowed_chat_ids(env_raw, allow_topics=True)
+        return _load_allowed_chat_ids(env_raw)
     return ALLOWED_CHAT_IDS
 
 
@@ -1988,6 +2005,23 @@ def log_and_format_error(
     return f"An error occurred (code: {error_code})."
 
 
+def privacy_refusal(tool_name: str, chat_id, reason: Optional[str]) -> str:
+    """The user-facing refusal for a chat or topic the access policies exclude.
+
+    One place builds it: the caller's reason is shown as is (not a generic
+    error), the refusal is logged under the privacy category, and the chat is
+    named as context. Read and write tools pass the same reason that
+    check_chat_access or topic_outside_message already produced.
+    """
+    return log_and_format_error(
+        tool_name,
+        ChatAccessDeniedError(reason),
+        prefix=ErrorCategory.PRIVACY,
+        user_message=reason,
+        chat_id=chat_id,
+    )
+
+
 def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False):
     """
     Decorator to validate chat_id and user_id parameters, including lists of IDs.
@@ -2188,6 +2222,8 @@ def format_entity(entity) -> Dict[str, Any]:
     if hasattr(entity, "title"):
         result["name"] = sanitize_name(entity.title)
         result["type"] = "group" if isinstance(entity, Chat) else "channel"
+        if getattr(entity, "username", None):
+            result["username"] = entity.username
     elif hasattr(entity, "first_name"):
         name_parts = []
         if entity.first_name:
@@ -2427,11 +2463,19 @@ def rich_message_media(msg) -> List[Dict[str, Any]]:
             for item in node:
                 _walk(item)
             return
-        for kind, field, pool in _RICH_MEDIA_KINDS:
-            media_id = getattr(node, field, None)
-            if media_id is not None:
-                out.append({"type": kind, "id": media_id, "media": pools[pool].get(media_id)})
-                break
+        # PageBlockDocument is checked by class: TextCustomEmoji and TextImage also
+        # carry a document_id, and neither is an attachment.
+        if isinstance(node, types.PageBlockDocument):
+            media_id = node.document_id
+            out.append(
+                {"type": "document", "id": media_id, "media": pools["documents"].get(media_id)}
+            )
+        else:
+            for kind, field, pool in _RICH_MEDIA_KINDS:
+                media_id = getattr(node, field, None)
+                if media_id is not None:
+                    out.append({"type": kind, "id": media_id, "media": pools[pool].get(media_id)})
+                    break
         for child in getattr(node, "__dict__", {}).values():
             _walk(child)
 
@@ -2904,45 +2948,45 @@ async def _call_resolver_for_identifier(
     return await get(identifier)
 
 
+async def _resolve_with_cache_warmup(
+    getter: str, get: Any, client: Any, identifier: Union[int, str]
+) -> Any:
+    """Resolve once, then warm the dialog cache and retry once on a cold lookup.
+
+    StringSession has no persistent entity cache, so a cold lookup raises ValueError;
+    warming via get_dialogs() and retrying fixes it. A connection drop is left to the
+    caller, which reconnects and calls this again.
+    """
+    try:
+        return await _call_resolver_for_identifier(getter, get, client, identifier)
+    except ValueError:
+        try:
+            await client.get_dialogs()
+        except (BotMethodInvalidError, Exception):
+            pass
+        return await _call_resolver_for_identifier(getter, get, client, identifier)
+
+
 async def _resolve_with_retries(
     getter: str, identifier: Union[int, str], client, label: str, try_marked: bool = True
 ):
     """Cache warming, reconnect, and marked-ID fallback shared by both resolvers.
 
-    StringSession has no persistent entity cache, so a cold lookup raises ValueError;
-    warming via get_dialogs() and retrying fixes it. A bare positive ID may also need
-    Telethon's marked chat/channel variants.
+    A bare positive ID may also need Telethon's marked chat/channel variants.
     """
     await ensure_connected(client)
     get = getattr(client, getter)
     last_error = None
     try:
-        try:
-            return await _call_resolver_for_identifier(getter, get, client, identifier)
-        except ValueError as error:
-            last_error = error
-            try:
-                await client.get_dialogs()
-            except (BotMethodInvalidError, Exception):
-                pass
-            try:
-                return await _call_resolver_for_identifier(getter, get, client, identifier)
-            except ValueError as error:
-                last_error = error
+        return await _resolve_with_cache_warmup(getter, get, client, identifier)
     except ConnectionError:
         await ensure_connected(client)
         try:
-            return await _call_resolver_for_identifier(getter, get, client, identifier)
+            return await _resolve_with_cache_warmup(getter, get, client, identifier)
         except ValueError as error:
             last_error = error
-            try:
-                await client.get_dialogs()
-            except (BotMethodInvalidError, Exception):
-                pass
-            try:
-                return await _call_resolver_for_identifier(getter, get, client, identifier)
-            except ValueError as error:
-                last_error = error
+    except ValueError as error:
+        last_error = error
 
     if try_marked:
         for candidate in _marked_id_candidates(identifier):
@@ -3116,18 +3160,8 @@ def get_sender_info(message) -> str:
 
 def get_engagement_info(message) -> str:
     """Helper function to get engagement metrics (views, forwards, reactions) from a message."""
-    engagement_parts = []
-    views = getattr(message, "views", None)
-    if views is not None:
-        engagement_parts.append(f"views:{views}")
-    forwards = getattr(message, "forwards", None)
-    if forwards is not None:
-        engagement_parts.append(f"forwards:{forwards}")
-    reactions = getattr(message, "reactions", None)
-    if reactions is not None:
-        results = getattr(reactions, "results", None)
-        total_reactions = sum(getattr(r, "count", 0) or 0 for r in results) if results else 0
-        engagement_parts.append(f"reactions:{total_reactions}")
+    metrics = get_engagement_dict(message) or {}
+    engagement_parts = [f"{name}:{value}" for name, value in metrics.items()]
     return f" | {', '.join(engagement_parts)}" if engagement_parts else ""
 
 

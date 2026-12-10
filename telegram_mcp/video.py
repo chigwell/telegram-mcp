@@ -133,11 +133,8 @@ def _number(value) -> Optional[float]:
 
 
 def _float(value) -> Optional[float]:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
+    number = _number(value)
+    return number if number is not None and number > 0 else None
 
 
 def parse_probe(payload: dict) -> VideoInfo:

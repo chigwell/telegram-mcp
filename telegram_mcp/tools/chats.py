@@ -1,8 +1,8 @@
 """Chats MCP tools."""
 
+import re
 import secrets
 import struct
-import logging
 from datetime import timezone
 
 from telethon.errors import BotMethodInvalidError, FloodWaitError
@@ -198,13 +198,11 @@ async def _allowed_topic_top(cl, entity, allowed_topics):
         candidates = []
         for topic in topic_rows:
             top = by_id.get(getattr(topic, "top_message", None))
-            if top is not None and message_topic_id(top, True) in allowed_topics:
+            if getattr(top, "date", None) is not None and (
+                message_topic_id(top, True) in allowed_topics
+            ):
                 candidates.append(top)
-        return max(
-            candidates,
-            key=lambda m: (getattr(m, "date", None), getattr(m, "id", 0)),
-            default=None,
-        )
+        return max(candidates, key=lambda m: (m.date, m.id), default=None)
     except FloodWaitError:
         raise
     except Exception:
@@ -480,17 +478,13 @@ async def mark_topic_as_read(
         if not isinstance(entity, Channel) or not getattr(entity, "megagroup", False):
             return "The specified chat is not a supergroup."
 
+        # Asked for by id: the tool knows the id, and a first page of topics
+        # cannot hold every topic of a large forum.
         result = await cl(
-            GetForumTopicsRequest(
-                channel=entity,
-                offset_date=0,
-                offset_id=0,
-                offset_topic=0,
-                limit=200,
-            )
+            functions.messages.GetForumTopicsByIDRequest(peer=entity, topics=[topic_id])
         )
-        topic = next((t for t in getattr(result, "topics", []) if t.id == topic_id), None)
-        if topic is None:
+        topic = next((t for t in getattr(result, "topics", None) or [] if t.id == topic_id), None)
+        if topic is None or isinstance(topic, types.ForumTopicDeleted):
             return f"Topic {topic_id} not found in chat {chat_id}."
 
         top_message = getattr(topic, "top_message", None)
@@ -852,8 +846,8 @@ async def list_chats(
     unmuted_only: bool = False,
     archived: Optional[bool] = None,
     with_about: bool = False,
-    include_last_message: bool = False,
     account: Optional[str] = None,
+    include_last_message: bool = False,
 ) -> str:
     """
     List available chats with metadata.
@@ -1040,13 +1034,7 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
             chat_id, entity
         ):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "get_chat",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("get_chat", chat_id, err)
 
         record = {"id": get_marked_id(entity)}
 
@@ -1124,12 +1112,15 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
                 if sender:
                     sender_name = person_name(sender) or getattr(sender, "title", "Unknown")
                 sender_name = sanitize_name(sender_name.strip() or "Unknown")
+                text = last_msg.message
+                if not text:
+                    # Block-format posts leave .message empty and keep the words
+                    # in .rich_message; without this the post reads as "[empty]".
+                    text = rich_message_text(last_msg)
                 record["last_message"] = {
                     "sender": sender_name,
                     "date": last_msg.date,
-                    "text": sanitize_user_content(
-                        last_msg.message, max_length=MESSAGE_BODY_MAX_LENGTH
-                    ),
+                    "text": sanitize_user_content(text, max_length=MESSAGE_BODY_MAX_LENGTH),
                     **get_link_metadata(last_msg),
                 }
         except Exception:
@@ -1162,11 +1153,56 @@ async def search_public_chats(query: str, limit: int = 20, account: Optional[str
         return log_and_format_error("search_public_chats", e, query=query, limit=limit)
 
 
+# A t.me or telegram.me link whose path is <name>, a post link <name>/<id>,
+# or a channel web preview s/<name>[/<id>]. Only the scheme and host ignore case.
+_USERNAME_LINK_RE = re.compile(
+    r"(?i:(?:https?://)?(?:www\.)?(?:t|telegram)\.me/)"
+    r"(?:s/(?P<preview>[A-Za-z0-9_]{4,32})|(?P<name>[A-Za-z0-9_]{4,32}))"
+    r"(?:/[0-9]+)?/?(?:[?#].*)?",
+    re.ASCII | re.DOTALL,
+)
+# Telegram link routes of the same shape that are not usernames.
+_RESERVED_LINK_PATHS = frozenset(
+    {
+        "addemoji",
+        "addlist",
+        "addstickers",
+        "addstyle",
+        "addtheme",
+        "auction",
+        "boost",
+        "call",
+        "confirmphone",
+        "contact",
+        "giftcode",
+        "invoice",
+        "joinchat",
+        "login",
+        "newbot",
+        "oauth",
+        "proxy",
+        "setlanguage",
+        "share",
+        "socks",
+    }
+)
+
+
 def normalize_username(username: str) -> str:
-    """Normalize a username input by stripping @, t.me links, whitespace, query strings, and trailing slashes."""
+    """Normalize a username input by stripping @, t.me links, whitespace, query strings, and trailing slashes.
+
+    Post links (t.me/<name>/<id>), channel web previews (t.me/s/<name>) and
+    telegram.me links give <name>.
+    """
     if not username:
         return ""
     clean = str(username).strip()
+    link = _USERNAME_LINK_RE.fullmatch(clean)
+    if link:
+        if link.group("preview"):
+            return link.group("preview")
+        if link.group("name").lower() not in _RESERVED_LINK_PATHS:
+            return link.group("name")
     for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
         if clean.startswith(prefix):
             clean = clean[len(prefix) :]
@@ -1187,7 +1223,7 @@ async def resolve_username(username: str, account: Optional[str] = None) -> str:
     Resolve a username to a user, channel, or chat ID with structured metadata.
 
     Accepts bare usernames ('durov'), handles with '@' ('@durov'),
-    or Telegram links ('t.me/durov', 'https://t.me/durov').
+    or Telegram links ('t.me/durov', 'https://t.me/durov', 't.me/durov/123').
     """
     try:
         clean_user = normalize_username(username)
@@ -1255,7 +1291,7 @@ async def resolve_username(username: str, account: Optional[str] = None) -> str:
 
         return json.dumps(entity_info, indent=2, ensure_ascii=False)
     except Exception as e:
-        return log_and_format_error("normalize_username", "resolve_username", e, username=username)
+        return log_and_format_error("resolve_username", e, username=username)
 
 
 @mcp.tool(
@@ -1282,13 +1318,7 @@ async def get_full_chat(chat_id: Union[int, str], account: Optional[str] = None)
             chat_id, entity
         ):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "get_full_chat",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("get_full_chat", chat_id, err)
 
         # Basic ("legacy") groups are not channels: GetFullChannelRequest cannot
         # cast an InputPeerChat and raises TypeError. They are served by
@@ -1326,6 +1356,43 @@ async def get_full_chat(chat_id: Union[int, str], account: Optional[str] = None)
         return log_and_format_error("get_full_chat", e, chat_id=chat_id)
 
 
+async def _set_chat_muted(chat_id: Union[int, str], account: Optional[str], muted: bool) -> str:
+    """Update notification settings, retaining the raw API fallback."""
+    mute_until = 2**31 - 1 if muted else 0
+    action = "mute_chat" if muted else "unmute_chat"
+    result = "muted" if muted else "unmuted"
+    try:
+        cl = get_client(account)
+        from telethon.tl.types import InputPeerNotifySettings
+
+        peer = await resolve_entity(chat_id, cl)
+        await cl(
+            functions.account.UpdateNotifySettingsRequest(
+                peer=peer, settings=InputPeerNotifySettings(mute_until=mute_until)
+            )
+        )
+        return f"Chat {chat_id} {result}."
+    except (ImportError, AttributeError):
+        try:
+            # Alternative approach directly using raw API
+            peer = await resolve_input_entity(chat_id, cl)
+            await cl(
+                functions.account.UpdateNotifySettingsRequest(
+                    peer=peer,
+                    settings={
+                        "mute_until": mute_until,
+                        "show_previews": not muted,
+                        "silent": muted,
+                    },
+                )
+            )
+            return f"Chat {chat_id} {result} (using alternative method)."
+        except Exception as alt_e:
+            return log_and_format_error(action, alt_e, chat_id=chat_id)
+    except Exception as e:
+        return log_and_format_error(action, e, chat_id=chat_id)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Mute Chat", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1337,36 +1404,7 @@ async def mute_chat(chat_id: Union[int, str], account: Optional[str] = None) -> 
     """
     Mute notifications for a chat.
     """
-    try:
-        cl = get_client(account)
-        from telethon.tl.types import InputPeerNotifySettings
-
-        peer = await resolve_entity(chat_id, cl)
-        await cl(
-            functions.account.UpdateNotifySettingsRequest(
-                peer=peer, settings=InputPeerNotifySettings(mute_until=2**31 - 1)
-            )
-        )
-        return f"Chat {chat_id} muted."
-    except (ImportError, AttributeError):
-        try:
-            # Alternative approach directly using raw API
-            peer = await resolve_input_entity(chat_id, cl)
-            await cl(
-                functions.account.UpdateNotifySettingsRequest(
-                    peer=peer,
-                    settings={
-                        "mute_until": 2**31 - 1,  # Far future
-                        "show_previews": False,
-                        "silent": True,
-                    },
-                )
-            )
-            return f"Chat {chat_id} muted (using alternative method)."
-        except Exception as alt_e:
-            return log_and_format_error("mute_chat", alt_e, chat_id=chat_id)
-    except Exception as e:
-        return log_and_format_error("mute_chat", e, chat_id=chat_id)
+    return await _set_chat_muted(chat_id, account, True)
 
 
 @mcp.tool(
@@ -1380,36 +1418,20 @@ async def unmute_chat(chat_id: Union[int, str], account: Optional[str] = None) -
     """
     Unmute notifications for a chat.
     """
-    try:
-        cl = get_client(account)
-        from telethon.tl.types import InputPeerNotifySettings
+    return await _set_chat_muted(chat_id, account, False)
 
-        peer = await resolve_entity(chat_id, cl)
-        await cl(
-            functions.account.UpdateNotifySettingsRequest(
-                peer=peer, settings=InputPeerNotifySettings(mute_until=0)
-            )
+
+async def _move_chat_to_peer_folder(
+    chat_id: Union[int, str], account: Optional[str], *, folder_id: int
+) -> None:
+    cl = get_client(account)
+    entity = await resolve_entity(chat_id, cl)
+    peer = utils.get_input_peer(entity)
+    await cl(
+        functions.folders.EditPeerFoldersRequest(
+            folder_peers=[types.InputFolderPeer(peer=peer, folder_id=folder_id)]
         )
-        return f"Chat {chat_id} unmuted."
-    except (ImportError, AttributeError):
-        try:
-            # Alternative approach directly using raw API
-            peer = await resolve_input_entity(chat_id, cl)
-            await cl(
-                functions.account.UpdateNotifySettingsRequest(
-                    peer=peer,
-                    settings={
-                        "mute_until": 0,  # Unmute (current time)
-                        "show_previews": True,
-                        "silent": False,
-                    },
-                )
-            )
-            return f"Chat {chat_id} unmuted (using alternative method)."
-        except Exception as alt_e:
-            return log_and_format_error("unmute_chat", alt_e, chat_id=chat_id)
-    except Exception as e:
-        return log_and_format_error("unmute_chat", e, chat_id=chat_id)
+    )
 
 
 @mcp.tool(
@@ -1424,14 +1446,7 @@ async def archive_chat(chat_id: Union[int, str], account: Optional[str] = None) 
     Archive a chat.
     """
     try:
-        cl = get_client(account)
-        entity = await resolve_entity(chat_id, cl)
-        peer = utils.get_input_peer(entity)
-        await cl(
-            functions.folders.EditPeerFoldersRequest(
-                folder_peers=[types.InputFolderPeer(peer=peer, folder_id=1)]
-            )
-        )
+        await _move_chat_to_peer_folder(chat_id, account, folder_id=1)
         return f"Chat {chat_id} archived."
     except Exception as e:
         return log_and_format_error("archive_chat", e, chat_id=chat_id)
@@ -1449,14 +1464,7 @@ async def unarchive_chat(chat_id: Union[int, str], account: Optional[str] = None
     Unarchive a chat.
     """
     try:
-        cl = get_client(account)
-        entity = await resolve_entity(chat_id, cl)
-        peer = utils.get_input_peer(entity)
-        await cl(
-            functions.folders.EditPeerFoldersRequest(
-                folder_peers=[types.InputFolderPeer(peer=peer, folder_id=0)]
-            )
-        )
+        await _move_chat_to_peer_folder(chat_id, account, folder_id=0)
         return f"Chat {chat_id} unarchived."
     except Exception as e:
         return log_and_format_error("unarchive_chat", e, chat_id=chat_id)

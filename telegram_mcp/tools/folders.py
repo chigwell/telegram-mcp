@@ -11,7 +11,7 @@ class _FolderValidationError(ValidationError):
     """Validation messages authored here contain no caller or provider payload."""
 
 
-_FOLDER_FLAGS = (
+_DISPLAY_FOLDER_FLAGS = (
     "contacts",
     "non_contacts",
     "groups",
@@ -20,8 +20,8 @@ _FOLDER_FLAGS = (
     "exclude_muted",
     "exclude_read",
     "exclude_archived",
-    "title_noanimate",
 )
+_FOLDER_FLAGS = (*_DISPLAY_FOLDER_FLAGS, "title_noanimate")
 _PEER_FIELDS = {
     "include_chat_ids": "include_peers",
     "pinned_chat_ids": "pinned_peers",
@@ -114,12 +114,28 @@ async def _snapshot_self_id(cl, filters):
     return None
 
 
+def _folder_title_text(title):
+    return title.text if isinstance(title, TextWithEntities) else title
+
+
+def _folder_display_fields(folder):
+    return {
+        "id": folder.id,
+        "title": sanitize_name(_folder_title_text(folder.title)),
+        "emoticon": getattr(folder, "emoticon", None),
+    }
+
+
+def _folder_display_flags(folder):
+    return {name: getattr(folder, name, False) for name in _DISPLAY_FOLDER_FLAGS}
+
+
 def _folder_state(f, self_id=None):
     if isinstance(f, DialogFilterDefault):
         return {"id": 0, "type": "system", "editable": False}
     shared = isinstance(f, DialogFilterChatlist)
     definition = {
-        "title": f.title.text if isinstance(f.title, TextWithEntities) else f.title,
+        "title": _folder_title_text(f.title),
         "title_entities": [entity.to_dict() for entity in getattr(f.title, "entities", [])],
         "emoticon": getattr(f, "emoticon", None),
         "color": getattr(f, "color", None),
@@ -294,6 +310,73 @@ def _title_entities(data, text):
     return result
 
 
+async def _folder_membership_error(folder, self_id, cl) -> Optional[str]:
+    """Check the proposed membership, fetching account limits only for a nonempty folder."""
+    if not (
+        folder.include_peers
+        or folder.pinned_peers
+        or any(
+            getattr(folder, name)
+            for name in ("contacts", "non_contacts", "groups", "broadcasts", "bots")
+        )
+    ):
+        return "Error: folder needs at least one included peer or inclusion rule."
+
+    limits = (await _read_folder_limits(cl))["limits"]
+    included = {_stable_peer_id(p, self_id) for p in folder.include_peers + folder.pinned_peers}
+    excluded = {_stable_peer_id(p, self_id) for p in folder.exclude_peers}
+    if included & excluded:
+        return "Error: included/pinned and excluded peer lists must not overlap."
+    chats_limit = limits["chats_per_folder"]
+    if chats_limit is not None and (len(included) > chats_limit or len(excluded) > chats_limit):
+        return (
+            f"Error: explicit peer count exceeds the configured per-folder limit ({chats_limit})."
+        )
+    pin_limit = limits["pinned_per_folder"]
+    if pin_limit is not None and len(folder.pinned_peers) > pin_limit:
+        return f"Error: pinned peer count exceeds the configured per-folder limit ({pin_limit})."
+    return None
+
+
+async def _apply_folder_patch(target, patch, self_id, cl):
+    """Build the proposed folder and carry forward the ID used for Saved Messages."""
+    updated = copy.deepcopy(target)
+    if "title" in patch:
+        updated.title = TextWithEntities(patch["title"], [])
+    if "title_entities" in patch:
+        updated.title = TextWithEntities(
+            updated.title.text, _title_entities(patch["title_entities"], updated.title.text)
+        )
+    for name in set(_FOLDER_FLAGS) | {"emoticon", "color"}:
+        if name in patch:
+            setattr(updated, name, patch[name])
+    known = {
+        _stable_peer_id(peer, self_id): peer
+        for field in _PEER_FIELDS.values()
+        for peer in getattr(target, field)
+    }
+    for name, field in _PEER_FIELDS.items():
+        if name not in patch:
+            continue
+        peers = []
+        for peer_id in patch[name]:
+            peer = known.get(peer_id)
+            if peer is None:
+                peer = await resolve_input_entity(peer_id, cl)
+            if isinstance(peer, types.InputPeerSelf) and self_id is None:
+                me = await cl.get_me()
+                if me is None:
+                    raise _FolderValidationError("Error: account identity is unavailable.")
+                self_id = me.id
+            if _stable_peer_id(peer, self_id) != peer_id:
+                raise _FolderValidationError(
+                    "Error: resolved peer identity differs from requested ID."
+                )
+            peers.append(peer)
+        setattr(updated, field, peers)
+    return updated, self_id
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Update Folder", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -330,7 +413,7 @@ async def update_folder(
             return "Error: complete folder updates are unavailable with a chat allowlist."
         cl = get_client(account)
         result = await cl(functions.messages.GetDialogFiltersRequest())
-        target = next((f for f in result.filters if getattr(f, "id", None) == folder_id), None)
+        target = _find_folder(result.filters, folder_id)
         if target is None:
             return f"Error: folder {folder_id} not found."
         if not isinstance(target, DialogFilter):
@@ -339,69 +422,10 @@ async def update_folder(
         before = _folder_state(target, self_id)
         if expected_revision is not None and expected_revision != before["revision"]:
             return "Error: folder changed since the snapshot; read a fresh snapshot first."
-        updated = copy.deepcopy(target)
-        if "title" in patch:
-            updated.title = TextWithEntities(patch["title"], [])
-        if "title_entities" in patch:
-            updated.title = TextWithEntities(
-                updated.title.text, _title_entities(patch["title_entities"], updated.title.text)
-            )
-        for name in set(_FOLDER_FLAGS) | {"emoticon", "color"}:
-            if name in patch:
-                setattr(updated, name, patch[name])
-        known = {
-            _stable_peer_id(peer, self_id): peer
-            for field in _PEER_FIELDS.values()
-            for peer in getattr(target, field)
-        }
-        for name, field in _PEER_FIELDS.items():
-            if name not in patch:
-                continue
-            peers = []
-            for peer_id in patch[name]:
-                peer = known.get(peer_id)
-                if peer is None:
-                    peer = await resolve_input_entity(peer_id, cl)
-                if isinstance(peer, types.InputPeerSelf) and self_id is None:
-                    me = await cl.get_me()
-                    if me is None:
-                        raise _FolderValidationError("Error: account identity is unavailable.")
-                    self_id = me.id
-                if _stable_peer_id(peer, self_id) != peer_id:
-                    raise _FolderValidationError(
-                        "Error: resolved peer identity differs from requested ID."
-                    )
-                peers.append(peer)
-            setattr(updated, field, peers)
-        if not (
-            updated.include_peers
-            or updated.pinned_peers
-            or any(
-                getattr(updated, name)
-                for name in ("contacts", "non_contacts", "groups", "broadcasts", "bots")
-            )
-        ):
-            return "Error: folder needs at least one included peer or inclusion rule."
-        limits = (await _read_folder_limits(cl))["limits"]
-        included = {
-            _stable_peer_id(p, self_id) for p in updated.include_peers + updated.pinned_peers
-        }
-        excluded = {_stable_peer_id(p, self_id) for p in updated.exclude_peers}
-        if included & excluded:
-            return "Error: included/pinned and excluded peer lists must not overlap."
-        chats_limit = limits["chats_per_folder"]
-        if chats_limit is not None and (
-            len(included) > chats_limit or len(excluded) > chats_limit
-        ):
-            return (
-                f"Error: explicit peer count exceeds the configured "
-                f"per-folder limit ({chats_limit})."
-            )
-        pin_limit = limits["pinned_per_folder"]
-        if pin_limit is not None and len(updated.pinned_peers) > pin_limit:
-            return (
-                f"Error: pinned peer count exceeds the configured per-folder limit ({pin_limit})."
-            )
+        updated, self_id = await _apply_folder_patch(target, patch, self_id, cl)
+        error = await _folder_membership_error(updated, self_id, cl)
+        if error:
+            return error
         after = _folder_state(updated, self_id)
         if before["revision"] == after["revision"]:
             return json.dumps(
@@ -414,7 +438,7 @@ async def update_folder(
                 ensure_ascii=False,
             )
         latest = await cl(functions.messages.GetDialogFiltersRequest())
-        current = next((f for f in latest.filters if getattr(f, "id", None) == folder_id), None)
+        current = _find_folder(latest.filters, folder_id)
         if (
             not isinstance(current, DialogFilter)
             or _folder_state(current, self_id)["revision"] != before["revision"]
@@ -449,48 +473,21 @@ async def list_folders(account: Optional[str] = None) -> str:
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
         folders = []
-        for f in result.filters:
-            # Skip system default folder
-            if isinstance(f, DialogFilterDefault):
+        for folder in result.filters:
+            if not isinstance(folder, (DialogFilter, DialogFilterChatlist)):
                 continue
 
-            if isinstance(f, DialogFilter):
-                # Handle title which can be str or TextWithEntities
-                title = f.title
-                if isinstance(title, TextWithEntities):
-                    title = title.text
-                folder_data = {
-                    "id": f.id,
-                    "title": sanitize_name(title),
-                    "emoticon": getattr(f, "emoticon", None),
-                    "contacts": getattr(f, "contacts", False),
-                    "non_contacts": getattr(f, "non_contacts", False),
-                    "groups": getattr(f, "groups", False),
-                    "broadcasts": getattr(f, "broadcasts", False),
-                    "bots": getattr(f, "bots", False),
-                    "exclude_muted": getattr(f, "exclude_muted", False),
-                    "exclude_read": getattr(f, "exclude_read", False),
-                    "exclude_archived": getattr(f, "exclude_archived", False),
-                    "included_peers_count": len(getattr(f, "include_peers", [])),
-                    "excluded_peers_count": len(getattr(f, "exclude_peers", [])),
-                    "pinned_peers_count": len(getattr(f, "pinned_peers", [])),
-                }
-                folders.append(folder_data)
-
-            elif isinstance(f, DialogFilterChatlist):
-                # Shared folders use DialogFilterChatlist type
-                title = f.title
-                if isinstance(title, TextWithEntities):
-                    title = title.text
-                folder_data = {
-                    "id": f.id,
-                    "title": sanitize_name(title),
-                    "emoticon": getattr(f, "emoticon", None),
-                    "type": "shared",
-                    "included_peers_count": len(getattr(f, "include_peers", [])),
-                    "pinned_peers_count": len(getattr(f, "pinned_peers", [])),
-                }
-                folders.append(folder_data)
+            folder_data = _folder_display_fields(folder)
+            private = isinstance(folder, DialogFilter)
+            if private:
+                folder_data.update(_folder_display_flags(folder))
+            else:
+                folder_data["type"] = "shared"
+            folder_data["included_peers_count"] = len(getattr(folder, "include_peers", []))
+            if private:
+                folder_data["excluded_peers_count"] = len(getattr(folder, "exclude_peers", []))
+            folder_data["pinned_peers_count"] = len(getattr(folder, "pinned_peers", []))
+            folders.append(folder_data)
 
         if not folders:
             return "No folders found. Create one with create_folder tool."
@@ -522,6 +519,40 @@ def _hidden_unknown_peer(peer) -> bool:
     return False
 
 
+def _find_folder(filters, folder_id):
+    return next(
+        (
+            folder
+            for folder in filters
+            if isinstance(folder, (DialogFilter, DialogFilterChatlist)) and folder.id == folder_id
+        ),
+        None,
+    )
+
+
+async def _folder_chats(peers, cl, include_username=False):
+    chats = []
+    for peer in peers:
+        try:
+            entity = await resolve_entity(peer, cl)
+            if _hidden_by_allowlist(entity):
+                continue
+            chat_info = {
+                "id": get_marked_id(entity),
+                "name": sanitize_name(
+                    getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
+                ),
+                "type": get_entity_type(entity),
+            }
+            if include_username and hasattr(entity, "username") and entity.username:
+                chat_info["username"] = entity.username
+            chats.append(chat_info)
+        except Exception:
+            if not _hidden_unknown_peer(peer):
+                chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
+    return chats
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Get Folder", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
@@ -536,85 +567,21 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         await ensure_connected(cl)
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        target_folder = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                target_folder = f
-                break
+        target_folder = _find_folder(result.filters, folder_id)
 
         if not target_folder:
             return (
                 f"Folder with ID {folder_id} not found. Use list_folders to see available folders."
             )
 
-        # Resolve included peers to readable names
-        included_chats = []
-        for peer in getattr(target_folder, "include_peers", []):
-            try:
-                entity = await resolve_entity(peer, cl)
-                if _hidden_by_allowlist(entity):
-                    continue
-                chat_info = {
-                    "id": get_marked_id(entity),
-                    "name": sanitize_name(
-                        getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
-                    ),
-                    "type": get_entity_type(entity),
-                }
-                if hasattr(entity, "username") and entity.username:
-                    chat_info["username"] = entity.username
-                included_chats.append(chat_info)
-            except Exception:
-                if not _hidden_unknown_peer(peer):
-                    included_chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
-
-        # Resolve excluded peers
-        excluded_chats = []
-        for peer in getattr(target_folder, "exclude_peers", []):
-            try:
-                entity = await resolve_entity(peer, cl)
-                if _hidden_by_allowlist(entity):
-                    continue
-                chat_info = {
-                    "id": get_marked_id(entity),
-                    "name": sanitize_name(
-                        getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
-                    ),
-                    "type": get_entity_type(entity),
-                }
-                excluded_chats.append(chat_info)
-            except Exception:
-                if not _hidden_unknown_peer(peer):
-                    excluded_chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
-
-        # Resolve pinned peers
-        pinned_chats = []
-        for peer in getattr(target_folder, "pinned_peers", []):
-            try:
-                entity = await resolve_entity(peer, cl)
-                if _hidden_by_allowlist(entity):
-                    continue
-                chat_info = {
-                    "id": get_marked_id(entity),
-                    "name": sanitize_name(
-                        getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
-                    ),
-                    "type": get_entity_type(entity),
-                }
-                pinned_chats.append(chat_info)
-            except Exception:
-                if not _hidden_unknown_peer(peer):
-                    pinned_chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
-
-        # Handle title which can be str or TextWithEntities
-        title = target_folder.title
-        if isinstance(title, TextWithEntities):
-            title = title.text
+        included_chats = await _folder_chats(
+            getattr(target_folder, "include_peers", []), cl, include_username=True
+        )
+        excluded_chats = await _folder_chats(getattr(target_folder, "exclude_peers", []), cl)
+        pinned_chats = await _folder_chats(getattr(target_folder, "pinned_peers", []), cl)
 
         folder_data = {
-            "id": target_folder.id,
-            "title": sanitize_name(title),
-            "emoticon": getattr(target_folder, "emoticon", None),
+            **_folder_display_fields(target_folder),
             "included_chats": included_chats,
             "excluded_chats": excluded_chats,
             "pinned_chats": pinned_chats,
@@ -623,16 +590,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         if isinstance(target_folder, DialogFilterChatlist):
             folder_data["type"] = "shared"
         else:
-            folder_data["filters"] = {
-                "contacts": getattr(target_folder, "contacts", False),
-                "non_contacts": getattr(target_folder, "non_contacts", False),
-                "groups": getattr(target_folder, "groups", False),
-                "broadcasts": getattr(target_folder, "broadcasts", False),
-                "bots": getattr(target_folder, "bots", False),
-                "exclude_muted": getattr(target_folder, "exclude_muted", False),
-                "exclude_read": getattr(target_folder, "exclude_read", False),
-                "exclude_archived": getattr(target_folder, "exclude_archived", False),
-            }
+            folder_data["filters"] = _folder_display_flags(target_folder)
 
         return json.dumps(folder_data, indent=2, default=json_serializer, ensure_ascii=False)
     except Exception as e:
@@ -765,6 +723,32 @@ async def create_folder(
         return log_and_format_error("create_folder", e, ErrorCategory.FOLDER, title=title)
 
 
+def _copy_folder_with_peers(target_folder, pinned_peers, include_peers):
+    common_fields = dict(
+        id=target_folder.id,
+        title=target_folder.title,
+        emoticon=getattr(target_folder, "emoticon", None),
+        pinned_peers=pinned_peers,
+        include_peers=include_peers,
+        title_noanimate=getattr(target_folder, "title_noanimate", None),
+        color=getattr(target_folder, "color", None),
+    )
+    if isinstance(target_folder, DialogFilterChatlist):
+        return DialogFilterChatlist(**common_fields)
+    return DialogFilter(
+        **common_fields,
+        exclude_peers=list(getattr(target_folder, "exclude_peers", [])),
+        contacts=getattr(target_folder, "contacts", False),
+        non_contacts=getattr(target_folder, "non_contacts", False),
+        groups=getattr(target_folder, "groups", False),
+        broadcasts=getattr(target_folder, "broadcasts", False),
+        bots=getattr(target_folder, "bots", False),
+        exclude_muted=getattr(target_folder, "exclude_muted", False),
+        exclude_read=getattr(target_folder, "exclude_read", False),
+        exclude_archived=getattr(target_folder, "exclude_archived", False),
+    )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Add Chat to Folder", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -791,11 +775,7 @@ async def add_chat_to_folder(
         # Get the folder
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        target_folder = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                target_folder = f
-                break
+        target_folder = _find_folder(result.filters, folder_id)
 
         if not target_folder:
             return (
@@ -826,36 +806,7 @@ async def add_chat_to_folder(
         if pinned and not already_pinned:
             pinned_peers.append(peer)
 
-        # Update the folder (keep all original attributes)
-        if isinstance(target_folder, DialogFilterChatlist):
-            updated_filter = DialogFilterChatlist(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
-        else:
-            updated_filter = DialogFilter(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                exclude_peers=list(getattr(target_folder, "exclude_peers", [])),
-                contacts=getattr(target_folder, "contacts", False),
-                non_contacts=getattr(target_folder, "non_contacts", False),
-                groups=getattr(target_folder, "groups", False),
-                broadcasts=getattr(target_folder, "broadcasts", False),
-                bots=getattr(target_folder, "bots", False),
-                exclude_muted=getattr(target_folder, "exclude_muted", False),
-                exclude_read=getattr(target_folder, "exclude_read", False),
-                exclude_archived=getattr(target_folder, "exclude_archived", False),
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
+        updated_filter = _copy_folder_with_peers(target_folder, pinned_peers, include_peers)
 
         await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=updated_filter))
 
@@ -893,11 +844,7 @@ async def remove_chat_from_folder(
         # Get the folder
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        target_folder = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                target_folder = f
-                break
+        target_folder = _find_folder(result.filters, folder_id)
 
         if not target_folder:
             return (
@@ -933,36 +880,7 @@ async def remove_chat_from_folder(
         ):
             return f"Chat {chat_id} was not in folder {folder_id}."
 
-        # Update the folder (keep all original attributes)
-        if isinstance(target_folder, DialogFilterChatlist):
-            updated_filter = DialogFilterChatlist(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
-        else:
-            updated_filter = DialogFilter(
-                id=target_folder.id,
-                title=target_folder.title,
-                emoticon=getattr(target_folder, "emoticon", None),
-                pinned_peers=pinned_peers,
-                include_peers=include_peers,
-                exclude_peers=list(getattr(target_folder, "exclude_peers", [])),
-                contacts=getattr(target_folder, "contacts", False),
-                non_contacts=getattr(target_folder, "non_contacts", False),
-                groups=getattr(target_folder, "groups", False),
-                broadcasts=getattr(target_folder, "broadcasts", False),
-                bots=getattr(target_folder, "bots", False),
-                exclude_muted=getattr(target_folder, "exclude_muted", False),
-                exclude_read=getattr(target_folder, "exclude_read", False),
-                exclude_archived=getattr(target_folder, "exclude_archived", False),
-                title_noanimate=getattr(target_folder, "title_noanimate", None),
-                color=getattr(target_folder, "color", None),
-            )
+        updated_filter = _copy_folder_with_peers(target_folder, pinned_peers, include_peers)
 
         await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=updated_filter))
 
@@ -1003,21 +921,11 @@ async def delete_folder(folder_id: int, account: Optional[str] = None) -> str:
         # Check if folder exists
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        folder_exists = False
-        folder_title = None
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)) and f.id == folder_id:
-                folder_exists = True
-                # Handle title which can be str or TextWithEntities
-                title = f.title
-                if isinstance(title, TextWithEntities):
-                    title = title.text
-                folder_title = title
-                break
-
-        if not folder_exists:
+        folder = _find_folder(result.filters, folder_id)
+        if folder is None:
             return f"Folder with ID {folder_id} not found (may already be deleted)."
 
+        folder_title = _folder_title_text(folder.title)
         # Delete by passing None as filter
         await cl(functions.messages.UpdateDialogFilterRequest(id=folder_id, filter=None))
 
@@ -1176,8 +1084,7 @@ async def get_chatlist_invite(link: str, account: Optional[str] = None) -> str:
             lines += _chatlist_section("Not joined yet", result.missing_peers, entities_by_peer_id)
             return "\n".join(lines)
 
-        title = result.title
-        title = title.text if isinstance(title, TextWithEntities) else title
+        title = _folder_title_text(result.title)
         lines = [f"Shared folder '{sanitize_name(title)}' (not added yet)"]
         lines += _chatlist_section("Chats", result.peers, entities_by_peer_id)
         return "\n".join(lines)

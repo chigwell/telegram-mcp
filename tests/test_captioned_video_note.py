@@ -16,7 +16,7 @@ from telegram_mcp.tools import messages
 DATE = datetime(2026, 12, 7, tzinfo=timezone.utc)
 
 
-def _video_note(caption="", duration=9):
+def _video_note(caption="", duration=9, *, round_message=True):
     doc = types.Document(
         id=1,
         access_hash=0,
@@ -26,7 +26,9 @@ def _video_note(caption="", duration=9):
         size=1,
         dc_id=2,
         attributes=[
-            types.DocumentAttributeVideo(duration=duration, w=384, h=384, round_message=True)
+            types.DocumentAttributeVideo(
+                duration=duration, w=384, h=384, round_message=round_message
+            )
         ],
     )
     msg = types.Message(
@@ -67,3 +69,9 @@ def test_a_captioned_note_does_not_open_the_transcript_cache(monkeypatch):
     monkeypatch.setattr(transcription, "get_cached_transcript", boom)
     record = messages.message_to_dict(_video_note("look at this"), chat_id=42)
     assert record["duration"] == 9
+
+
+def test_a_captioned_standard_video_has_no_voice_duration():
+    record = messages.message_to_dict(_video_note("look at this", round_message=False))
+    assert record["media"] == "video"
+    assert "duration" not in record

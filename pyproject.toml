@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telegram-mcp"
-version = "3.3.79"
+version = "3.4.45"
 description = "Telegram integration for Claude via the Model Context Protocol"
 readme = "README.md"
 authors = [
@@ -17,16 +17,15 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12"
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "dotenv>=0.9.9",
     "httpx>=0.28.1",
     "mcp[cli]>=1.30.0,<2",
-    "pillow>=11.0.0",
+    "pillow>=13.0.0",
     "pypdf>=4.0.0",
     "python-dotenv>=1.1.0",
     "python-json-logger>=3.3.0",
@@ -44,9 +43,9 @@ proxy = [
 whisper = [
     "faster-whisper>=1.1.0",
     # faster-whisper 1.2.1 passes av.open(metadata_errors=...), which PyAV 19
-    # removed; 18.1.0 is the newest that works. Drop once a faster-whisper
-    # release includes SYSTRAN/faster-whisper#1495.
-    "av<19",
+    # removed. 18.1.1 fixes a memory corruption issue in 18.1.0. Drop the upper
+    # bound once a faster-whisper release includes SYSTRAN/faster-whisper#1495.
+    "av>=18.1.1,<19",
 ]
 
 [project.urls]
@@ -82,6 +81,9 @@ dev = [
     "pytest>=9.0.2",
     "pytest-asyncio>=1.3.0",
     "pytest-cov>=6.0.0",
+]
+security = [
+    "bandit==1.9.4",
 ]
 
 [tool.pytest.ini_options]

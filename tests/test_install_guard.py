@@ -43,6 +43,30 @@ def _identity(**overrides):
     return install_guard.DistributionIdentity(**values)
 
 
+@pytest.mark.parametrize(
+    ("name", "email", "expected"),
+    [
+        (None, None, ()),
+        ("", "person@example.com", ("person@example.com",)),
+        ("Person", "", ("Person",)),
+        ("Person", "person@example.com", ("Person", "person@example.com")),
+    ],
+)
+@pytest.mark.parametrize("role, attribute", [("Author", "authors"), ("Maintainer", "maintainers")])
+def test_distribution_identity_contact_fields(name, email, expected, role, attribute):
+    class FakeDistribution:
+        version = "1.0"
+        metadata = Message()
+
+    if name is not None:
+        FakeDistribution.metadata[role] = name
+    if email is not None:
+        FakeDistribution.metadata[f"{role}-email"] = email
+
+    identity = install_guard.DistributionIdentity.from_distribution(FakeDistribution())
+    assert getattr(identity, attribute) == expected
+
+
 def test_install_guard_accepts_explicit_git_install():
     assert install_guard._looks_like_explicit_source_install(_identity()) is True
 

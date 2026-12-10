@@ -4,7 +4,6 @@ import pytest
 from telethon.errors import BadRequestError, RPCError
 from telethon.tl import functions, types
 
-from telegram_mcp import runtime
 from telegram_mcp.tools import folders
 
 SLUG = "AbC123_-xyz"

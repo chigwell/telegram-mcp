@@ -25,12 +25,15 @@ class FakeClient:
 
     def __init__(self):
         self.requests = []
+        self.operations = []
 
     async def __call__(self, request):
         self.requests.append(request)
+        self.operations.append("request")
         return SimpleNamespace()
 
     async def upload_file(self, path):
+        self.operations.append("upload")
         return SimpleNamespace(name=Path(path).name)
 
 
@@ -85,6 +88,7 @@ async def test_edit_chat_photo_basic_group_uses_resolved_id(monkeypatch):
     assert request.chat_id == BASIC_GROUP_ID
     assert isinstance(request.photo, types.InputChatUploadedPhoto)
     assert request.photo.file.name == "avatar.jpg"
+    assert client.operations == ["upload", "request"]
     assert "photo updated from avatar.jpg" in result
 
 
@@ -100,6 +104,27 @@ async def test_delete_chat_photo_basic_group_uses_resolved_id(monkeypatch):
     assert request.chat_id == BASIC_GROUP_ID
     assert isinstance(request.photo, types.InputChatPhotoEmpty)
     assert "photo deleted" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "kwargs", "action", "operations"),
+    [
+        (groups.edit_chat_photo, {"file_path": "avatar.jpg"}, "edit", ["upload"]),
+        (groups.delete_chat_photo, {}, "delete", []),
+    ],
+)
+async def test_chat_photo_refuses_unsupported_entity(
+    monkeypatch, tool, kwargs, action, operations
+):
+    client = FakeClient()
+    user = types.User(id=777)
+    _patch(monkeypatch, client, user)
+
+    result = await tool(chat_id=user.id, **kwargs)
+
+    assert result == f"Cannot {action} photo for this entity type ({type(user)})."
+    assert client.operations == operations
 
 
 @pytest.mark.asyncio

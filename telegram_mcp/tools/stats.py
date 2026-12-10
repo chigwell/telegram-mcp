@@ -221,27 +221,26 @@ def _summary(stats: Any, entity: Any) -> Dict[str, Any]:
     return result
 
 
+def _interaction_counters(counter: Any, id_field: str, identifier: int) -> Dict[str, Any]:
+    return {
+        id_field: identifier,
+        "views": counter.views,
+        "forwards": counter.forwards,
+        "reactions": counter.reactions,
+    }
+
+
 def _channel_details(stats: Any) -> Dict[str, Any]:
     """Recent post and story counters of a broadcast channel."""
     counters = stats.recent_posts_interactions or []
     return {
         "recent_posts": [
-            {
-                "message_id": c.msg_id,
-                "views": c.views,
-                "forwards": c.forwards,
-                "reactions": c.reactions,
-            }
+            _interaction_counters(c, "message_id", c.msg_id)
             for c in counters
             if isinstance(c, types.PostInteractionCountersMessage)
         ],
         "recent_stories": [
-            {
-                "story_id": c.story_id,
-                "views": c.views,
-                "forwards": c.forwards,
-                "reactions": c.reactions,
-            }
+            _interaction_counters(c, "story_id", c.story_id)
             for c in counters
             if isinstance(c, types.PostInteractionCountersStory)
         ],
@@ -338,6 +337,16 @@ async def _stats_request(
     return request, getattr(full, "stats_dc", None)
 
 
+async def _load_primary_stats(
+    conn: _StatsConnection, request: Any, chat_id: Union[int, str]
+) -> tuple[Any, Optional[str]]:
+    """Load the requested statistics or return the tool-level access error."""
+    try:
+        return await conn.send(request), None
+    except ChatAdminRequiredError:
+        return None, _stats_access_error(chat_id)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Channel Stats", openWorldHint=True, readOnlyHint=True, idempotentHint=True
@@ -382,10 +391,9 @@ async def get_channel_stats(
         request, stats_dc = prepared
 
         async with _StatsConnection(cl, stats_dc) as conn:
-            try:
-                stats = await conn.send(request)
-            except ChatAdminRequiredError:
-                return _stats_access_error(chat_id)
+            stats, error = await _load_primary_stats(conn, request, chat_id)
+            if error is not None:
+                return error
 
             available = _graph_names(stats)
             wanted = _wanted_graphs(available, graphs)
@@ -461,10 +469,9 @@ async def get_message_stats(
         request, stats_dc = prepared
 
         async with _StatsConnection(cl, stats_dc) as conn:
-            try:
-                stats = await conn.send(request)
-            except ChatAdminRequiredError:
-                return _stats_access_error(chat_id)
+            stats, error = await _load_primary_stats(conn, request, chat_id)
+            if error is not None:
+                return error
             graphs = {
                 "views": await _graph(conn, stats.views_graph, "get_message_stats"),
                 "reactions_by_emotion": await _graph(
