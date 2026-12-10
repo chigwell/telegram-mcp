@@ -278,8 +278,11 @@ def pick_times(start: float, end: float, cuts: Sequence[float], max_frames: int)
     for pool in ([t for t in cuts if start <= t < end], grid):
         pool = list(pool)
         while pool and len(picks) < max_frames:
-            best = max(pool, key=lambda c: min(abs(c - p) for p in picks))
-            if min(abs(best - p) for p in picks) < min_gap:
+            distances = (
+                (candidate, min(abs(candidate - picked) for picked in picks)) for candidate in pool
+            )
+            best, gap = max(distances, key=lambda entry: entry[1])
+            if gap < min_gap:
                 break
             picks.append(best)
             pool.remove(best)
