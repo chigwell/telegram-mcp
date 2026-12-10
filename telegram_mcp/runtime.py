@@ -2934,45 +2934,45 @@ async def _call_resolver_for_identifier(
     return await get(identifier)
 
 
+async def _resolve_with_cache_warmup(
+    getter: str, get: Any, client: Any, identifier: Union[int, str]
+) -> Any:
+    """Resolve once, then warm the dialog cache and retry once on a cold lookup.
+
+    StringSession has no persistent entity cache, so a cold lookup raises ValueError;
+    warming via get_dialogs() and retrying fixes it. A connection drop is left to the
+    caller, which reconnects and calls this again.
+    """
+    try:
+        return await _call_resolver_for_identifier(getter, get, client, identifier)
+    except ValueError:
+        try:
+            await client.get_dialogs()
+        except (BotMethodInvalidError, Exception):
+            pass
+        return await _call_resolver_for_identifier(getter, get, client, identifier)
+
+
 async def _resolve_with_retries(
     getter: str, identifier: Union[int, str], client, label: str, try_marked: bool = True
 ):
     """Cache warming, reconnect, and marked-ID fallback shared by both resolvers.
 
-    StringSession has no persistent entity cache, so a cold lookup raises ValueError;
-    warming via get_dialogs() and retrying fixes it. A bare positive ID may also need
-    Telethon's marked chat/channel variants.
+    A bare positive ID may also need Telethon's marked chat/channel variants.
     """
     await ensure_connected(client)
     get = getattr(client, getter)
     last_error = None
     try:
-        try:
-            return await _call_resolver_for_identifier(getter, get, client, identifier)
-        except ValueError as error:
-            last_error = error
-            try:
-                await client.get_dialogs()
-            except (BotMethodInvalidError, Exception):
-                pass
-            try:
-                return await _call_resolver_for_identifier(getter, get, client, identifier)
-            except ValueError as error:
-                last_error = error
+        return await _resolve_with_cache_warmup(getter, get, client, identifier)
     except ConnectionError:
         await ensure_connected(client)
         try:
-            return await _call_resolver_for_identifier(getter, get, client, identifier)
+            return await _resolve_with_cache_warmup(getter, get, client, identifier)
         except ValueError as error:
             last_error = error
-            try:
-                await client.get_dialogs()
-            except (BotMethodInvalidError, Exception):
-                pass
-            try:
-                return await _call_resolver_for_identifier(getter, get, client, identifier)
-            except ValueError as error:
-                last_error = error
+    except ValueError as error:
+        last_error = error
 
     if try_marked:
         for candidate in _marked_id_candidates(identifier):
