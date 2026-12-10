@@ -1,5 +1,6 @@
 """Profile MCP tools."""
 
+from telegram_mcp.photo_source import current_avatar_id as _current_avatar_id
 from telegram_mcp.photo_source import fetch_user_photo_page
 from telegram_mcp.runtime import *
 
@@ -307,10 +308,6 @@ def _additional_usernames(user) -> list:
         for entry in collectible_usernames
         if getattr(entry, "username", None) and entry.username != primary_username
     ]
-
-
-def _current_avatar_id(user):
-    return getattr(getattr(user, "photo", None), "photo_id", None)
 
 
 def _flags_that_are_set(user, flag_names) -> dict:
