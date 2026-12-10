@@ -48,7 +48,8 @@ def validate_source(source: str) -> str:
     return normalised_source
 
 
-def _current_photo_id(entity: Any) -> Optional[int]:
+def current_avatar_id(entity: Any) -> Optional[int]:
+    """Read the current avatar ID from the peer's photo metadata."""
     entity_photo = getattr(entity, "photo", None)
     return getattr(entity_photo, "photo_id", None)
 
@@ -79,7 +80,7 @@ def _avatar_reference(
 
 async def _list_user_avatar_references(client, entity, limit: int) -> List[PhotoReference]:
     retrieved = await fetch_user_photo_page(client, entity, limit)
-    current_photo_id = _current_photo_id(entity)
+    current_photo_id = current_avatar_id(entity)
     return [
         _avatar_reference(photo, current_photo_id, date_source=photo) for photo in retrieved.photos
     ]
@@ -89,7 +90,7 @@ async def _list_chat_avatar_references(client, entity, limit: int) -> List[Photo
     service_messages = await client.get_messages(
         entity, limit=limit, filter=types.InputMessagesFilterChatPhotos()
     )
-    current_photo_id = _current_photo_id(entity)
+    current_photo_id = current_avatar_id(entity)
 
     references: List[PhotoReference] = []
     for message in service_messages:

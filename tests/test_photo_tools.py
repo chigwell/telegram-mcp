@@ -97,6 +97,38 @@ async def test_user_photo_tools_read_the_same_avatar_page(monkeypatch, ids):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("avatar_id", [1820385360168986609, None])
+async def test_full_user_avatar_id_matches_list_photos(monkeypatch, avatar_id):
+    photo = (
+        types.UserProfilePhoto(photo_id=avatar_id, dc_id=1)
+        if avatar_id is not None
+        else types.UserProfilePhotoEmpty()
+    )
+    user = types.User(id=7, photo=photo)
+    history = [SimpleNamespace(id=100), SimpleNamespace(id=1820385360168986609)]
+    full = SimpleNamespace(users=[user], full_user=SimpleNamespace(about=None))
+    client = AsyncMock(side_effect=[full, SimpleNamespace(photos=history)])
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(profile, "ensure_connected", AsyncMock())
+    for module in (profile, media):
+        monkeypatch.setattr(module, "get_client", lambda account=None: client)
+        monkeypatch.setattr(module, "resolve_entity", AsyncMock(return_value=user))
+
+    details = json.loads(await profile.get_full_user(7))
+    listed = json.loads(await media.list_photos(7, limit=2))
+
+    assert details["current_avatar_id"] == avatar_id
+    assert [item["id"] for item in listed["photos"]] == [photo.id for photo in history]
+    assert [item["id"] for item in listed["photos"] if item["is_current"]] == (
+        [avatar_id] if avatar_id is not None else []
+    )
+    assert [type(call.args[0]) for call in client.await_args_list] == [
+        functions.users.GetFullUserRequest,
+        functions.photos.GetUserPhotosRequest,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_list_channel_avatars_uses_service_message_dates_and_skips_removals(monkeypatch):
     photo_date = datetime(2026, 8, 22, tzinfo=timezone.utc)
     service_date = datetime(2026, 8, 23, tzinfo=timezone.utc)
