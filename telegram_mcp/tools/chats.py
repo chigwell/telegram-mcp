@@ -350,29 +350,43 @@ async def _forum_topic_pages(cl, entity, limit, offset_topic, search_query):
     """Up to `limit` topics and their top messages, read page by page."""
     topics = {}
     messages = {}
+    offset_date = 0
+    offset_id = 0
     while len(topics) < limit:
-        previous = offset_topic
         page = await cl(
             GetForumTopicsRequest(
                 channel=entity,
-                offset_date=0,
-                offset_id=0,
+                offset_date=offset_date,
+                offset_id=offset_id,
                 offset_topic=offset_topic,
                 limit=min(limit - len(topics), FORUM_TOPICS_PAGE_LIMIT),
                 q=search_query or None,
             )
         )
         page_topics = getattr(page, "topics", None) or []
-        for message in getattr(page, "messages", None) or []:
+        page_messages = getattr(page, "messages", None) or []
+        for message in page_messages:
             messages.setdefault(message.id, message)
+        new_topics = 0
         for topic in page_topics:
+            if topic.id not in topics:
+                new_topics += 1
             topics.setdefault(topic.id, topic)
-        if not page_topics:
+        if not page_topics or not new_topics:
+            # A repeated or cyclic page adds no topic, so continuing would only
+            # re-request it; stop as soon as a page brings nothing new.
             break
-        offset_topic = page_topics[-1].id
-        if offset_topic == previous:
-            # A page that does not move the offset would repeat itself forever.
-            break
+        last_topic = page_topics[-1]
+        # Telegram orders forum topics by the message that started them.
+        # Continuing the page needs that topic, the message ID and its date;
+        # moving offset_topic alone can repeat or skip topics.
+        offset_topic = last_topic.id
+        offset_id = getattr(last_topic, "top_message", 0) or 0
+        offset_date = 0
+        for message in page_messages:
+            if message.id == offset_id:
+                offset_date = getattr(message, "date", None) or 0
+                break
     return list(topics.values())[:limit], list(messages.values())
 
 
