@@ -4655,6 +4655,17 @@ def _load_export_state(out, resume):
     return result
 
 
+def _export_access_error(chat_id, entity, tool_name):
+    """Build the per-chat refusal shared by the two history exports."""
+    if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+        if not is_chat_allowed(chat_id, entity):
+            return {"error": check_chat_access(chat_id, entity)}
+    topic_limit = get_allowed_topics(chat_id, entity)
+    if topic_limit is not None:
+        return {"error": topic_limited_tool_message(chat_id, topic_limit, tool_name)}
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Export Unread Messages",
@@ -4713,19 +4724,9 @@ async def export_unread_messages(
         for raw_id in chat_ids:
             raw_id = _numeric_chat_id(raw_id)
             entity = await resolve_entity(raw_id, cl)
-            if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
-                if not is_chat_allowed(raw_id, entity):
-                    err = check_chat_access(raw_id, entity)
-                    result["chats"][str(raw_id)] = {"error": err}
-                    continue
-            # chat_ids is not a validate_id parameter, so the topic limit is checked here.
-            topic_limit = get_allowed_topics(raw_id, entity)
-            if topic_limit is not None:
-                result["chats"][str(raw_id)] = {
-                    "error": topic_limited_tool_message(
-                        raw_id, topic_limit, "export_unread_messages"
-                    )
-                }
+            refusal = _export_access_error(raw_id, entity, "export_unread_messages")
+            if refusal is not None:
+                result["chats"][str(raw_id)] = refusal
                 continue
 
             numeric_id = str(get_marked_id(entity))
@@ -4881,17 +4882,9 @@ async def export_chat_history(
         for raw_id in chat_list:
             raw_id = _numeric_chat_id(raw_id)
             entity = await resolve_entity(raw_id, cl)
-            if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
-                if not is_chat_allowed(raw_id, entity):
-                    err = check_chat_access(raw_id, entity)
-                    result["chats"][str(raw_id)] = {"error": err}
-                    continue
-            # chat_id is not validated by validate_id here, so the topic limit is checked here.
-            topic_limit = get_allowed_topics(raw_id, entity)
-            if topic_limit is not None:
-                result["chats"][str(raw_id)] = {
-                    "error": topic_limited_tool_message(raw_id, topic_limit, "export_chat_history")
-                }
+            refusal = _export_access_error(raw_id, entity, "export_chat_history")
+            if refusal is not None:
+                result["chats"][str(raw_id)] = refusal
                 continue
 
             numeric_id = str(get_marked_id(entity))
