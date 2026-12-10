@@ -60,6 +60,22 @@ def _numeric_chat_id(raw_id: Union[int, str]) -> Union[int, str]:
     return raw_id
 
 
+DAY_FORMAT_ERROR = "Invalid {name} format. Use YYYY-MM-DD."
+
+
+def _utc_day(value: str, name: str) -> datetime:
+    """A YYYY-MM-DD filter bound as the UTC instant its day starts at.
+
+    Every date filter of the message tools reads a day, so they share this one
+    parse: a bound is always midnight UTC, and a bad one is always refused the
+    same way.
+    """
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError(DAY_FORMAT_ERROR.format(name=name)) from None
+
+
 def get_media_label(msg) -> str:
     """Short label of attached media for a message, or "" if none.
 
@@ -1743,37 +1759,19 @@ async def list_messages(
         # Parse date filters if provided
         from_date_obj = None
         to_date_obj = None
-
         if from_date:
             try:
-                from_date_obj = datetime.strptime(from_date, "%Y-%m-%d")
-                # Make it timezone aware by adding UTC timezone info
-                # Use datetime.timezone.utc for Python 3.9+ or import timezone directly for 3.13+
-                try:
-                    # For Python 3.9+
-                    from_date_obj = from_date_obj.replace(tzinfo=datetime.timezone.utc)
-                except AttributeError:
-                    # For Python 3.13+
-                    from datetime import timezone
-
-                    from_date_obj = from_date_obj.replace(tzinfo=timezone.utc)
+                from_date_obj = _utc_day(from_date, "from_date")
             except ValueError:
-                return "Invalid from_date format. Use YYYY-MM-DD."
-
+                return DAY_FORMAT_ERROR.format(name="from_date")
         if to_date:
             try:
-                to_date_obj = datetime.strptime(to_date, "%Y-%m-%d")
-                # Set to end of day and make timezone aware
-                to_date_obj = to_date_obj + timedelta(days=1, microseconds=-1)
-                # Add timezone info
-                try:
-                    to_date_obj = to_date_obj.replace(tzinfo=datetime.timezone.utc)
-                except AttributeError:
-                    from datetime import timezone
-
-                    to_date_obj = to_date_obj.replace(tzinfo=timezone.utc)
+                day = _utc_day(to_date, "to_date")
             except ValueError:
-                return "Invalid to_date format. Use YYYY-MM-DD."
+                return DAY_FORMAT_ERROR.format(name="to_date")
+            # The bound covers the whole day, so it ends one microsecond
+            # before the next midnight.
+            to_date_obj = day + timedelta(days=1, microseconds=-1)
 
         # Prepare filter parameters
         params = {}
@@ -3873,13 +3871,6 @@ CALLS_MAX_LIMIT = 500
 DELETE_MESSAGES_CHUNK = 100
 
 
-def _utc_day(value: str, name: str) -> datetime:
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    except ValueError:
-        raise ValueError(f"Invalid {name} format. Use YYYY-MM-DD.") from None
-
-
 def _call_peer(user_id: int, users: dict) -> dict:
     user = users.get(user_id)
     peer = {"id": user_id, "name": sanitize_name(person_name(user)) if user else ""}
@@ -4873,9 +4864,7 @@ async def export_chat_history(
                 parsed_offset_date = datetime.fromisoformat(offset_date.replace("Z", "+00:00"))
             except (ValueError, TypeError):
                 try:
-                    parsed_offset_date = datetime.strptime(offset_date, "%Y-%m-%d").replace(
-                        tzinfo=timezone.utc
-                    )
+                    parsed_offset_date = _utc_day(offset_date, "offset_date")
                 except (ValueError, TypeError):
                     return f"Error: offset_date must be in ISO format (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS), got '{offset_date}'."
 
