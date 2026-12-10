@@ -23,6 +23,7 @@ import anyio
 from telegram_mcp.event_source import (
     EVENT_NAME,
     EventError,
+    earliest_replay_position,
     event_allowed,
     message_event,
     normalize_arguments,
@@ -199,10 +200,8 @@ class MessageSubscriptions:
                     continue
                 from telegram_mcp.tools import events
 
-                oldest = (
-                    events._event_log[0]["seq"] - 1 if events._event_log else events._event_seq
-                )
-                self._start_worker(sub_id, oldest, gap=True)
+                after = earliest_replay_position(events._event_log, events._event_seq)
+                self._start_worker(sub_id, after, gap=True)
             self.store.save()
         except Exception:
             await self.close()

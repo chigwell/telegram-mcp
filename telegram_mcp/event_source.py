@@ -181,6 +181,11 @@ def cursor(seq):
     return f"v1.{events._event_boot}.{seq}"
 
 
+def earliest_replay_position(event_log, head):
+    """Return the position just before the first retained event, or head if none remain."""
+    return event_log[0]["seq"] - 1 if event_log else head
+
+
 def position(value):
     """Null starts at head; a lost buffer restarts at its oldest retained position."""
     from telegram_mcp.tools import events
@@ -191,9 +196,10 @@ def position(value):
         raise EventError("Invalid event cursor.")
     _, boot, number = value.split(".")
     seq = int(number)
-    oldest = events._event_log[0]["seq"] if events._event_log else events._event_seq + 1
-    if boot != events._event_boot or seq < oldest - 1 or seq > events._event_seq:
-        return oldest - 1, True
+    head = events._event_seq
+    earliest = earliest_replay_position(events._event_log, head)
+    if boot != events._event_boot or not earliest <= seq <= head:
+        return earliest, True
     return seq, False
 
 
@@ -212,9 +218,9 @@ def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_
         raise EventError("maxEvents must be a positive integer.")
     limit = min(limit, 100)
     head = events._event_seq
-    oldest = events._event_log[0]["seq"] if events._event_log else head + 1
-    gap = after < oldest - 1
-    after = max(after, oldest - 1)
+    earliest = earliest_replay_position(events._event_log, head)
+    gap = after < earliest
+    after = max(after, earliest)
     selected = []
     cutoff = (
         (time.time() if replay_time is None else replay_time) - max_age / 1000
