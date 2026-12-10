@@ -95,13 +95,9 @@ def _percent_value(value: Any) -> Optional[Dict[str, Any]]:
     return {"part": part, "total": total, "percent": percent}
 
 
-def _graph_names(stats: Any) -> List[str]:
-    """Graph names a stats object carries, in Telegram's order, without "_graph"."""
-    return [
-        key[: -len(_GRAPH_SUFFIX)]
-        for key, value in vars(stats).items()
-        if key.endswith(_GRAPH_SUFFIX) and value is not None
-    ]
+def _graph_names(fields: Iterable[str]) -> List[str]:
+    """Convert Telegram's graph field names to tool graph names in field order."""
+    return [name.removesuffix(_GRAPH_SUFFIX) for name in fields if name.endswith(_GRAPH_SUFFIX)]
 
 
 def _format_x(values: List[Any]) -> List[Any]:
@@ -167,21 +163,12 @@ async def _graph(conn: _StatsConnection, graph: Any, function_name: str) -> Dict
         return {"error": message}
 
 
-def _graph_fields(stats_class: Any) -> List[str]:
-    """Graph names a stats constructor can carry, in Telegram's order."""
-    return [
-        name[: -len(_GRAPH_SUFFIX)]
-        for name in inspect.signature(stats_class.__init__).parameters
-        if name.endswith(_GRAPH_SUFFIX)
-    ]
-
-
 def _unknown_graphs_error(entity: Any, graphs: Optional[List[str]]) -> Optional[str]:
     """An error for requested graph names this kind of chat never has, else None."""
     if graphs is None:
         return None
     stats_class = stats_types.BroadcastStats if entity.broadcast else stats_types.MegagroupStats
-    known = _graph_fields(stats_class)
+    known = _graph_names(inspect.signature(stats_class.__init__).parameters)
     unknown = [name for name in graphs if name not in known]
     if not unknown:
         return None
@@ -395,7 +382,9 @@ async def get_channel_stats(
             if error is not None:
                 return error
 
-            available = _graph_names(stats)
+            available = _graph_names(
+                name for name, value in vars(stats).items() if value is not None
+            )
             wanted = _wanted_graphs(available, graphs)
 
             result = _summary(stats, entity)
