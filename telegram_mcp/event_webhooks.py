@@ -327,30 +327,24 @@ class MessageSubscriptions:
                     previous_secret=old["previous_secret"], rotate_until=old["rotate_until"]
                 )
             self._save_subscription(sub_id, row, old)
-            task = self.tasks.get(sub_id)
-            if self.running and (task is None or task.done()):
-                self._start_worker(
-                    sub_id,
-                    after,
-                    gap=gap,
-                    max_age=max_age,
-                    replay_head=replay_head,
-                    replay_time=replay_time,
-                )
-            elif self.running and expired:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                self._start_worker(
-                    sub_id,
-                    after,
-                    gap=gap,
-                    max_age=max_age,
-                    replay_head=replay_head,
-                    replay_time=replay_time,
-                )
-            elif self.running:
-                # A live refresh does not rewind or skip its pending deliveries.
-                gap = False
+            if self.running:
+                task = self.tasks.get(sub_id)
+                worker_alive = task is not None and not task.done()
+                if worker_alive and not expired:
+                    # A live refresh does not rewind or skip its pending deliveries.
+                    gap = False
+                else:
+                    if worker_alive:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    self._start_worker(
+                        sub_id,
+                        after,
+                        gap=gap,
+                        max_age=max_age,
+                        replay_head=replay_head,
+                        replay_time=replay_time,
+                    )
         return {
             "id": sub_id,
             "refreshBefore": utc_timestamp(expires),
