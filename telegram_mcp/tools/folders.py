@@ -277,11 +277,12 @@ def _validate_folder_patch(folder_id, patch):
             raise _FolderValidationError(
                 "Error: peer lists require unique, nonzero marked integer chat IDs."
             )
+    if "title_entities" in patch and not isinstance(patch["title_entities"], list):
+        raise _FolderValidationError("Error: title_entities must be a list.")
 
 
 def _title_entities(data, text):
-    if not isinstance(data, list):
-        raise _FolderValidationError("Error: title_entities must be a list.")
+    """Build entities from a validated list and check their offsets against the title."""
     result = []
     units = len(text.encode("utf-16-le")) // 2
     for item in data:
@@ -406,10 +407,6 @@ async def update_folder(
     """
     try:
         _validate_folder_patch(folder_id, patch)
-        if "title_entities" in patch:
-            # Validate structure before any peer lookup. Text bounds checked below.
-            if not isinstance(patch["title_entities"], list):
-                raise _FolderValidationError("Error: title_entities must be a list.")
         if is_chat_allowlist_enabled():
             return "Error: complete folder updates are unavailable with a chat allowlist."
         cl = get_client(account)
