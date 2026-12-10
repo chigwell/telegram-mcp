@@ -64,17 +64,24 @@ async def fetch_user_photo_page(client, user, limit: int, *, offset: int = 0):
     )
 
 
+def _avatar_reference(
+    photo: Any, current_photo_id: Optional[int], *, date_source: Any
+) -> PhotoReference:
+    """Describe an avatar using the timestamp from its history entry."""
+    identifier = photo.id
+    return PhotoReference(
+        identifier=identifier,
+        photo=photo,
+        is_current=identifier == current_photo_id,
+        taken_at=getattr(date_source, "date", None),
+    )
+
+
 async def _list_user_avatar_references(client, entity, limit: int) -> List[PhotoReference]:
     retrieved = await fetch_user_photo_page(client, entity, limit)
     current_photo_id = _current_photo_id(entity)
     return [
-        PhotoReference(
-            identifier=photo.id,
-            photo=photo,
-            is_current=photo.id == current_photo_id,
-            taken_at=getattr(photo, "date", None),
-        )
-        for photo in retrieved.photos
+        _avatar_reference(photo, current_photo_id, date_source=photo) for photo in retrieved.photos
     ]
 
 
@@ -89,14 +96,7 @@ async def _list_chat_avatar_references(client, entity, limit: int) -> List[Photo
         changed_photo = getattr(getattr(message, "action", None), "photo", None)
         if changed_photo is None:
             continue
-        references.append(
-            PhotoReference(
-                identifier=changed_photo.id,
-                photo=changed_photo,
-                is_current=changed_photo.id == current_photo_id,
-                taken_at=getattr(message, "date", None),
-            )
-        )
+        references.append(_avatar_reference(changed_photo, current_photo_id, date_source=message))
     return references
 
 
