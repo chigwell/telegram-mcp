@@ -1,5 +1,6 @@
 """Profile MCP tools."""
 
+from telegram_mcp.photo_source import fetch_user_photo_page
 from telegram_mcp.runtime import *
 
 
@@ -86,11 +87,7 @@ async def _find_own_profile_photo(cl, photo_id: Optional[int]):
     limit = 1 if photo_id is None else _PHOTO_PAGE_SIZE
     offset = 0
     while True:
-        page = await cl(
-            functions.photos.GetUserPhotosRequest(
-                user_id="me", offset=offset, max_id=0, limit=limit
-            )
-        )
+        page = await fetch_user_photo_page(cl, "me", limit, offset=offset)
         for photo in page.photos:
             if photo_id is None or photo.id == photo_id:
                 return photo
@@ -557,9 +554,7 @@ async def get_user_photos(
     try:
         cl = get_client(account)
         user = await resolve_entity(user_id, cl)
-        photos = await cl(
-            functions.photos.GetUserPhotosRequest(user_id=user, offset=0, max_id=0, limit=limit)
-        )
+        photos = await fetch_user_photo_page(cl, user, limit)
         return json.dumps([p.id for p in photos.photos], indent=2, ensure_ascii=False)
     except Exception as e:
         return log_and_format_error("get_user_photos", e, user_id=user_id, limit=limit)

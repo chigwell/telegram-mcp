@@ -1,15 +1,16 @@
 import io
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp.server.fastmcp import Image
 from PIL import Image as PillowImage
-from telethon.tl import types
+from telethon.tl import functions, types
 
 from telegram_mcp import contact_sheet, runtime
 from telegram_mcp.photo_source import PhotoReference
-from telegram_mcp.tools import media
+from telegram_mcp.tools import media, profile
 
 
 class _Entity:
@@ -63,6 +64,29 @@ async def test_list_photos_returns_text_only_and_exposes_openable_ids(patched_me
     assert indexed["count"] == 2
     assert [photo["id"] for photo in indexed["photos"]] == [200, 100]
     assert indexed["photos"][0]["is_current"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [[100, 200], []])
+async def test_user_photo_tools_read_the_same_avatar_page(monkeypatch, ids):
+    user = types.User(id=7)
+    client = AsyncMock(return_value=SimpleNamespace(photos=[SimpleNamespace(id=i) for i in ids]))
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    for module in (profile, media):
+        monkeypatch.setattr(module, "get_client", lambda account=None: client)
+        monkeypatch.setattr(module, "resolve_entity", AsyncMock(return_value=user))
+
+    legacy_ids = json.loads(await profile.get_user_photos(7, limit=2))
+    indexed = json.loads(await media.list_photos(7, limit=2))
+
+    assert legacy_ids == ids
+    assert [photo["id"] for photo in indexed["photos"]] == ids
+    requests = [call.args[0] for call in client.await_args_list]
+    assert len(requests) == 2
+    for request in requests:
+        assert isinstance(request, functions.photos.GetUserPhotosRequest)
+        assert request.user_id is user
+        assert (request.offset, request.max_id, request.limit) == (0, 0, 2)
 
 
 @pytest.mark.asyncio

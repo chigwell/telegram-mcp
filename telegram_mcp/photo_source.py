@@ -57,10 +57,15 @@ def _peer_supports_native_avatar_history(entity: Any) -> bool:
     return isinstance(entity, User)
 
 
-async def _list_user_avatar_references(client, entity, limit: int) -> List[PhotoReference]:
-    retrieved = await client(
-        functions.photos.GetUserPhotosRequest(user_id=entity, offset=0, max_id=0, limit=limit)
+async def fetch_user_photo_page(client, user, limit: int, *, offset: int = 0):
+    """Fetch one page of a user's avatars in Telegram's profile order."""
+    return await client(
+        functions.photos.GetUserPhotosRequest(user_id=user, offset=offset, max_id=0, limit=limit)
     )
+
+
+async def _list_user_avatar_references(client, entity, limit: int) -> List[PhotoReference]:
+    retrieved = await fetch_user_photo_page(client, entity, limit)
     current_photo_id = _current_photo_id(entity)
     return [
         PhotoReference(
