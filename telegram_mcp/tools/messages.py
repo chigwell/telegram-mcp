@@ -372,13 +372,7 @@ async def collect_allowed_topics(messages, topics: Optional[frozenset], limit: i
 def topic_refusal(tool_name: str, chat_id, topics, subject: str) -> str:
     """Logged privacy refusal for a message or topic outside a chat's allowed topics."""
     err = topic_outside_message(chat_id, topics, subject)
-    return log_and_format_error(
-        tool_name,
-        ChatAccessDeniedError(err),
-        prefix=ErrorCategory.PRIVACY,
-        user_message=err,
-        chat_id=chat_id,
-    )
+    return privacy_refusal(tool_name, chat_id, err)
 
 
 def _effective_read_topics(tool_name, chat_id, topic_id, allowed_topics):
@@ -799,13 +793,7 @@ async def get_messages(
             chat_id, entity
         ):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "get_messages",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("get_messages", chat_id, err)
 
         offset = (page - 1) * page_size
         allowed_topics = get_allowed_topics(chat_id, entity)
@@ -1213,13 +1201,7 @@ async def send_message(
 
         if is_chat_allowlist_enabled() and not is_chat_allowed(chat_id, entity):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "send_message",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("send_message", chat_id, err)
 
         conflict = _plain_text_conflict(parse_mode, format_date, custom_emojis)
         if conflict:
@@ -2974,13 +2956,7 @@ async def send_typing(
 
         if is_chat_allowlist_enabled() and not is_chat_allowed(chat_id, entity):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "send_typing",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("send_typing", chat_id, err)
 
         peer = await resolve_input_entity(chat_id, cl)
         typing = functions.messages.SetTypingRequest(
@@ -4114,13 +4090,7 @@ async def create_poll(
 
         if is_chat_allowlist_enabled() and not is_chat_allowed(chat_id, entity):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "create_poll",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("create_poll", chat_id, err)
 
         # Create the poll using InputMediaPoll with SendMediaRequest
         from telethon.tl.types import InputMediaPoll, Poll, PollAnswer, TextWithEntities
