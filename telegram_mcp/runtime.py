@@ -2008,6 +2008,23 @@ def log_and_format_error(
     return f"An error occurred (code: {error_code})."
 
 
+def privacy_refusal(tool_name: str, chat_id, reason: Optional[str]) -> str:
+    """The user-facing refusal for a chat or topic the access policies exclude.
+
+    One place builds it: the caller's reason is shown as is (not a generic
+    error), the refusal is logged under the privacy category, and the chat is
+    named as context. Read and write tools pass the same reason that
+    check_chat_access or topic_outside_message already produced.
+    """
+    return log_and_format_error(
+        tool_name,
+        ChatAccessDeniedError(reason),
+        prefix=ErrorCategory.PRIVACY,
+        user_message=reason,
+        chat_id=chat_id,
+    )
+
+
 def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False):
     """
     Decorator to validate chat_id and user_id parameters, including lists of IDs.

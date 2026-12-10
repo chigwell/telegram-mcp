@@ -1034,13 +1034,7 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
             chat_id, entity
         ):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "get_chat",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("get_chat", chat_id, err)
 
         record = {"id": get_marked_id(entity)}
 
@@ -1324,13 +1318,7 @@ async def get_full_chat(chat_id: Union[int, str], account: Optional[str] = None)
             chat_id, entity
         ):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "get_full_chat",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("get_full_chat", chat_id, err)
 
         # Basic ("legacy") groups are not channels: GetFullChannelRequest cannot
         # cast an InputPeerChat and raises TypeError. They are served by

@@ -622,13 +622,7 @@ async def wait_for_events(
                 entity = await resolve_entity(resolved, get_client(account))
             if not is_chat_allowed(resolved, entity):
                 err = check_chat_access(chat_id, entity)
-                return log_and_format_error(
-                    "wait_for_events",
-                    ChatAccessDeniedError(err),
-                    prefix=ErrorCategory.PRIVACY,
-                    user_message=err,
-                    chat_id=chat_id,
-                )
+                return privacy_refusal("wait_for_events", chat_id, err)
         limit = max(1, min(int(limit), _EVENT_BATCH_MAX))
         timeout = max(0.0, min(float(timeout), _event_wait_ceiling()))
         after_seq = int(after_seq)
@@ -716,13 +710,7 @@ async def get_messages_after(
             chat_id, entity
         ):
             err = check_chat_access(chat_id, entity)
-            return log_and_format_error(
-                "get_messages_after",
-                ChatAccessDeniedError(err),
-                prefix=ErrorCategory.PRIVACY,
-                user_message=err,
-                chat_id=chat_id,
-            )
+            return privacy_refusal("get_messages_after", chat_id, err)
         limit = max(1, min(int(limit), _HISTORY_BATCH_MAX))
         history = await _fetch_history_result(cl, chat_id, after_id, limit, entity)
         fetched, records, topics = (
