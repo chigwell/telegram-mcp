@@ -453,6 +453,13 @@ async def update_folder(
         return log_and_format_error("update_folder", e, ErrorCategory.FOLDER, folder_id=folder_id)
 
 
+def _iter_custom_folders(filters):
+    """Yield private and shared folders in Telegram's order, skipping system filters."""
+    for folder in filters:
+        if isinstance(folder, (DialogFilter, DialogFilterChatlist)):
+            yield folder
+
+
 @mcp.tool(annotations=ToolAnnotations(title="List Folders", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def list_folders(account: Optional[str] = None) -> str:
@@ -466,10 +473,7 @@ async def list_folders(account: Optional[str] = None) -> str:
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
         folders = []
-        for folder in result.filters:
-            if not isinstance(folder, (DialogFilter, DialogFilterChatlist)):
-                continue
-
+        for folder in _iter_custom_folders(result.filters):
             folder_data = _folder_display_fields(folder)
             private = isinstance(folder, DialogFilter)
             if private:
@@ -514,12 +518,7 @@ def _hidden_unknown_peer(peer) -> bool:
 
 def _find_folder(filters, folder_id):
     return next(
-        (
-            folder
-            for folder in filters
-            if isinstance(folder, (DialogFilter, DialogFilterChatlist)) and folder.id == folder_id
-        ),
-        None,
+        (folder for folder in _iter_custom_folders(filters) if folder.id == folder_id), None
     )
 
 
@@ -633,10 +632,9 @@ async def create_folder(
 
         existing_ids = set()
         folder_count = 0
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)):
-                existing_ids.add(f.id)
-                folder_count += 1
+        for folder in _iter_custom_folders(result.filters):
+            existing_ids.add(folder.id)
+            folder_count += 1
 
         configured_limit = await _configured_folder_limit(cl)
         if configured_limit is not None:
@@ -949,10 +947,7 @@ async def reorder_folders(folder_ids: List[int], account: Optional[str] = None) 
         # Get existing folders to validate
         result = await cl(functions.messages.GetDialogFiltersRequest())
 
-        existing_ids = set()
-        for f in result.filters:
-            if isinstance(f, (DialogFilter, DialogFilterChatlist)):
-                existing_ids.add(f.id)
+        existing_ids = {folder.id for folder in _iter_custom_folders(result.filters)}
 
         # Validate all provided IDs exist
         for fid in folder_ids:
