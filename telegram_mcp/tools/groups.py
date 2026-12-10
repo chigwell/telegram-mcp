@@ -1562,6 +1562,23 @@ async def get_banned_users(chat_id: Union[int, str], account: Optional[str] = No
         return log_and_format_error("get_banned_users", e, chat_id=chat_id)
 
 
+async def _export_invite_link(cl, entity) -> str:
+    """Try both export methods and let the caller handle the final failure."""
+    try:
+        result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
+        return result.link
+    except AttributeError:
+        logger.warning("ExportChatInviteRequest not available, using alternative method")
+    except Exception:
+        logger.warning("ExportChatInviteRequest failed; trying alternative method")
+
+    try:
+        return await cl.export_chat_invite_link(entity)
+    except Exception:
+        logger.warning("export_chat_invite_link failed; trying final method")
+        raise
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Get Invite Link", openWorldHint=True, readOnlyHint=False)
 )
@@ -1575,27 +1592,12 @@ async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = Non
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
 
-        # Try using ExportChatInviteRequest first
         try:
-            from telethon.tl import functions
-
-            result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
-            return result.link
-        except AttributeError:
-            # If the function doesn't exist in the current Telethon version
-            logger.warning("ExportChatInviteRequest not available, using alternative method")
+            return await _export_invite_link(cl, entity)
         except Exception:
-            # If that fails, log and try alternative approach
-            logger.warning("ExportChatInviteRequest failed; trying alternative method")
+            # The last resort is specific to this tool.
+            pass
 
-        # Alternative approach using cl.export_chat_invite_link
-        try:
-            invite_link = await cl.export_chat_invite_link(entity)
-            return invite_link
-        except Exception:
-            logger.warning("export_chat_invite_link failed; trying final method")
-
-        # Last resort: Try directly fetching chat info
         try:
             if isinstance(entity, (Chat, Channel)):
                 full_chat = await cl(functions.messages.GetFullChatRequest(chat_id=entity.id))
@@ -1687,27 +1689,7 @@ async def export_chat_invite(chat_id: Union[int, str], account: Optional[str] = 
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
 
-        # Try using ExportChatInviteRequest first
-        try:
-            from telethon.tl import functions
-
-            result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
-            return result.link
-        except AttributeError:
-            # If the function doesn't exist in the current Telethon version
-            logger.warning("ExportChatInviteRequest not available, using alternative method")
-        except Exception:
-            # If that fails, log and try alternative approach
-            logger.warning("ExportChatInviteRequest failed; trying alternative method")
-
-        # Alternative approach using cl.export_chat_invite_link
-        try:
-            invite_link = await cl.export_chat_invite_link(entity)
-            return invite_link
-        except Exception as e2:
-            logger.warning("export_chat_invite_link failed; trying final method")
-            return log_and_format_error("export_chat_invite", e2, chat_id=chat_id)
-
+        return await _export_invite_link(cl, entity)
     except Exception as e:
         return log_and_format_error("export_chat_invite", e, chat_id=chat_id)
 
