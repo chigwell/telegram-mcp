@@ -478,6 +478,15 @@ async def upgrade_group_to_supergroup(
         return log_and_format_error("upgrade_group_to_supergroup", e, chat_id=chat_id)
 
 
+def _chat_edit_request(entity, *, channel_request, group_request, **fields):
+    """Use the resolved channel or the positive ID of a basic group."""
+    if isinstance(entity, Channel):
+        return channel_request(channel=entity, **fields)
+    if isinstance(entity, Chat):
+        return group_request(chat_id=entity.id, **fields)
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Edit Chat Title", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -498,26 +507,27 @@ async def edit_chat_title(
     try:
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
-        if isinstance(entity, Channel):
-            await cl(functions.channels.EditTitleRequest(channel=entity, title=title))
-        elif isinstance(entity, Chat):
-            # messages.* requests take the positive Chat.id; the raw argument may be a
-            # negative Bot-API-style id or a username, which Telegram rejects.
-            await cl(functions.messages.EditChatTitleRequest(chat_id=entity.id, title=title))
-        else:
+        request = _chat_edit_request(
+            entity,
+            channel_request=functions.channels.EditTitleRequest,
+            group_request=functions.messages.EditChatTitleRequest,
+            title=title,
+        )
+        if request is None:
             return f"Cannot edit title for this entity type ({type(entity)})."
+        await cl(request)
         return f"Chat {chat_id} title updated to '{sanitize_name(title)}'."
     except Exception as e:
         return log_and_format_error("edit_chat_title", e, chat_id=chat_id, title=title)
 
 
 def _chat_photo_request(entity, photo):
-    """Use the resolved channel or the positive ID of a basic group."""
-    if isinstance(entity, Channel):
-        return functions.channels.EditPhotoRequest(channel=entity, photo=photo)
-    if isinstance(entity, Chat):
-        return functions.messages.EditChatPhotoRequest(chat_id=entity.id, photo=photo)
-    return None
+    return _chat_edit_request(
+        entity,
+        channel_request=functions.channels.EditPhotoRequest,
+        group_request=functions.messages.EditChatPhotoRequest,
+        photo=photo,
+    )
 
 
 @mcp.tool(
