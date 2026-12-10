@@ -173,6 +173,63 @@ async def test_folder_titles_preserve_raw_snapshot_and_sanitize_display(client, 
     assert detail["title"] == "Work Chat"
 
 
+@pytest.mark.asyncio
+async def test_list_folders_keeps_private_and_shared_fields_and_counts(client):
+    private = private_folder(
+        title="Work\nChat",
+        include_peers=[types.InputPeerUser(1, 101), types.InputPeerUser(2, 202)],
+        pinned_peers=[],
+    )
+    shared = types.DialogFilterChatlist(
+        id=3,
+        title=types.TextWithEntities("Shared\nChat", []),
+        include_peers=[types.InputPeerUser(1, 101)],
+        pinned_peers=[types.InputPeerUser(1, 101)],
+    )
+    client.filters = [types.DialogFilterDefault(), shared, private]
+
+    result = parsed(await folders.list_folders())
+
+    assert result == {
+        "folders": [
+            {
+                "id": 3,
+                "title": "Shared Chat",
+                "emoticon": None,
+                "type": "shared",
+                "included_peers_count": 1,
+                "pinned_peers_count": 1,
+            },
+            {
+                "id": 2,
+                "title": "Work Chat",
+                "emoticon": "📁",
+                "contacts": True,
+                "non_contacts": False,
+                "groups": True,
+                "broadcasts": False,
+                "bots": True,
+                "exclude_muted": True,
+                "exclude_read": True,
+                "exclude_archived": True,
+                "included_peers_count": 2,
+                "excluded_peers_count": 1,
+                "pinned_peers_count": 0,
+            },
+        ],
+        "count": 2,
+    }
+    assert client.requests == [functions.messages.GetDialogFiltersRequest()]
+
+
+@pytest.mark.asyncio
+async def test_list_folders_with_only_system_filter_reports_empty(client):
+    client.filters = [types.DialogFilterDefault()]
+
+    assert await folders.list_folders() == "No folders found. Create one with create_folder tool."
+    assert client.requests == [functions.messages.GetDialogFiltersRequest()]
+
+
 def test_find_folder_accepts_private_and_shared_filters_in_order():
     private = private_folder()
     shared = types.DialogFilterChatlist(2, types.TextWithEntities("Shared", []), [], [])
