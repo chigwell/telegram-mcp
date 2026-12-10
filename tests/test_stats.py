@@ -512,7 +512,12 @@ async def test_borrowed_sender_is_returned_when_the_request_fails(use_client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", [GraphExpiredReloadError(request=None), ConnectionError("dropped")]
+    "failure",
+    [
+        GraphExpiredReloadError(request=None),
+        ConnectionError("dropped"),
+        ChatAdminRequiredError(request=None),
+    ],
 )
 async def test_graph_that_fails_to_load_fails_only_that_graph(use_client, failure):
     use_client(FakeStatsClient(broadcast_stats(), async_graphs={"mute-token": failure}))
@@ -555,11 +560,13 @@ async def test_channel_stats_without_stats_access_sends_no_stats_request(use_cli
 
 @pytest.mark.asyncio
 async def test_channel_stats_admin_required(use_client):
-    use_client(FakeStatsClient(ChatAdminRequiredError(request=None)))
+    client = use_client(FakeStatsClient(ChatAdminRequiredError(request=None), stats_dc=4))
 
-    result = await _get_channel_stats(chat_id=CHANNEL_ID)
+    result = await get_channel_stats(chat_id=CHANNEL_ID)
 
     assert result.startswith("Error: this account cannot view statistics")
+    assert client.stats_requests() == ["GetBroadcastStatsRequest"]
+    assert client.returned == 1
 
 
 @pytest.mark.asyncio
@@ -629,11 +636,13 @@ async def test_message_stats_rejects_a_supergroup(use_client):
 
 @pytest.mark.asyncio
 async def test_message_stats_without_stats_access(use_client):
-    use_client(FakeStatsClient(ChatAdminRequiredError(request=None)))
+    client = use_client(FakeStatsClient(ChatAdminRequiredError(request=None), stats_dc=4))
 
-    result = await _get_message_stats(chat_id=CHANNEL_ID, message_id=42)
+    result = await get_message_stats(chat_id=CHANNEL_ID, message_id=42)
 
     assert result.startswith("Error: this account cannot view statistics")
+    assert client.stats_requests() == ["GetMessageStatsRequest"]
+    assert client.returned == 1
 
 
 @pytest.mark.asyncio
