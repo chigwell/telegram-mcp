@@ -313,3 +313,49 @@ async def test_forward_to_blocked_destination_is_allowed(monkeypatch):
     monkeypatch.setattr(messages, "resolve_entity", resolve)
     await messages.forward_messages(from_chat_id=42, to_chat_id=43, message_ids=[1])
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("blocked", "expected", "resolved"),
+    [("@hidden,3", [2], [1, 2, 3]), ("1,3", [2], [])],
+)
+async def test_contact_aliases_and_ids_share_visibility_policy(
+    monkeypatch, blocked, expected, resolved
+):
+    from telethon.tl import functions
+    from telegram_mcp.tools import contacts
+
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", blocked)
+    calls = []
+
+    async def client(request):
+        if isinstance(request, functions.contacts.SearchRequest):
+            return SimpleNamespace(users=[])
+        assert isinstance(request, functions.contacts.GetContactIDsRequest)
+        return [1, 2, 3]
+
+    async def connected(cl):
+        pass
+
+    async def resolve(identifier, cl):
+        calls.append(identifier)
+        if identifier == 3:
+            raise ValueError("unavailable")
+        return User(id=identifier, username="hidden" if identifier == 1 else "visible")
+
+    monkeypatch.setattr(contacts, "get_client", lambda account=None: client)
+    monkeypatch.setattr(contacts, "ensure_connected", connected)
+    monkeypatch.setattr(contacts, "resolve_entity", resolve)
+    monkeypatch.setattr(
+        contacts,
+        "match_aliases",
+        lambda query: [(str(i), {"id": i, "name": str(i)}) for i in (1, 2, 3)],
+    )
+
+    aliases = json.loads(await contacts.search_contacts("x"))["results"]
+    assert [record["id"] for record in aliases] == expected
+    assert calls == resolved
+    calls.clear()
+    assert await contacts.get_contact_ids() == "Contact IDs: " + ", ".join(map(str, expected))
+    assert calls == resolved
