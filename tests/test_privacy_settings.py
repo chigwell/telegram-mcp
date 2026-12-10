@@ -88,6 +88,32 @@ async def test_existing_exceptions_are_kept_and_a_user_moves_between_lists(monke
 
 
 @pytest.mark.asyncio
+async def test_disallow_takes_precedence_when_both_lists_name_the_same_user(monkeypatch):
+    client = install(
+        monkeypatch,
+        [
+            types.PrivacyValueAllowUsers(users=[MOM.id]),
+            types.PrivacyValueAllowContacts(),
+        ],
+    )
+
+    result = await profile.set_privacy_settings(
+        key="status", allow_users=[IVAN.id], disallow_users=["@ivan_k"]
+    )
+
+    assert result == "Privacy settings for status updated successfully."
+    assert client.request_types == [
+        functions.account.GetPrivacyRequest,
+        functions.account.SetPrivacyRequest,
+    ]
+    assert client.sent[0].rules == [
+        types.InputPrivacyValueAllowUsers(users=[MOM_INPUT]),
+        types.InputPrivacyValueDisallowUsers(users=[IVAN_INPUT]),
+        types.InputPrivacyValueAllowContacts(),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_unknown_user_changes_nothing(monkeypatch):
     client = install(monkeypatch, [types.PrivacyValueDisallowAll()])
 
