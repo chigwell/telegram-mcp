@@ -13,12 +13,14 @@ from telethon import functions, types
 
 from sanitize import sanitize_name
 from telegram_mcp.runtime import (
+    check_chat_access,
     ensure_connected,
     get_client,
     get_marked_id,
     is_chat_allowlist_enabled,
     is_chat_blocklist_enabled,
     is_chat_allowed,
+    privacy_refusal,
     json_serializer,
     log_and_format_error,
     mcp,
@@ -196,6 +198,14 @@ async def get_community_chats(
                 "get_community_chats",
                 ValueError(f"Community not found among joined communities: {community!r}"),
             )
+
+        # The selected community must pass the privacy filters before any of its
+        # metadata is returned or its chats are fetched, so a restricted community
+        # is refused exactly like a chat would be.
+        marked_community_id = get_marked_id(target)
+        access_error = check_chat_access(marked_community_id, target)
+        if access_error:
+            return privacy_refusal("get_community_chats", marked_community_id, access_error)
 
         me = await cl.get_me()
         participant = await cl(

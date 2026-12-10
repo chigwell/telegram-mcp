@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from telethon import functions, types
 
+from telegram_mcp import runtime
 from telegram_mcp.tools import communities
 
 
@@ -52,6 +53,7 @@ class FakeClient:
     def __init__(self, joined, participant):
         self.joined = joined
         self.participant = participant
+        self.participant_calls = 0
 
     async def get_me(self):
         return SimpleNamespace(id=99)
@@ -60,6 +62,7 @@ class FakeClient:
         if isinstance(request, functions.communities.GetJoinedCommunitiesRequest):
             return SimpleNamespace(chats=self.joined)
         if isinstance(request, functions.communities.GetParticipantJoinedChatsRequest):
+            self.participant_calls += 1
             return self.participant
         raise AssertionError(f"unexpected request {request!r}")
 
@@ -132,6 +135,27 @@ async def test_get_community_chats_reports_unknown_community(client):
     result = await communities.get_community_chats("Нет такого сообщества", account="default")
     # Errors are redacted to stable codes, e.g. CHAT-ERR-225.
     assert result.startswith("An error occurred (code: CHAT-ERR-")
+
+
+@pytest.mark.asyncio
+async def test_get_community_chats_respects_privacy_filters(client, monkeypatch):
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+
+    # The community is not in the allowlist: refuse before any chat is fetched.
+    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", {9999})
+    refused = await communities.get_community_chats(1095183913239, account="default")
+    assert "restricted by privacy policy" in refused
+    assert "TELEGRAM_ALLOWED_CHAT_IDS" in refused
+    assert client.participant_calls == 0
+
+    # With the community allowed, the chats are fetched; member chats outside the
+    # allowlist are still skipped one by one.
+    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", {1095183913239, -1004400960484})
+    result = parsed(await communities.get_community_chats(1095183913239, account="default"))
+    assert result["title"] == "Нейросельди и все-все-все"
+    assert result["privacy_skipped"] == 1
+    assert [chat["id"] for chat in result["chats"]] == [-1004400960484]
+    assert client.participant_calls == 1
 
 
 def test_find_community_matches_bare_marked_and_title():
