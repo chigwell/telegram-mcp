@@ -337,14 +337,34 @@ async def test_unknown_graph_is_refused_before_any_request(use_client):
 
 @pytest.mark.asyncio
 async def test_requested_graph_telegram_did_not_send(use_client):
-    result_stats = broadcast_stats()
+    result_stats = megagroup_stats()
     result_stats.languages_graph = None
-    use_client(FakeStatsClient(result_stats))
+    client = use_client(FakeStatsClient(result_stats), entity=SUPERGROUP)
 
-    result = json.loads(await _get_channel_stats(chat_id=CHANNEL_ID, graphs=["languages"]))
+    _, rejected = await mcp.call_tool(
+        "get_channel_stats", {"chat_id": SUPERGROUP.id, "graphs": ["unknown"]}
+    )
+    assert rejected["result"] == (
+        "Error: no graph(s) unknown for supergroups. Available: growth, members, "
+        "new_members_by_source, languages, messages, actions, top_hours, weekdays."
+    )
+    assert client.home_requests == []
 
+    _, accepted = await mcp.call_tool(
+        "get_channel_stats", {"chat_id": SUPERGROUP.id, "graphs": ["languages"]}
+    )
+    result = json.loads(accepted["result"])
     assert result["graphs"]["languages"] == {"error": "Telegram did not return this graph."}
-    assert "languages" not in result["available_graphs"]
+    assert result["available_graphs"] == [
+        "growth",
+        "members",
+        "new_members_by_source",
+        "messages",
+        "actions",
+        "top_hours",
+        "weekdays",
+    ]
+    assert client.stats_requests() == ["GetMegagroupStatsRequest"]
 
 
 # ---------------------------------------------------------------------------
