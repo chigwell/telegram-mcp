@@ -1421,6 +1421,19 @@ async def unmute_chat(chat_id: Union[int, str], account: Optional[str] = None) -
     return await _set_chat_muted(chat_id, account, False)
 
 
+async def _move_chat_to_peer_folder(
+    chat_id: Union[int, str], account: Optional[str], *, folder_id: int
+) -> None:
+    cl = get_client(account)
+    entity = await resolve_entity(chat_id, cl)
+    peer = utils.get_input_peer(entity)
+    await cl(
+        functions.folders.EditPeerFoldersRequest(
+            folder_peers=[types.InputFolderPeer(peer=peer, folder_id=folder_id)]
+        )
+    )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Archive Chat", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1433,14 +1446,7 @@ async def archive_chat(chat_id: Union[int, str], account: Optional[str] = None) 
     Archive a chat.
     """
     try:
-        cl = get_client(account)
-        entity = await resolve_entity(chat_id, cl)
-        peer = utils.get_input_peer(entity)
-        await cl(
-            functions.folders.EditPeerFoldersRequest(
-                folder_peers=[types.InputFolderPeer(peer=peer, folder_id=1)]
-            )
-        )
+        await _move_chat_to_peer_folder(chat_id, account, folder_id=1)
         return f"Chat {chat_id} archived."
     except Exception as e:
         return log_and_format_error("archive_chat", e, chat_id=chat_id)
@@ -1458,14 +1464,7 @@ async def unarchive_chat(chat_id: Union[int, str], account: Optional[str] = None
     Unarchive a chat.
     """
     try:
-        cl = get_client(account)
-        entity = await resolve_entity(chat_id, cl)
-        peer = utils.get_input_peer(entity)
-        await cl(
-            functions.folders.EditPeerFoldersRequest(
-                folder_peers=[types.InputFolderPeer(peer=peer, folder_id=0)]
-            )
-        )
+        await _move_chat_to_peer_folder(chat_id, account, folder_id=0)
         return f"Chat {chat_id} unarchived."
     except Exception as e:
         return log_and_format_error("unarchive_chat", e, chat_id=chat_id)
