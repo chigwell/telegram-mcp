@@ -1,3 +1,10 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
+
+import pytest
+from telethon.tl.functions.users import GetFullUserRequest
+
 from telegram_mcp.tools import profile
 
 
@@ -104,3 +111,44 @@ def test_birthday_format_including_hidden_year_and_missing_parts():
     assert profile._birthday_string(_FullUser(birthday=_FullUser(day=5, month=2))) == "--02-05"
     assert profile._birthday_string(_FullUser(birthday=_FullUser(day=5))) is None
     assert profile._birthday_string(_FullUser(birthday=_FullUser(day=0, month=2))) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel_id", "username", "lookup_error", "expected"),
+    [
+        (None, None, None, None),
+        (42, "example_channel", None, "https://t.me/example_channel"),
+        (42, None, None, "42"),
+        (42, None, ValueError("channel unavailable"), "42"),
+    ],
+)
+async def test_get_full_user_personal_channel(
+    monkeypatch, channel_id, username, lookup_error, expected
+):
+    user = _User(id=7)
+    client = AsyncMock(
+        return_value=SimpleNamespace(
+            users=[user], full_user=_FullUser(about="Example", personal_channel_id=channel_id)
+        )
+    )
+    client.get_entity.return_value = SimpleNamespace(username=username)
+    client.get_entity.side_effect = lookup_error
+    monkeypatch.setattr(profile, "get_client", lambda account: client)
+    monkeypatch.setattr(profile, "ensure_connected", AsyncMock())
+    monkeypatch.setattr(profile, "resolve_entity", AsyncMock(return_value=user))
+
+    _, response = await profile.mcp.call_tool(
+        "get_full_user", {"username": 7, "account": "default"}
+    )
+
+    result = json.loads(response["result"])
+    assert result["personal_channel"] == expected
+    assert result["bio"] == "Example"
+    request = client.await_args.args[0]
+    assert isinstance(request, GetFullUserRequest)
+    assert request.id is user
+    expected_calls = [call(request)]
+    if channel_id is not None:
+        expected_calls.append(call.get_entity(channel_id))
+    assert client.mock_calls == expected_calls
