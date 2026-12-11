@@ -23,6 +23,7 @@ import anyio
 from telegram_mcp.event_source import (
     EVENT_NAME,
     EventError,
+    capture_replay_window,
     earliest_replay_position,
     event_allowed,
     message_event,
@@ -219,18 +220,12 @@ class MessageSubscriptions:
             self.store_lock.release()
             self.store_lock = None
 
-    def _start_worker(
-        self, sub_id, after, *, gap=False, max_age=None, replay_head=None, replay_time=None
-    ):
-        from telegram_mcp.tools import events
-
+    def _start_worker(self, sub_id, after, *, gap=False, replay_window=None):
         self.readers[sub_id] = {
             "after": after,
             "pending": {},
             "gap": gap,
-            "max_age": max_age,
-            "replay_head": events._event_seq if replay_head is None else replay_head,
-            "replay_time": time.time() if replay_time is None else replay_time,
+            "replay_window": capture_replay_window() if replay_window is None else replay_window,
         }
         self.tasks[sub_id] = asyncio.create_task(self._worker(sub_id))
 
@@ -277,13 +272,10 @@ class MessageSubscriptions:
     async def subscribe(self, params, principal):
         sub_id, arguments, delivery = await self.identity(params, True, principal)
         secret_key(delivery.get("secret"))
-        after, gap = position(params.get("cursor"))
+        resume_cursor = params.get("cursor")
+        after, gap = position(resume_cursor)
         max_age = replay_options(params)
-        if params.get("cursor") is None:
-            max_age = None
-        from telegram_mcp.tools import events
-
-        replay_head, replay_time = events._event_seq, time.time()
+        replay_window = capture_replay_window(resume_cursor, max_age)
         ttl = params.get("ttlMs", DEFAULT_TTL_MS)
         if ttl is None:
             ttl = MAX_TTL_MS  # Grant a finite lifetime; the client can refresh it.
@@ -296,9 +288,7 @@ class MessageSubscriptions:
             active = old if not expired else None
             bound = dict(active["arguments"]) if active else await normalize_arguments(arguments)
             require_scope(bound)
-            after, clipped = replay_start(
-                bound, after, max_age=max_age, replay_head=replay_head, replay_time=replay_time
-            )
+            after, clipped = replay_start(bound, after, **replay_window)
             gap = gap or clipped
             if (
                 active is None
@@ -337,14 +327,7 @@ class MessageSubscriptions:
                     if worker_alive:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
-                    self._start_worker(
-                        sub_id,
-                        after,
-                        gap=gap,
-                        max_age=max_age,
-                        replay_head=replay_head,
-                        replay_time=replay_time,
-                    )
+                    self._start_worker(sub_id, after, gap=gap, replay_window=replay_window)
         return {
             "id": sub_id,
             "refreshBefore": utc_timestamp(expires),
@@ -495,12 +478,7 @@ class MessageSubscriptions:
             require_scope(row["arguments"])
             signal = events._current_event_signal()
             records, after, gap, more = read_page(
-                row["arguments"],
-                reader["after"],
-                4,
-                max_age=reader["max_age"],
-                replay_head=reader["replay_head"],
-                replay_time=reader["replay_time"],
+                row["arguments"], reader["after"], 4, **reader["replay_window"]
             )
             if gap or reader["gap"]:
                 reader["gap"] = False

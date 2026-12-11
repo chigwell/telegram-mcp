@@ -14,6 +14,7 @@ from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from pydantic import ConfigDict, Field, model_serializer
 
 from telegram_mcp.event_source import (
+    capture_replay_window,
     cursor,
     earliest_replay_position,
     position,
@@ -258,11 +259,9 @@ class EventProtocol:
 
         args, max_age = await _stream_arguments(params)
         context = self.server._mcp_server.request_context
-        after_seq, gap = position(params.get("cursor"))
-        replay_head = events._event_seq
-        if params.get("cursor") is None:
-            max_age = None
-        replay_time = time.time()
+        resume_cursor = params.get("cursor")
+        after_seq, gap = position(resume_cursor)
+        replay_window = capture_replay_window(resume_cursor, max_age)
         heartbeat_ms = max(1, int(self.heartbeat_seconds * 1000))
         heartbeat_ms = min(heartbeat_ms, max(1000, params.get("heartbeatMs", heartbeat_ms)))
         heartbeat_seconds = heartbeat_ms / 1000
@@ -279,9 +278,7 @@ class EventProtocol:
             )
 
         require_scope(args)
-        after_seq, clipped = replay_start(
-            args, after_seq, max_age=max_age, replay_head=replay_head, replay_time=replay_time
-        )
+        after_seq, clipped = replay_start(args, after_seq, **replay_window)
         gap = gap or clipped
         await active(gap)
         heartbeat_at = time.monotonic() + heartbeat_seconds
@@ -293,9 +290,7 @@ class EventProtocol:
             except EventError as exc:
                 error = {"code": exc.code, "message": str(exc)}
                 break
-            records, scanned, gap, more = read_page(
-                args, after_seq, max_age=max_age, replay_head=replay_head, replay_time=replay_time
-            )
+            records, scanned, gap, more = read_page(args, after_seq, **replay_window)
             if gap:
                 await active(True, earliest_replay_position(records, scanned))
             for record in records:
