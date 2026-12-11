@@ -210,7 +210,18 @@ async def test_chats_outside_allowlist_are_hidden(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("link", ["", "   ", "https://t.me/addlist/", "bad slug!", "tg://addlist"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        "",
+        "   ",
+        "https://t.me/addlist/",
+        "bad slug!",
+        "tg://addlist",
+        "https://t.me/addlist/AbC+123",
+        "tg://addlist?slug=AbC%2B123",
+    ],
+)
 async def test_malformed_link_is_rejected_without_a_request(monkeypatch, link):
     client = FakeClient(result=_invite())
     _patch(monkeypatch, client)
