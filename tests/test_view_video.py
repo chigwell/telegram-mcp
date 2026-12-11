@@ -482,6 +482,44 @@ async def test_output_cap_kills_the_process():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "packets, duration",
+    [(b"12,3\nN/A,90\n10,N/A\n14\n", 5.0), (b"N/A,N/A\n", None)],
+    ids=["out-of-order", "no-usable-timestamps"],
+)
+async def test_view_video_uses_packet_duration(request, monkeypatch, packets, duration):
+    probe = video_tools.probe
+    tool = request.getfixturevalue("tool")
+    tool.msg = _video_msg(file=SimpleNamespace(ext=".webm", mime_type="video/webm", size=10))
+
+    async def _run(args, timeout, **kwargs):
+        if "json" in args:
+            return 0, b'{"streams":[{"codec_type":"video","width":640,"height":360}]}', b""
+        assert "packet=pts_time,duration_time" in args
+        return 0, packets, b""
+
+    monkeypatch.setattr(video_tools, "probe", probe)
+    monkeypatch.setattr(video_tools, "_run", _run)
+
+    blocks = await media.mcp.call_tool(
+        "view_video", {"chat_id": -100123, "message_id": 77, "transcribe": False}
+    )
+
+    assert tool.downloads == 1
+    if duration is None:
+        assert [block.text for block in blocks] == [
+            "Message 77: the video's length is unknown; pass end (seconds) to say how far to look."
+        ]
+        assert tool.calls == []
+    else:
+        assert blocks[0].text.splitlines()[0] == (
+            "Video 77: 0:05 long, 640x360. Looking at 0:00-0:05."
+        )
+        assert any(block.type == "image" for block in blocks)
+        assert ("scenes", 0.0, duration) in tool.calls
+
+
+@pytest.mark.asyncio
 async def test_view_video_refuses_unknown_length_and_huge_frames(tool, monkeypatch):
     tool.msg = _video_msg(file=SimpleNamespace(ext=".webm", mime_type="video/webm", size=10))
 
