@@ -961,7 +961,8 @@ async def reorder_folders(folder_ids: List[int], account: Optional[str] = None) 
 
 _CHATLIST_SLUG_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _CHATLIST_LINK_PATTERN = re.compile(
-    r"(?:(?:https?://)?(?:www\.)?(?:t|telegram)\.me/addlist/)?(?P<slug>[A-Za-z0-9_-]+)/?(?:[?#].*)?",
+    r"(?:(?:https?://)?(?:www\.)?(?:t|telegram)\.me/addlist/)?"
+    rf"(?P<slug>{_CHATLIST_SLUG_PATTERN.pattern})/?(?:[?#].*)?",
     re.IGNORECASE,
 )
 
