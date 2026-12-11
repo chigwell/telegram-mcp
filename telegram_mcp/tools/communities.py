@@ -30,6 +30,12 @@ from telegram_mcp.runtime import (
 COMMUNITY_BARE_ID_OFFSET = 1000000000000
 
 
+async def _load_joined_communities(cl):
+    await ensure_connected(cl)
+    result = await cl(functions.communities.GetJoinedCommunitiesRequest())
+    return getattr(result, "chats", None) or []
+
+
 def _community_record(entity) -> dict:
     """Build a sanitized summary record for a Community chat object."""
     photo = getattr(entity, "photo", None)
@@ -151,10 +157,7 @@ async def list_communities(account: Optional[str] = None) -> str:
     """
     try:
         cl = get_client(account)
-        await ensure_connected(cl)
-
-        result = await cl(functions.communities.GetJoinedCommunitiesRequest())
-        communities = getattr(result, "chats", None) or []
+        communities = await _load_joined_communities(cl)
 
         filters_active = is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
         items = []
@@ -202,10 +205,7 @@ async def get_community_chats(
     """
     try:
         cl = get_client(account)
-        await ensure_connected(cl)
-
-        result = await cl(functions.communities.GetJoinedCommunitiesRequest())
-        communities = getattr(result, "chats", None) or []
+        communities = await _load_joined_communities(cl)
         target, matched_by_id = _find_community(communities, community)
         if target is None:
             return log_and_format_error(

@@ -108,6 +108,20 @@ async def test_list_communities_marks_and_sanitizes(client):
 
 
 @pytest.mark.asyncio
+async def test_tools_handle_empty_joined_communities_response(client):
+    client.joined = None
+
+    _, listing = await communities.mcp.call_tool("list_communities", {"account": "default"})
+    _, lookup = await communities.mcp.call_tool(
+        "get_community_chats", {"community": 1095183913239, "account": "default"}
+    )
+
+    assert parsed(listing["result"]) == {"count": 0, "privacy_skipped": 0, "communities": []}
+    assert lookup["result"].startswith("An error occurred (code: CHAT-ERR-")
+    assert client.participant_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_lists_member_chats_without_umbrella(client):
     result = parsed(await communities.get_community_chats("Нейросельди", account="default"))
     assert result["title"] == "Нейросельди и все-все-все"
