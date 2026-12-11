@@ -1630,6 +1630,16 @@ async def _join_invited_chat(cl, invite_hash) -> str:
     return "Joined chat via invite hash."
 
 
+def _common_invite_error_message(error_text: str) -> Optional[str]:
+    if "expired" in error_text:
+        return "The invite hash has expired and is no longer valid."
+    if "invalid" in error_text:
+        return "The invite hash is invalid or malformed."
+    if "already" in error_text and "participant" in error_text:
+        return "You are already a member of this chat."
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Join Chat By Link", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1658,13 +1668,9 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
 
         return await _join_invited_chat(cl, hash_part)
     except Exception as e:
-        err_str = str(e).lower()
-        if "expired" in err_str:
-            return "The invite hash has expired and is no longer valid."
-        elif "invalid" in err_str:
-            return "The invite hash is invalid or malformed."
-        elif "already" in err_str and "participant" in err_str:
-            return "You are already a member of this chat."
+        message = _common_invite_error_message(str(e).lower())
+        if message:
+            return message
         return log_and_format_error("join_chat_by_link", e, link=link)
 
 
@@ -1713,18 +1719,14 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
             return await _join_invited_chat(cl, hash)
         except Exception as join_err:
             err_str = str(join_err).lower()
-            if "expired" in err_str:
-                return "The invite hash has expired and is no longer valid."
-            elif "invalid" in err_str:
-                return "The invite hash is invalid or malformed."
-            elif "already" in err_str and "participant" in err_str:
-                return "You are already a member of this chat."
-            elif "admin" in err_str:
+            message = _common_invite_error_message(err_str)
+            if message:
+                return message
+            if "admin" in err_str:
                 return "Cannot join this chat - requires admin approval."
-            elif "too much" in err_str or "too many" in err_str:
+            if "too much" in err_str or "too many" in err_str:
                 return "Cannot join this chat - it has reached maximum number of participants."
-            else:
-                raise  # Re-raise to be caught by the outer exception handler
+            raise
 
     except Exception as e:
         return log_and_format_error("import_chat_invite", e, hash=hash)
