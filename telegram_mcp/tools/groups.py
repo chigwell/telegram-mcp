@@ -145,18 +145,16 @@ async def invite_to_group(
 
                 missing = _missing_invitee_ids(result)
                 updates = getattr(getattr(result, "updates", None), "updates", None) or []
-                added = [
-                    user_id
-                    for update in updates
-                    for user_id in getattr(
-                        getattr(getattr(update, "message", None), "action", None), "users", []
-                    )
-                    if isinstance(update.message.action, types.MessageActionChatAddUser)
-                ]
+                added_count = 0
+                for update in updates:
+                    message = getattr(update, "message", None)
+                    action = getattr(message, "action", None)
+                    if isinstance(action, types.MessageActionChatAddUser):
+                        added_count += len(action.users)
                 # A supergroup posts "X added Y" for each real add and nothing for an
                 # existing member; a broadcast channel posts no service message at all.
-                if added or not updates:
-                    invited_count = len(added)
+                if added_count or not updates:
+                    invited_count = added_count
                 else:
                     invited_count = len(users_to_add) - len(missing)
                 already = len(users_to_add) - invited_count - len(missing)
