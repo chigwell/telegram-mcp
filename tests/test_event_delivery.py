@@ -89,9 +89,15 @@ async def test_poll_recovery_restart_overrun_and_age(monkeypatch):
     append(1, date=source.utc_timestamp(999))
     append(2, date=source.utc_timestamp(1))
     append(3, date=source.utc_timestamp(999))
-    result = await protocol.poll({**p, "cursor": start, "maxAgeMs": 2_000})
-    assert [e["data"]["message_id"] for e in result["events"]] == [1, 3]
-    assert result["truncated"]
+    replay = {**p, "maxAgeMs": 2_000, "maxEvents": 1}
+    first_page = await protocol.poll({**replay, "cursor": start})
+    assert [e["data"]["message_id"] for e in first_page["events"]] == [1]
+    assert first_page["truncated"] and first_page["hasMore"]
+    assert source.position(first_page["cursor"])[0] == 2
+
+    second_page = await protocol.poll({**replay, "cursor": first_page["cursor"]})
+    assert [e["data"]["message_id"] for e in second_page["events"]] == [3]
+    assert not second_page["truncated"] and not second_page["hasMore"]
 
 
 @pytest.mark.asyncio
