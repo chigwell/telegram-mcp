@@ -444,6 +444,7 @@ async def test_snapshot_resolves_self_to_stable_id(client):
 
 @pytest.mark.asyncio
 async def test_partial_patch_preserves_unspecified_fields_and_target_id(client):
+    client.filters[1].title.entities = [types.MessageEntityBold(offset=0, length=8)]
     before = client.filters[1].to_dict()
     result = parsed(await folders.update_folder(2, {"title": "New"}))
     assert [type(request) for request in client.requests] == [
@@ -463,6 +464,19 @@ async def test_partial_patch_preserves_unspecified_fields_and_target_id(client):
     before["title"] = types.TextWithEntities("New", []).to_dict()
     assert after == before
     assert client.updates[0].id == 2
+
+
+@pytest.mark.asyncio
+async def test_title_entities_patch_uses_existing_title_text(client):
+    client.filters[1].title = types.TextWithEntities(
+        "🙂", [types.MessageEntityBold(offset=0, length=2)]
+    )
+    entity = types.MessageEntityCustomEmoji(offset=0, length=2, document_id=123)
+
+    result = parsed(await folders.update_folder(2, {"title_entities": [entity.to_dict()]}))
+
+    assert result["changed"] is True
+    assert client.updates[0].filter.title == types.TextWithEntities("🙂", [entity])
 
 
 @pytest.mark.asyncio
