@@ -36,6 +36,10 @@ async def _load_joined_communities(cl):
     return getattr(result, "chats", None) or []
 
 
+def _has_chat_photo(photo) -> bool:
+    return photo is not None and not isinstance(photo, types.ChatPhotoEmpty)
+
+
 def _community_record(entity) -> dict:
     """Build a sanitized summary record for a Community chat object."""
     photo = getattr(entity, "photo", None)
@@ -46,7 +50,7 @@ def _community_record(entity) -> dict:
         "created": (
             getattr(entity, "date", None).isoformat() if getattr(entity, "date", None) else None
         ),
-        "has_photo": photo is not None and not isinstance(photo, types.ChatPhotoEmpty),
+        "has_photo": _has_chat_photo(photo),
         "collapsed_in_dialogs": bool(getattr(entity, "collapsed_in_dialogs", False)),
     }
 
@@ -71,7 +75,7 @@ def _community_chat_record(chat, bare_id: int, role: str) -> dict:
         "creator": bool(getattr(chat, "creator", False)),
         "linked_community_id": int(getattr(chat, "linked_community_id", 0) or 0) or None,
         "role_in_community": role,
-        "has_photo": photo is not None and not isinstance(photo, types.ChatPhotoEmpty),
+        "has_photo": _has_chat_photo(photo),
     }
 
 
