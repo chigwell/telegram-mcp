@@ -115,6 +115,37 @@ async def test_defaults_identity_persistence_rotation_and_unsubscribe(manager, r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "refresh", "unsubscribe"])
+async def test_failed_subscription_write_restores_state(manager, receiver, monkeypatch, operation):
+    p = params()
+    await manager.start()
+    try:
+        if operation != "create":
+            await manager.subscribe(p, "owner")
+        previous_rows = manager.store.rows.copy()
+        previous_tasks = manager.tasks.copy()
+
+        def fail_save():
+            raise OSError("write failed")
+
+        monkeypatch.setattr(manager.store, "save", fail_save)
+        with pytest.raises(OSError, match="write failed"):
+            if operation == "unsubscribe":
+                p["delivery"].pop("secret")
+                await manager.unsubscribe(p, "owner")
+            else:
+                p["delivery"]["secret"] = "whsec_" + base64.b64encode(b"n" * 32).decode()
+                await manager.subscribe(p, "owner")
+
+        assert manager.store.rows == previous_rows
+        assert hooks.SubscriptionStore(manager.store.path).rows == previous_rows
+        assert manager.tasks == previous_tasks
+        assert all(not task.done() and not task.cancelling() for task in previous_tasks.values())
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "args",
     [

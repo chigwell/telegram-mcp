@@ -316,7 +316,8 @@ class MessageSubscriptions:
                 row.update(
                     previous_secret=old["previous_secret"], rotate_until=old["rotate_until"]
                 )
-            self._save_subscription(sub_id, row, old)
+            self.store.rows[sub_id] = row
+            self._save_or_restore_subscription(sub_id, old)
             if self.running:
                 task = self.tasks.get(sub_id)
                 worker_alive = task is not None and not task.done()
@@ -362,15 +363,15 @@ class MessageSubscriptions:
             self.verified = {k: t for k, t in self.verified.items() if t > now}
             self.verified[key] = time.time() + 300
 
-    def _save_subscription(self, sub_id, row, old):
-        self.store.rows[sub_id] = row
+    def _save_or_restore_subscription(self, sub_id, previous):
+        """Persist a staged subscription change or restore its previous row."""
         try:
             self.store.save()
         except Exception:
-            if old is None:
+            if previous is None:
                 self.store.rows.pop(sub_id, None)
             else:
-                self.store.rows[sub_id] = old
+                self.store.rows[sub_id] = previous
             raise
 
     async def _verify(self, sub_id, delivery):
@@ -419,11 +420,7 @@ class MessageSubscriptions:
             old = self.store.rows.pop(sub_id, None)
             if old is None:
                 raise EventError("Subscription not found.", -32023, data={"kind": "subscription"})
-            try:
-                self.store.save()
-            except Exception:
-                self.store.rows[sub_id] = old
-                raise
+            self._save_or_restore_subscription(sub_id, old)
             task = self.tasks.pop(sub_id, None)
             self.readers.pop(sub_id, None)
         if task:
