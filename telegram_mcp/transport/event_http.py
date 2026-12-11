@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 from telegram_mcp.event_protocol import install_events
 from telegram_mcp.event_webhooks import MessageSubscriptions
 from telegram_mcp.transport.auth import with_http_auth
+from telegram_mcp.transport.protocol import MODERN_PROTOCOL_VERSIONS
 
 
 def routing_error(request, headers):
@@ -73,8 +74,12 @@ class EventHeadersMiddleware:
                 {"error": "Duplicate MCP-Protocol-Version header"}, status_code=400
             )(scope, receive, send)
             return
-        version = versions[0].strip() if versions else None
-        if scope["type"] != "http" or scope.get("method") != "POST" or version != b"2026-07-28":
+        version = versions[0].strip().decode("latin-1") if versions else None
+        if (
+            scope["type"] != "http"
+            or scope.get("method") != "POST"
+            or version not in MODERN_PROTOCOL_VERSIONS
+        ):
             await self.app(scope, receive, send)
             return
         try:
