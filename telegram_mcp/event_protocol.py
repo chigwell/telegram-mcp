@@ -94,7 +94,8 @@ def _install_types():
     ServerSession._received_request = receive_request
 
 
-async def _stream_arguments(params, mode="stream"):
+async def _stream_arguments(params, mode="stream") -> tuple[dict, int | None]:
+    """Return the normalized event arguments and the validated replay age."""
     allowed = {"name", "arguments", "cursor", "maxAgeMs"}
     allowed.add("maxEvents" if mode == "poll" else "heartbeatMs")
     if set(params) - allowed:
@@ -104,12 +105,13 @@ async def _stream_arguments(params, mode="stream"):
     if params["name"] != EVENT_NAME:
         raise EventError("Unknown event name.", -32023, data={"kind": "event"})
     position(params.get("cursor"))
-    replay_options(params)
+    max_age = replay_options(params)
     if "heartbeatMs" in params and (
         type(params["heartbeatMs"]) is not int or params["heartbeatMs"] <= 0
     ):
         raise EventError("heartbeatMs must be a positive integer.")
-    return await normalize_arguments(params.get("arguments", {}))
+    args = await normalize_arguments(params.get("arguments", {}))
+    return args, max_age
 
 
 async def _notify(context, kind, data):
@@ -227,7 +229,7 @@ class EventProtocol:
         return await operation(params, self.owner)
 
     async def poll(self, params):
-        args = await _stream_arguments(params, "poll")
+        args, max_age = await _stream_arguments(params, "poll")
         require_scope(args)
         after, gap = position(params.get("cursor"))
         from telegram_mcp.tools import events
@@ -236,7 +238,7 @@ class EventProtocol:
             args,
             after,
             params.get("maxEvents", 100),
-            max_age=replay_options(params),
+            max_age=max_age,
             replay_head=events._event_seq,
         )
         return {
@@ -250,11 +252,10 @@ class EventProtocol:
     async def stream(self, params):  # noqa: C901 - cursor and heartbeat share one reader loop
         from telegram_mcp.tools import events
 
-        args = await _stream_arguments(params)
+        args, max_age = await _stream_arguments(params)
         context = self.server._mcp_server.request_context
         after_seq, gap = position(params.get("cursor"))
         replay_head = events._event_seq
-        max_age = replay_options(params)
         if params.get("cursor") is None:
             max_age = None
         replay_time = time.time()
