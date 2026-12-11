@@ -209,6 +209,13 @@ async def invite_to_group(
         return log_and_format_error("invite_to_group", e, group_id=group_id, user_ids=user_ids)
 
 
+async def _leave_basic_group_as(cl, group, chat_id, user_id) -> str:
+    """Leave a basic group with the caller's chosen representation of the current user."""
+    await cl(functions.messages.DeleteChatUserRequest(chat_id=group.id, user_id=user_id))
+    chat_name = sanitize_name(getattr(group, "title", str(chat_id)))
+    return f"Left basic group {chat_name} (ID: {chat_id})."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Leave Chat", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -239,32 +246,14 @@ async def leave_chat(chat_id: Union[int, str], account: Optional[str] = None) ->
                 return log_and_format_error("leave_chat", chan_err, chat_id=chat_id)
 
         elif isinstance(entity, Chat):
-            # Traditional basic groups (not supergroups)
             try:
-                # First try with InputPeerUser
                 me = await cl.get_me(input_peer=True)
-                await cl(
-                    functions.messages.DeleteChatUserRequest(
-                        chat_id=entity.id,
-                        user_id=me,  # Use the entity ID directly
-                    )
-                )
-                chat_name = sanitize_name(getattr(entity, "title", str(chat_id)))
-                return f"Left basic group {chat_name} (ID: {chat_id})."
+                return await _leave_basic_group_as(cl, entity, chat_id, me)
             except Exception:
-                # If the above fails, try the second approach
                 logger.warning("First leave attempt failed; trying alternative method")
-
                 try:
-                    # Alternative approach - sometimes this works better
-                    me_full = await cl.get_me()
-                    await cl(
-                        functions.messages.DeleteChatUserRequest(
-                            chat_id=entity.id, user_id=me_full.id
-                        )
-                    )
-                    chat_name = sanitize_name(getattr(entity, "title", str(chat_id)))
-                    return f"Left basic group {chat_name} (ID: {chat_id})."
+                    me = await cl.get_me()
+                    return await _leave_basic_group_as(cl, entity, chat_id, me.id)
                 except Exception as alt_err:
                     return log_and_format_error("leave_chat", alt_err, chat_id=chat_id)
         else:
