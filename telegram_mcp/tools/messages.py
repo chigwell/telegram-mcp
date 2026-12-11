@@ -3980,6 +3980,22 @@ async def list_calls(
         )
 
 
+def _poll_option_text(option: Any) -> str:
+    if not isinstance(option, dict):
+        return str(option).strip()
+
+    # A blank preferred field must still reach validation as an empty option.
+    for key in ("option", "text", "value", "title", "label"):
+        value = option.get(key)
+        if value is not None:
+            return str(value).strip()
+
+    for value in option.values():
+        if value is not None and (text := str(value).strip()):
+            return text
+    return ""
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Create Poll", openWorldHint=True, destructiveHint=True)
 )
@@ -4042,26 +4058,9 @@ async def create_poll(
         if not isinstance(options, (list, tuple)):
             return "Error: Poll options must be a list of strings."
 
-        raw_options = options
-        normalized_options: List[str] = []
-        for opt in raw_options:
-            if isinstance(opt, dict):
-                # Try common keys used by LLMs: "option", "text", "value", "title", "label"
-                val = None
-                for key in ("option", "text", "value", "title", "label"):
-                    if key in opt and opt[key] is not None:
-                        val = str(opt[key]).strip()
-                        break
-                if val is None:
-                    # Pick the first non-empty value in the dict
-                    for v in opt.values():
-                        if v is not None and str(v).strip():
-                            val = str(v).strip()
-                            break
-                opt_str = val if val is not None else ""
-            else:
-                opt_str = str(opt).strip()
-
+        normalized_options: list[str] = []
+        for opt in options:
+            opt_str = _poll_option_text(opt)
             if not opt_str:
                 return "Error: Poll options cannot be empty."
             if len(opt_str) > 100:
