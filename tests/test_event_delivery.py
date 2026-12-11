@@ -446,16 +446,20 @@ async def test_event_headers_middleware_enforces_routing_on_padded_or_mixed_case
 
 
 @pytest.mark.asyncio
-async def test_gap_active_advances_before_first_unread_event(monkeypatch):
+@pytest.mark.parametrize("has_unread", [True, False])
+async def test_gap_active_reports_safe_resume_position(has_unread):
     protocol = install_events(FastMCP("gap"))
     frames = []
+    ready = asyncio.Event()
 
     async def send(message):
         frame = message.message.model_dump(by_alias=True)
         frames.append(frame)
         if frame.get("method") == "notifications/events/active" and len(frames) == 1:
             for i in range(10):
-                append(i)
+                append(i, out=not has_unread)
+        if len(frames) == (3 if has_unread else 2):
+            ready.set()
 
     context = SimpleNamespace(
         request=None,
@@ -467,15 +471,15 @@ async def test_gap_active_advances_before_first_unread_event(monkeypatch):
         protocol.stream({"name": source.EVENT_NAME, "arguments": {"chat_id": 123}})
     )
     try:
-        for _ in range(50):
-            if len(frames) > 2:
-                break
-            await asyncio.sleep(0.001)
+        await asyncio.wait_for(ready.wait(), 1)
+        assert frames[1]["method"] == "notifications/events/active"
         gap = frames[1]["params"]
-        assert gap["truncated"] and not source.position(gap["cursor"])[1]
-        assert (
-            source.position(gap["cursor"])[0] < source.position(frames[2]["params"]["cursor"])[0]
-        )
+        assert gap["truncated"]
+        assert source.position(gap["cursor"]) == (2 if has_unread else 10, False)
+        if has_unread:
+            first_unread = frames[2]["params"]
+            assert source.position(first_unread["cursor"]) == (3, False)
+            assert first_unread["data"]["message_id"] == 2
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

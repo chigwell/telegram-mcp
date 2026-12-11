@@ -15,6 +15,7 @@ from pydantic import ConfigDict, Field, model_serializer
 
 from telegram_mcp.event_source import (
     cursor,
+    earliest_replay_position,
     position,
     read_page,
     replay_options,
@@ -293,7 +294,7 @@ class EventProtocol:
                 args, after_seq, max_age=max_age, replay_head=replay_head, replay_time=replay_time
             )
             if gap:
-                await active(True, records[0]["seq"] - 1 if records else scanned)
+                await active(True, earliest_replay_position(records, scanned))
             for record in records:
                 await _notify(context, "event", message_event(record))
                 heartbeat_at = time.monotonic() + heartbeat_seconds

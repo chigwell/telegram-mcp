@@ -185,7 +185,7 @@ def cursor(seq):
 
 
 def earliest_replay_position(event_log, head):
-    """Return the position just before the first retained event, or head if none remain."""
+    """Return the position before the first supplied event, or head for an empty window."""
     return event_log[0]["seq"] - 1 if event_log else head
 
 
@@ -254,7 +254,7 @@ def replay_start(args, after, **options):
     """Choose a safe replay boundary without advancing past an unread occurrence."""
     records, scanned, clipped, _ = read_page(args, after, **options)
     if clipped:
-        return (records[0]["seq"] - 1 if records else scanned), True
+        return earliest_replay_position(records, scanned), True
     return after, False
 
 
