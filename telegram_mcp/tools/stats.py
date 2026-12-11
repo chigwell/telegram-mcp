@@ -226,19 +226,14 @@ def _interaction_counters(counter: Any, id_field: str, identifier: int) -> Dict[
 
 def _channel_details(stats: Any) -> Dict[str, Any]:
     """Recent post and story counters of a broadcast channel."""
-    counters = stats.recent_posts_interactions or []
-    return {
-        "recent_posts": [
-            _interaction_counters(c, "message_id", c.msg_id)
-            for c in counters
-            if isinstance(c, types.PostInteractionCountersMessage)
-        ],
-        "recent_stories": [
-            _interaction_counters(c, "story_id", c.story_id)
-            for c in counters
-            if isinstance(c, types.PostInteractionCountersStory)
-        ],
-    }
+    recent_posts = []
+    recent_stories = []
+    for counter in stats.recent_posts_interactions or []:
+        if isinstance(counter, types.PostInteractionCountersMessage):
+            recent_posts.append(_interaction_counters(counter, "message_id", counter.msg_id))
+        elif isinstance(counter, types.PostInteractionCountersStory):
+            recent_stories.append(_interaction_counters(counter, "story_id", counter.story_id))
+    return {"recent_posts": recent_posts, "recent_stories": recent_stories}
 
 
 def _display_name(user: Any) -> Optional[str]:
