@@ -645,6 +645,46 @@ async def test_message_stats_views_and_reactions(use_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected_tokens"),
+    [
+        (GraphExpiredReloadError(request=None), ["views", "reactions"]),
+        (FloodWaitError(request=None, capture=30), ["views"]),
+    ],
+)
+async def test_message_stats_loads_graphs_in_order_after_failure(
+    use_client, failure, expected_tokens
+):
+    client = use_client(
+        FakeStatsClient(
+            stats_types.MessageStats(
+                views_graph=types.StatsGraphAsync(token="views"),
+                reactions_by_emotion_graph=types.StatsGraphAsync(token="reactions"),
+            ),
+            async_graphs={
+                "views": failure,
+                "reactions": graph([["x", NOV_1], ["y0", 9]], {"y0": "👍"}),
+            },
+            stats_dc=4,
+        )
+    )
+
+    _, response = await mcp.call_tool(
+        "get_message_stats", {"chat_id": CHANNEL_ID, "message_id": 42}
+    )
+
+    assert [request.token for request in client.stats_dc_requests[1:]] == expected_tokens
+    assert client.returned == 1
+    if isinstance(failure, FloodWaitError):
+        assert response["result"].startswith(FLOOD_PREFIX)
+    else:
+        graphs = json.loads(response["result"])["graphs"]
+        assert list(graphs) == ["views", "reactions_by_emotion"]
+        assert graphs["views"]["error"].startswith("An error occurred")
+        assert graphs["reactions_by_emotion"]["series"] == [{"name": "👍", "values": [9]}]
+
+
+@pytest.mark.asyncio
 async def test_message_stats_rejects_a_supergroup(use_client):
     client = use_client(FakeStatsClient(None), entity=SUPERGROUP)
 
