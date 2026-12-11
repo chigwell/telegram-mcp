@@ -56,6 +56,7 @@ async def test_poll_counts_matches_and_advances_over_unmatched_records():
     p = {"name": source.EVENT_NAME, "arguments": {"chat_id": 123}, "maxEvents": 1}
     first = await protocol.poll(p)
     assert first["events"] == [] and not first["truncated"]
+    assert first["cursor"] == "v1.aaaaaaaaaaaaaaaa.0"
     append(1, out=True)
     append(2)
     append(3, chat_id=999)
@@ -109,6 +110,8 @@ async def test_poll_recovery_restart_overrun_and_age(monkeypatch):
         {"maxAgeMs": -1},
         {"cursor": 3},
         {"cursor": "broken"},
+        {"cursor": "v2.aaaaaaaaaaaaaaaa.0"},
+        {"cursor": "v1.aaaaaaaaaaaaaaaa." + "0" * 21},
         {"heartbeatMs": 10},
     ],
 )

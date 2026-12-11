@@ -9,6 +9,9 @@ from datetime import datetime, timezone
 
 EVENT_NAME = "telegram.message.created"
 
+_CURSOR_PREFIX = "v1."
+_CURSOR_PATTERN = re.compile(re.escape(_CURSOR_PREFIX) + r"([0-9a-f]{16})\.([0-9]{1,20})")
+
 
 class EventError(Exception):
     def __init__(self, message, code=-32602, reason=None, data=None):
@@ -178,7 +181,7 @@ def message_event(record, position=None):
 def cursor(seq):
     from telegram_mcp.tools import events
 
-    return f"v1.{events._event_boot}.{seq}"
+    return f"{_CURSOR_PREFIX}{events._event_boot}.{seq}"
 
 
 def earliest_replay_position(event_log, head):
@@ -192,9 +195,10 @@ def position(value):
 
     if value is None:
         return events._event_seq, False
-    if not isinstance(value, str) or not re.fullmatch(r"v1\.[0-9a-f]{16}\.[0-9]{1,20}", value):
+    match = _CURSOR_PATTERN.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
         raise EventError("Invalid event cursor.")
-    _, boot, number = value.split(".")
+    boot, number = match.groups()
     seq = int(number)
     head = events._event_seq
     earliest = earliest_replay_position(events._event_log, head)
