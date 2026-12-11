@@ -228,20 +228,21 @@ def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_
         else None
     )
     for record in events._event_log:
-        if record["seq"] <= after or record["seq"] > head:
+        seq = record["seq"]
+        if seq <= after or seq > head:
             continue
-        matches = event_allowed(args, record)
-        if matches and cutoff is not None and record["seq"] <= replay_head:
-            stamp = datetime.fromisoformat(record["date"].replace("Z", "+00:00")).timestamp()
-            if stamp < cutoff:
-                after = record["seq"]
+        if event_allowed(args, record):
+            expired = False
+            if cutoff is not None and seq <= replay_head:
+                stamp = datetime.fromisoformat(record["date"].replace("Z", "+00:00")).timestamp()
+                expired = stamp < cutoff
+            if expired:
                 gap = True
-                continue
-        if matches:
-            if len(selected) == limit:
+            elif len(selected) == limit:
                 return selected, after, gap, True
-            selected.append(record)
-        after = record["seq"]
+            else:
+                selected.append(record)
+        after = seq
     return selected, head, gap, False
 
 
