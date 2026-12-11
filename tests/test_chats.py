@@ -173,6 +173,49 @@ async def test_get_chats_titles_users_with_last_name(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_last_message", [False, True])
+@pytest.mark.parametrize(
+    ("page", "page_size", "message"),
+    [
+        (0, 2, "page must be at least 1."),
+        (-1, 2, "page must be at least 1."),
+        (1, 0, "page_size must be at least 1."),
+        (1, -2, "page_size must be at least 1."),
+    ],
+)
+async def test_get_chats_rejects_non_positive_page_and_page_size(
+    monkeypatch, include_last_message, page, page_size, message
+):
+    """A negative slice start must not return a page from the end of the list."""
+    from telethon.tl.types import User
+
+    dialogs = [
+        SimpleNamespace(entity=User(id=i, first_name=f"User {i}"), unread_count=0, message=None)
+        for i in range(1, 6)
+    ]
+
+    class Client(DialogListClient):
+        async def iter_dialogs(self, **kwargs):
+            for dialog in self._dialogs:
+                yield dialog
+
+    async def fake_connected(cl):
+        return None
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: Client(dialogs))
+    monkeypatch.setattr(chats, "ensure_connected", fake_connected)
+    monkeypatch.setattr(chats, "is_chat_allowlist_enabled", lambda: False)
+    monkeypatch.setattr(chats, "is_chat_blocklist_enabled", lambda: False)
+
+    result = await chats.get_chats(
+        page=page, page_size=page_size, include_last_message=include_last_message
+    )
+
+    assert message in result
+    assert '"results"' not in result
+
+
+@pytest.mark.asyncio
 async def test_get_chats_opt_in_includes_snapshot_without_message_text(monkeypatch):
     from datetime import datetime, timezone
     from telethon.tl.types import User
