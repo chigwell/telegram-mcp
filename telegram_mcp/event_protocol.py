@@ -67,6 +67,8 @@ def _install_types():
     if getattr(types.ClientRequest, "_telegram_events", False):
         return
 
+    from telegram_mcp.transport.protocol import MODERN_PROTOCOL_VERSIONS
+
     class ClientRequest(types.ClientRequest):
         root: Union[types.ClientRequestType, EventRequest]
         _telegram_events: ClassVar[bool] = True
@@ -77,7 +79,8 @@ def _install_types():
     async def receive_request(self, responder):
         params = responder.request.root.params
         meta = params.model_dump(by_alias=True).get("_meta", {}) if params else {}
-        modern = (meta or {}).get("io.modelcontextprotocol/protocolVersion") == "2026-07-28"
+        requested_version = (meta or {}).get("io.modelcontextprotocol/protocolVersion")
+        modern = requested_version in MODERN_PROTOCOL_VERSIONS
         if (
             (
                 isinstance(responder.request.root, EventRequest)
