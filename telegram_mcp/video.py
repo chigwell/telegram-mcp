@@ -18,7 +18,7 @@ import io
 import json
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple
 
 DEFAULT_FRAMES = 8
@@ -174,34 +174,39 @@ async def probe(path: str, timeout: float = STEP_TIMEOUT_SECONDS) -> VideoInfo:
     if code != 0:
         raise ValueError(f"ffprobe could not read the file: {err.decode(errors='replace')[-300:]}")
     info = parse_probe(json.loads(out or b"{}"))
-    if info.duration is None and info.has_video:
-        # Streamed WebM and similar files carry no duration: measure it from packet times
-        # (demuxing only, no decoding), within part of the budget. If that fails too, the
-        # duration stays unknown and the caller asks for an explicit end.
-        try:
-            code, out, _ = await _run(
-                [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "packet=pts_time,duration_time",
-                    "-of",
-                    "csv=p=0",
-                    *INPUT_LIMITS,
-                    path,
-                ],
-                min(timeout * 0.5, PACKET_SCAN_SECONDS),
-                max_stdout=16 * 1048576,
-            )
-        except (asyncio.TimeoutError, OutputTooLarge):
-            code, out = 1, b""
-        measured = packet_span(out.decode(errors="replace")) if code == 0 else None
-        if measured is not None:
-            info = VideoInfo(measured, info.width, info.height, info.has_video, info.has_audio)
-    return info
+    if info.duration is not None or not info.has_video:
+        return info
+    duration = await _probe_packet_duration(ffprobe, path, timeout)
+    return replace(info, duration=duration) if duration is not None else info
+
+
+async def _probe_packet_duration(ffprobe: str, path: str, timeout: float) -> Optional[float]:
+    """Measure duration from video packets, within part of the probe budget.
+
+    Streamed WebM and similar files may omit duration metadata. A failed scan
+    leaves the duration unknown so the caller can fall back to an explicit end.
+    """
+    try:
+        code, out, _ = await _run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time,duration_time",
+                "-of",
+                "csv=p=0",
+                *INPUT_LIMITS,
+                path,
+            ],
+            min(timeout * 0.5, PACKET_SCAN_SECONDS),
+            max_stdout=16 * 1048576,
+        )
+    except (asyncio.TimeoutError, OutputTooLarge):
+        return None
+    return packet_span(out.decode(errors="replace")) if code == 0 else None
 
 
 def packet_span(csv: str) -> Optional[float]:
