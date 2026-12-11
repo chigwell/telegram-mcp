@@ -410,8 +410,7 @@ async def update_folder(
         if is_chat_allowlist_enabled():
             return "Error: complete folder updates are unavailable with a chat allowlist."
         cl = get_client(account)
-        result = await cl(functions.messages.GetDialogFiltersRequest())
-        target = _find_folder(result.filters, folder_id)
+        target = await _load_folder(cl, folder_id)
         if target is None:
             return f"Error: folder {folder_id} not found."
         if not isinstance(target, DialogFilter):
@@ -427,8 +426,7 @@ async def update_folder(
         revision = _folder_state(updated, self_id)["revision"]
         changed = revision != before_revision
         if changed:
-            latest = await cl(functions.messages.GetDialogFiltersRequest())
-            current = _find_folder(latest.filters, folder_id)
+            current = await _load_folder(cl, folder_id)
             if (
                 not isinstance(current, DialogFilter)
                 or _folder_state(current, self_id)["revision"] != before_revision
@@ -519,6 +517,12 @@ def _find_folder(filters, folder_id):
     )
 
 
+async def _load_folder(cl, folder_id):
+    """Read one custom folder by ID from Telegram's current filter list."""
+    result = await cl(functions.messages.GetDialogFiltersRequest())
+    return _find_folder(result.filters, folder_id)
+
+
 async def _folder_chats(peers, cl, include_username=False):
     chats = []
     for peer in peers:
@@ -554,9 +558,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        result = await cl(functions.messages.GetDialogFiltersRequest())
-
-        target_folder = _find_folder(result.filters, folder_id)
+        target_folder = await _load_folder(cl, folder_id)
 
         if not target_folder:
             return (
@@ -750,10 +752,7 @@ async def add_chat_to_folder(
     """
     try:
         cl = get_client(account)
-        # Get the folder
-        result = await cl(functions.messages.GetDialogFiltersRequest())
-
-        target_folder = _find_folder(result.filters, folder_id)
+        target_folder = await _load_folder(cl, folder_id)
 
         if not target_folder:
             return (
@@ -819,10 +818,7 @@ async def remove_chat_from_folder(
     """
     try:
         cl = get_client(account)
-        # Get the folder
-        result = await cl(functions.messages.GetDialogFiltersRequest())
-
-        target_folder = _find_folder(result.filters, folder_id)
+        target_folder = await _load_folder(cl, folder_id)
 
         if not target_folder:
             return (
@@ -896,10 +892,7 @@ async def delete_folder(folder_id: int, account: Optional[str] = None) -> str:
                 "Only custom folders can be deleted."
             )
 
-        # Check if folder exists
-        result = await cl(functions.messages.GetDialogFiltersRequest())
-
-        folder = _find_folder(result.filters, folder_id)
+        folder = await _load_folder(cl, folder_id)
         if folder is None:
             return f"Folder with ID {folder_id} not found (may already be deleted)."
 
