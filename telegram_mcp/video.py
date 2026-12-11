@@ -209,20 +209,23 @@ async def _probe_packet_duration(ffprobe: str, path: str, timeout: float) -> Opt
 
 
 def packet_span(csv: str) -> Optional[float]:
-    """Length covered by "pts_time,duration_time" packet lines: from the first packet's
-    start to the end of the last one (the last frame lasts too)."""
-    starts, ends = [], []
+    """Length covered by "pts_time,duration_time" lines, regardless of packet order."""
+    earliest_start = latest_end = None
     for line in csv.split():
         fields = line.split(",")
         start = _number(fields[0])
         if start is None:
             continue
         length = _number(fields[1]) if len(fields) > 1 else None
-        starts.append(start)
-        ends.append(start + (length or 0.0))
-    if not starts:
+        end = start + (length or 0.0)
+        if earliest_start is None:
+            earliest_start, latest_end = start, end
+        else:
+            earliest_start = min(earliest_start, start)
+            latest_end = max(latest_end, end)
+    if earliest_start is None:
         return None
-    span = max(ends) - min(starts)
+    span = latest_end - earliest_start
     return span if span > 0 else None
 
 
