@@ -624,14 +624,10 @@ async def create_folder(
     """
     try:
         cl = get_client(account)
-        # Get existing folders to find the next available ID
+        # Read custom folders once for the quota check and ID allocation.
         result = await cl(functions.messages.GetDialogFiltersRequest())
-
-        existing_ids = set()
-        folder_count = 0
-        for folder in _iter_custom_folders(result.filters):
-            existing_ids.add(folder.id)
-            folder_count += 1
+        folder_ids = [folder.id for folder in _iter_custom_folders(result.filters)]
+        folder_count = len(folder_ids)
 
         configured_limit = await _configured_folder_limit(cl)
         if configured_limit is not None:
@@ -645,8 +641,9 @@ async def create_folder(
                 )
 
         # Find next available ID (IDs 0 and 1 are reserved for system)
+        occupied_ids = set(folder_ids)
         new_id = 2
-        while new_id in existing_ids:
+        while new_id in occupied_ids:
             new_id += 1
 
         # Resolve chat_ids to input peers
