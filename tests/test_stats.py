@@ -569,13 +569,23 @@ async def test_flood_wait_on_the_stats_request_is_reported(use_client):
 
 
 @pytest.mark.asyncio
-async def test_channel_stats_without_stats_access_sends_no_stats_request(use_client):
-    client = use_client(FakeStatsClient(broadcast_stats(), can_view_stats=False))
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [("get_channel_stats", {}), ("get_message_stats", {"message_id": 42})],
+)
+async def test_missing_stats_access_stops_after_full_channel(use_client, tool, arguments):
+    client = use_client(FakeStatsClient(None, can_view_stats=False, stats_dc=4))
 
-    result = await _get_channel_stats(chat_id=CHANNEL_ID)
+    _, response = await mcp.call_tool(tool, {"chat_id": CHANNEL_ID, **arguments})
 
-    assert result.startswith(f"Error: this account cannot view statistics for {CHANNEL_ID}.")
+    assert response["result"].startswith(
+        f"Error: this account cannot view statistics for {CHANNEL_ID}."
+    )
+    assert [type(request) for request in client.home_requests] == [
+        functions.channels.GetFullChannelRequest
+    ]
     assert client.stats_requests() == []
+    assert client.borrowed == []
 
 
 @pytest.mark.asyncio
