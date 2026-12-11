@@ -441,6 +441,37 @@ async def test_streamed_webm_without_duration_is_measured(tmp_path):
     assert info.duration is not None and 2.5 < info.duration <= 3.0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [None, asyncio.TimeoutError, video_tools.OutputTooLarge])
+async def test_probe_preserves_metadata_when_packet_scan_fails(monkeypatch, error):
+    calls = []
+
+    async def _run(args, timeout, **kwargs):
+        calls.append((args, timeout, kwargs))
+        if "json" in args:
+            return (
+                0,
+                b'{"streams": [{"codec_type": "video", "width": 160, "height": 120},'
+                b'{"codec_type": "audio"}]}',
+                b"",
+            )
+        if error is not None:
+            raise error()
+        return 1, b"0,1\n1,1\n", b"read error"
+
+    monkeypatch.setattr(video_tools, "binaries", lambda: ("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(video_tools, "_run", _run)
+
+    info = await video_tools.probe("stream.webm", timeout=10)
+
+    assert info == video_tools.VideoInfo(None, 160, 120, True, True)
+    assert len(calls) == 2
+    args, timeout, limits = calls[1]
+    assert "packet=pts_time,duration_time" in args
+    assert timeout == 5
+    assert limits == {"max_stdout": 16 * 1048576}
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
 @pytest.mark.asyncio
 async def test_output_cap_kills_the_process():
