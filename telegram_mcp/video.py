@@ -74,12 +74,13 @@ def binaries() -> Tuple[str, str]:
     return ffmpeg, ffprobe
 
 
-async def _drain(stream, limit: int, chunks: list) -> None:
+async def _drain(stream: asyncio.StreamReader, limit: int) -> bytes:
+    chunks = []
     total = 0
     while True:
         chunk = await stream.read(65536)
         if not chunk:
-            return
+            return b"".join(chunks)
         total += len(chunk)
         if total > limit:
             raise OutputTooLarge(f"output above {limit} bytes")
@@ -103,16 +104,14 @@ async def _run(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out: list = []
-    err: list = []
     readers = [
-        asyncio.ensure_future(_drain(proc.stdout, max_stdout, out)),
-        asyncio.ensure_future(_drain(proc.stderr, max_stderr, err)),
+        asyncio.ensure_future(_drain(proc.stdout, max_stdout)),
+        asyncio.ensure_future(_drain(proc.stderr, max_stderr)),
     ]
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout  # one deadline for the pipes and the exit
     try:
-        await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout)
+        out, err = await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout)
         code = await asyncio.wait_for(proc.wait(), timeout=max(0.0, deadline - loop.time()))
     except BaseException:
         for reader in readers:
@@ -122,7 +121,7 @@ async def _run(
             await proc.wait()
         await asyncio.gather(*readers, return_exceptions=True)
         raise
-    return code, b"".join(out), b"".join(err)
+    return code, out, err
 
 
 def _number(value) -> Optional[float]:
