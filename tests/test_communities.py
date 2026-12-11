@@ -147,6 +147,31 @@ async def test_tools_handle_empty_joined_communities_response(client):
 
 
 @pytest.mark.asyncio
+async def test_listed_community_id_opens_same_community_with_allowlist(client, monkeypatch):
+    target = client.joined[0]
+    hidden = community(id=target.id + 1, title="Hidden community")
+    client.joined.insert(0, hidden)
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", {target.id, -1004400960484})
+
+    _, listing = await communities.mcp.call_tool("list_communities", {"account": "default"})
+
+    result = parsed(listing["result"])
+    assert result["count"] == result["privacy_skipped"] == 1
+    (listed,) = result["communities"]
+    assert listed["id"] == target.id
+
+    _, details = await communities.mcp.call_tool(
+        "get_community_chats", {"community": listed["id"], "account": "default"}
+    )
+
+    opened = parsed(details["result"])
+    assert {key: opened[key] for key in listed} == listed
+    assert [chat["id"] for chat in opened["chats"]] == [-1004400960484]
+    assert client.participant_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_lists_member_chats_without_umbrella(client):
     result = parsed(await communities.get_community_chats("Нейросельди", account="default"))
     assert result["title"] == "Нейросельди и все-все-все"
