@@ -834,25 +834,14 @@ async def remove_chat_from_folder(
         except Exception:
             return "Failed to resolve a requested chat."
 
-        # Filter out the peer from both include and pinned lists
-        include_peers = [
-            p
-            for p in getattr(target_folder, "include_peers", [])
-            if utils.get_peer_id(p) != peer_id
-        ]
-        pinned_peers = [
-            p
-            for p in getattr(target_folder, "pinned_peers", [])
-            if utils.get_peer_id(p) != peer_id
-        ]
-
-        original_include_count = len(getattr(target_folder, "include_peers", []))
-        original_pinned_count = len(getattr(target_folder, "pinned_peers", []))
+        original_include_peers = getattr(target_folder, "include_peers", [])
+        original_pinned_peers = getattr(target_folder, "pinned_peers", [])
+        include_peers = [p for p in original_include_peers if utils.get_peer_id(p) != peer_id]
+        pinned_peers = [p for p in original_pinned_peers if utils.get_peer_id(p) != peer_id]
 
         # Check if anything was removed (idempotent)
-        if (
-            len(include_peers) == original_include_count
-            and len(pinned_peers) == original_pinned_count
+        if len(include_peers) == len(original_include_peers) and len(pinned_peers) == len(
+            original_pinned_peers
         ):
             return f"Chat {chat_id} was not in folder {folder_id}."
 

@@ -323,6 +323,32 @@ async def test_folder_operations_report_missing_folder(client, operation):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chat_id, removed_from",
+    [(2, "include_peers"), (1, "pinned_peers"), (3, None)],
+    ids=["included-only", "pinned-only", "absent"],
+)
+async def test_remove_chat_from_folder_writes_only_when_membership_changes(
+    client, chat_id, removed_from
+):
+    _, response = await folders.mcp.call_tool(
+        "remove_chat_from_folder", {"folder_id": 2, "chat_id": chat_id}
+    )
+
+    read = functions.messages.GetDialogFiltersRequest()
+    if removed_from is None:
+        assert response["result"] == "Chat 3 was not in folder 2."
+        assert client.requests == [read]
+    else:
+        assert response["result"] == f"Chat {chat_id} removed from folder 2."
+        expected = private_folder(**{removed_from: []})
+        assert client.requests == [
+            read,
+            functions.messages.UpdateDialogFilterRequest(id=2, filter=expected),
+        ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("other_ids", [[], [5, 6, 7, 8, 8]])
 async def test_create_folder_uses_first_free_id_and_counts_all_custom_entries(client, other_ids):
     client.filters.append(
