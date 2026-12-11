@@ -523,6 +523,10 @@ async def _load_folder(cl, folder_id):
     return _find_folder(result.filters, folder_id)
 
 
+def _missing_folder_message(folder_id: int) -> str:
+    return f"Folder with ID {folder_id} not found. Use list_folders to see available folders."
+
+
 async def _folder_chats(peers, cl, include_username=False):
     chats = []
     for peer in peers:
@@ -561,9 +565,7 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         target_folder = await _load_folder(cl, folder_id)
 
         if not target_folder:
-            return (
-                f"Folder with ID {folder_id} not found. Use list_folders to see available folders."
-            )
+            return _missing_folder_message(folder_id)
 
         included_chats = await _folder_chats(
             getattr(target_folder, "include_peers", []), cl, include_username=True
@@ -755,9 +757,7 @@ async def add_chat_to_folder(
         target_folder = await _load_folder(cl, folder_id)
 
         if not target_folder:
-            return (
-                f"Folder with ID {folder_id} not found. Use list_folders to see available folders."
-            )
+            return _missing_folder_message(folder_id)
 
         # Resolve chat to input peer
         try:
@@ -821,9 +821,7 @@ async def remove_chat_from_folder(
         target_folder = await _load_folder(cl, folder_id)
 
         if not target_folder:
-            return (
-                f"Folder with ID {folder_id} not found. Use list_folders to see available folders."
-            )
+            return _missing_folder_message(folder_id)
 
         # Resolve chat to get peer ID
         try:
