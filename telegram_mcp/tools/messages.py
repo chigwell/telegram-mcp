@@ -950,8 +950,8 @@ def _date_entity(message: str, format_date: str):
     except ValueError:
         return None, f"format_date '{format_date}' is not a valid date."
     entity = types.MessageEntityFormattedDate(
-        offset=len(message[:idx].encode("utf-16-le")) // 2,
-        length=len(format_date.encode("utf-16-le")) // 2,
+        offset=_utf16_len(message[:idx]),
+        length=_utf16_len(format_date),
         date=date,
         short_date=len(parts) == 2,
         long_date=len(parts) == 3,
