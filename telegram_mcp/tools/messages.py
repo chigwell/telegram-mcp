@@ -4,6 +4,7 @@ import base64
 import math
 
 from telegram_mcp.runtime import *
+from telegram_mcp.runtime import _floodgate_rate_limited_message
 from telegram_mcp import transcription
 from sanitize import MESSAGE_BODY_MAX_LENGTH
 from telegram_mcp.keyboards import CALLBACK_KINDS, keyboard_of
@@ -4330,7 +4331,18 @@ async def get_message_reactions(
         reactions_data = []
         total = None
         offset = None
+        # The wrapper already charged the logical call to the history bucket;
+        # every extra page is a second RPC and must take its own slot.
+        budget_label = (
+            canonical_account_label(account)
+            if account is not None
+            else (next(iter(clients)) if clients else None)
+        )
         while True:
+            if offset is not None:
+                wait = try_floodgate_budget_admission(budget_label, "history")
+                if wait:
+                    return _floodgate_rate_limited_message("get_message_reactions", wait)
             page = await cl(
                 functions.messages.GetMessageReactionsListRequest(
                     peer=peer,

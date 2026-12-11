@@ -210,3 +210,60 @@ async def test_reaction_count_is_the_total_when_the_limit_truncates_the_list(mon
     assert len(result["reactions"]) == 50
     assert [request.limit for request in server.requests] == [50]
     assert [request.offset for request in server.requests] == [None]
+
+
+def _install_budget(monkeypatch, waits=()):
+    """Record history-budget admissions and hand out the queued waits in order."""
+    calls = []
+    pending = list(waits)
+
+    def admit(account, category):
+        calls.append((account, category))
+        return pending.pop(0) if pending else None
+
+    monkeypatch.setattr(messages, "try_floodgate_budget_admission", admit)
+    return calls
+
+
+PAGED_ACCOUNT = {"acct": object()}
+
+
+@pytest.mark.asyncio
+async def test_each_additional_reaction_page_takes_a_history_budget_slot(monkeypatch):
+    server = PagedReactionServer()
+    monkeypatch.setattr(messages, "get_client", lambda account=None: server)
+    monkeypatch.setattr(messages, "clients", PAGED_ACCOUNT)
+
+    async def resolve(chat_id, selected_client):
+        return "chat"
+
+    monkeypatch.setattr(messages, "resolve_input_entity", resolve)
+    calls = _install_budget(monkeypatch)
+
+    result = json.loads(await messages.get_message_reactions(-1004358797279, 880, limit=120))
+
+    assert result["count"] == 120
+    assert len(result["reactions"]) == 120
+    assert len(server.requests) == 2
+    assert calls == [("acct", "history")]
+
+
+@pytest.mark.asyncio
+async def test_reaction_pagination_defers_when_the_history_budget_is_exhausted(monkeypatch):
+    server = PagedReactionServer()
+    monkeypatch.setattr(messages, "get_client", lambda account=None: server)
+    monkeypatch.setattr(messages, "clients", PAGED_ACCOUNT)
+
+    async def resolve(chat_id, selected_client):
+        return "chat"
+
+    monkeypatch.setattr(messages, "resolve_input_entity", resolve)
+    calls = _install_budget(monkeypatch, waits=[30.0])
+
+    result = await messages.get_message_reactions(-1004358797279, 880, limit=120)
+
+    assert len(server.requests) == 1
+    assert calls == [("acct", "history")]
+    assert "Rate limit exceeded (FloodGate)" in result
+    assert "get_message_reactions" in result
+    assert "30 seconds" in result
