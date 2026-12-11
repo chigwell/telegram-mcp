@@ -242,7 +242,8 @@ async def test_channel_stats_summary_and_default_graphs(use_client):
     )
     client = use_client(FakeStatsClient(broadcast_stats(), async_graphs={"mute-token": mute}))
 
-    result = json.loads(await _get_channel_stats(chat_id=CHANNEL_ID))
+    _, response = await mcp.call_tool("get_channel_stats", {"chat_id": CHANNEL_ID})
+    result = json.loads(response["result"])
 
     assert result["chat_id"] == CHANNEL_ID
     assert result["type"] == "channel"
@@ -280,7 +281,8 @@ async def test_channel_stats_summary_and_default_graphs(use_client):
 async def test_supergroup_stats_use_megagroup_request(use_client):
     client = use_client(FakeStatsClient(megagroup_stats()), entity=SUPERGROUP)
 
-    result = json.loads(await _get_channel_stats(chat_id=SUPERGROUP.id))
+    _, response = await mcp.call_tool("get_channel_stats", {"chat_id": SUPERGROUP.id})
+    result = json.loads(response["result"])
 
     assert client.stats_requests() == ["GetMegagroupStatsRequest"]
     assert result["type"] == "supergroup"
@@ -610,9 +612,13 @@ async def test_channel_stats_admin_required(use_client):
 async def test_channel_stats_rejects_other_chats(use_client, entity):
     client = use_client(FakeStatsClient(broadcast_stats()), entity=entity)
 
-    result = await _get_channel_stats(chat_id=entity.id)
+    _, response = await mcp.call_tool(
+        "get_channel_stats", {"chat_id": entity.id, "graphs": ["unknown"]}
+    )
 
-    assert result == "Error: statistics are only available for channels and supergroups."
+    assert (
+        response["result"] == "Error: statistics are only available for channels and supergroups."
+    )
     assert client.home_requests == []
 
 
@@ -639,7 +645,10 @@ async def test_message_stats_views_and_reactions(use_client):
         )
     )
 
-    result = json.loads(await _get_message_stats(chat_id=CHANNEL_ID, message_id=42))
+    _, response = await mcp.call_tool(
+        "get_message_stats", {"chat_id": CHANNEL_ID, "message_id": 42}
+    )
+    result = json.loads(response["result"])
 
     request = client.stats_dc_requests[0]
     assert isinstance(request, functions.stats.GetMessageStatsRequest)
@@ -698,9 +707,11 @@ async def test_message_stats_loads_graphs_in_order_after_failure(
 async def test_message_stats_rejects_a_supergroup(use_client):
     client = use_client(FakeStatsClient(None), entity=SUPERGROUP)
 
-    result = await _get_message_stats(chat_id=SUPERGROUP.id, message_id=42)
+    _, response = await mcp.call_tool(
+        "get_message_stats", {"chat_id": SUPERGROUP.id, "message_id": 42}
+    )
 
-    assert result == "Error: message statistics are only available for channel posts."
+    assert response["result"] == "Error: message statistics are only available for channel posts."
     assert client.home_requests == []
 
 
