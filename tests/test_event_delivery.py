@@ -13,7 +13,7 @@ from starlette.testclient import TestClient
 from telethon.tl.types import User
 
 from telegram_mcp import event_source as source, runtime as rt
-from telegram_mcp.event_protocol import install_events, EVENTS_EXTENSION
+from telegram_mcp.event_protocol import EventParams, EventRequest, install_events, EVENTS_EXTENSION
 from telegram_mcp.tools import events
 from telegram_mcp.transport.http import create_streamable_http_app
 from test_mcp_events import params, response_json
@@ -110,6 +110,43 @@ async def test_poll_invalid_options(options):
     protocol = install_events(FastMCP("invalid-poll"))
     with pytest.raises(source.EventError):
         await protocol.poll({"name": source.EVENT_NAME, "arguments": {"chat_id": 123}, **options})
+
+
+@pytest.mark.asyncio
+async def test_stream_replay_age_clips_expired_events(monkeypatch):
+    protocol = install_events(FastMCP("replay-age"))
+    monkeypatch.setattr(source.time, "time", lambda: 1_000)
+    start = source.cursor(events._event_seq)
+    append(1, date=source.utc_timestamp(990))
+    append(2, date=source.utc_timestamp(999))
+    frames = asyncio.Queue()
+
+    async def send(message):
+        frames.put_nowait(message.message.model_dump(by_alias=True))
+
+    context = SimpleNamespace(
+        request=None,
+        request_id="replay",
+        session=SimpleNamespace(_write_stream=SimpleNamespace(send=send)),
+    )
+    replay = EventParams(
+        name=source.EVENT_NAME, arguments={"chat_id": 123}, cursor=start, maxAgeMs=2_000
+    )
+    token = request_ctx.set(context)
+    task = asyncio.create_task(
+        protocol.handle(EventRequest(method="events/stream", params=replay))
+    )
+    try:
+        active = await asyncio.wait_for(frames.get(), 1)
+        assert active["method"] == "notifications/events/active"
+        assert active["params"]["truncated"] is True
+        occurrence = await asyncio.wait_for(frames.get(), 1)
+        assert occurrence["method"] == "notifications/events/event"
+        assert occurrence["params"]["data"]["message_id"] == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        request_ctx.reset(token)
 
 
 @pytest.mark.asyncio
