@@ -718,11 +718,9 @@ def _copy_folder_with_peers(target_folder, pinned_peers, include_peers):
     common_fields = dict(
         id=target_folder.id,
         title=target_folder.title,
-        emoticon=getattr(target_folder, "emoticon", None),
         pinned_peers=pinned_peers,
         include_peers=include_peers,
-        title_noanimate=getattr(target_folder, "title_noanimate", None),
-        color=getattr(target_folder, "color", None),
+        **{name: getattr(target_folder, name, None) for name in _FOLDER_DISPLAY_OPTIONS},
     )
     if isinstance(target_folder, DialogFilterChatlist):
         return DialogFilterChatlist(**common_fields)
