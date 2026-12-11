@@ -126,14 +126,17 @@ async def test_export_summary_and_records_are_the_same_for_both_tools(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["export_chat_history", "export_unread_messages"])
+@pytest.mark.parametrize("count", [0, 1])
 async def test_export_resume_skips_an_alias_for_a_chat_exported_in_the_same_run(
-    monkeypatch, tmp_path, tool
+    monkeypatch, tmp_path, tool, count
 ):
     chat_id = 4242
-    client = FakeExportClient(chat_id)
+    # The dialog count may exceed the number of messages actually returned.
+    client = FakeExportClient(chat_id, unread_count=2)
     _patch_export(monkeypatch, client, tmp_path)
-    read_messages = AsyncMock(wraps=client.get_messages)
+    read_messages = AsyncMock(return_value=[_fake_message(7)] if count else [])
     monkeypatch.setattr(client, "get_messages", read_messages)
+    monkeypatch.setattr(messages, "message_to_dict", lambda msg, chat_id: {"id": msg.id})
 
     async def resolve(identifier, cl):
         assert identifier in (chat_id, "@alias")
@@ -149,8 +152,25 @@ async def test_export_resume_skips_an_alias_for_a_chat_exported_in_the_same_run(
         await getattr(messages, tool)(output_path=str(out), **{chat_parameter: identifiers})
     )
 
-    assert summary["chats_processed"] == 1
-    assert summary["chats_skipped"] == 1
-    assert summary["messages_exported"] == 1
-    assert list(json.loads(out.read_text(encoding="utf-8"))["chats"]) == [str(chat_id)]
+    assert summary == {
+        "status": "ok",
+        "output_path": str(out.resolve()),
+        "chats_processed": 1,
+        "chats_skipped": 1,
+        "messages_exported": count,
+    }
+    metadata = (
+        {"chat_title": "Shared chat"}
+        if tool == "export_chat_history"
+        else {"unread_count_at_export": 2}
+    )
+    entry = {
+        "chat_id": chat_id,
+        **metadata,
+        "messages_exported": count,
+        "messages": [{"id": 7, "media": "photo"}] if count else [],
+    }
+    assert out.read_text(encoding="utf-8") == json.dumps(
+        {"chats": {str(chat_id): entry}}, indent=2
+    )
     read_messages.assert_awaited_once()

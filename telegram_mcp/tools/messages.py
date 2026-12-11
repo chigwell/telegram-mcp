@@ -950,8 +950,8 @@ def _date_entity(message: str, format_date: str):
     except ValueError:
         return None, f"format_date '{format_date}' is not a valid date."
     entity = types.MessageEntityFormattedDate(
-        offset=len(message[:idx].encode("utf-16-le")) // 2,
-        length=len(format_date.encode("utf-16-le")) // 2,
+        offset=_utf16_len(message[:idx]),
+        length=_utf16_len(format_date),
         date=date,
         short_date=len(parts) == 2,
         long_date=len(parts) == 3,
@@ -3980,6 +3980,22 @@ async def list_calls(
         )
 
 
+def _poll_option_text(option: Any) -> str:
+    if not isinstance(option, dict):
+        return str(option).strip()
+
+    # A blank preferred field must still reach validation as an empty option.
+    for key in ("option", "text", "value", "title", "label"):
+        value = option.get(key)
+        if value is not None:
+            return str(value).strip()
+
+    for value in option.values():
+        if value is not None and (text := str(value).strip()):
+            return text
+    return ""
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Create Poll", openWorldHint=True, destructiveHint=True)
 )
@@ -4042,26 +4058,9 @@ async def create_poll(
         if not isinstance(options, (list, tuple)):
             return "Error: Poll options must be a list of strings."
 
-        raw_options = options
-        normalized_options: List[str] = []
-        for opt in raw_options:
-            if isinstance(opt, dict):
-                # Try common keys used by LLMs: "option", "text", "value", "title", "label"
-                val = None
-                for key in ("option", "text", "value", "title", "label"):
-                    if key in opt and opt[key] is not None:
-                        val = str(opt[key]).strip()
-                        break
-                if val is None:
-                    # Pick the first non-empty value in the dict
-                    for v in opt.values():
-                        if v is not None and str(v).strip():
-                            val = str(v).strip()
-                            break
-                opt_str = val if val is not None else ""
-            else:
-                opt_str = str(opt).strip()
-
+        normalized_options: list[str] = []
+        for opt in options:
+            opt_str = _poll_option_text(opt)
             if not opt_str:
                 return "Error: Poll options cannot be empty."
             if len(opt_str) > 100:
@@ -4667,6 +4666,19 @@ def _export_records(batch, numeric_id, include_media_metadata):
     return records
 
 
+def _record_export_chat(chats, stats, numeric_id, records, **metadata):
+    """Store a completed chat and count only the messages actually exported."""
+    count = len(records)
+    chats[numeric_id] = {
+        "chat_id": int(numeric_id),
+        **metadata,
+        "messages_exported": count,
+        "messages": records,
+    }
+    stats["chats_processed"] += 1
+    stats["messages_exported"] += count
+
+
 def _write_export(out, result, stats):
     """Write the export file and build the summary both history exports return."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -4773,17 +4785,16 @@ async def export_unread_messages(
                 collected += len(batch)
 
                 # Stop when we've covered the unread range (or hit the end)
-                if len(batch) < 100 or (unread_count and collected >= unread_count):
+                if len(batch) < 100 or collected >= unread_count:
                     break
 
-            result["chats"][numeric_id] = {
-                "chat_id": int(numeric_id),
-                "unread_count_at_export": unread_count,
-                "messages_exported": len(exported_msgs),
-                "messages": exported_msgs,
-            }
-            stats["chats_processed"] += 1
-            stats["messages_exported"] += len(exported_msgs)
+            _record_export_chat(
+                result["chats"],
+                stats,
+                numeric_id,
+                exported_msgs,
+                unread_count_at_export=unread_count,
+            )
 
         # Persist to output file and report the summary
         return _write_export(out, result, stats)
@@ -4902,14 +4913,9 @@ async def export_chat_history(
                 or str(numeric_id)
             )
 
-            result["chats"][numeric_id] = {
-                "chat_id": int(numeric_id),
-                "chat_title": chat_title,
-                "messages_exported": len(exported_msgs),
-                "messages": exported_msgs,
-            }
-            stats["chats_processed"] += 1
-            stats["messages_exported"] += len(exported_msgs)
+            _record_export_chat(
+                result["chats"], stats, numeric_id, exported_msgs, chat_title=chat_title
+            )
 
         # Persist to output file and report the summary
         return _write_export(out, result, stats)

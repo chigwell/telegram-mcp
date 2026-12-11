@@ -155,6 +155,32 @@ async def test_create_poll_options_comma_separated_string(mock_telethon):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        (
+            [
+                {"text": "ignored", "option": " A "},
+                {"option": None, "value": "ignored", "text": "B"},
+                {"empty": " ", "custom": " C ", "other": "ignored"},
+            ],
+            ["A", "B", "C"],
+        ),
+        ("[A, B]", ["[A", "B]"]),
+        ("A, B\nC", ["A, B", "C"]),
+    ],
+)
+async def test_create_poll_option_precedence_and_fallbacks(mock_telethon, options, expected):
+    result = await messages.create_poll(chat_id=12345678, question="Pick one", options=options)
+
+    assert "Poll created successfully" in result
+    (request,) = mock_telethon["sent_requests"]
+    answers = request.media.poll.answers
+    assert [answer.text.text for answer in answers] == expected
+    assert [answer.option for answer in answers] == [bytes([i]) for i in range(len(expected))]
+
+
+@pytest.mark.asyncio
 async def test_create_poll_attributes(mock_telethon):
     res = await messages.create_poll(
         chat_id=12345678,
@@ -215,13 +241,22 @@ async def test_create_poll_validation_too_many_options():
 
 
 @pytest.mark.asyncio
-async def test_create_poll_validation_empty_option():
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["Valid", "  "],
+        [{"option": "Valid"}, {"option": "  ", "text": "ignored"}],
+        [{"option": "Valid"}, {"custom": None, "other": "  "}],
+    ],
+)
+async def test_create_poll_validation_empty_option(mock_telethon, options):
     res = await messages.create_poll(
         chat_id=12345678,
         question="Question",
-        options=["Valid", "  "],
+        options=options,
     )
     assert res == "Error: Poll options cannot be empty."
+    assert mock_telethon["sent_requests"] == []
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -117,29 +118,39 @@ async def test_export_unread_replaces_invalid_previous_json(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_export_skips_chat_with_zero_unread(tmp_path, monkeypatch):
-    """Issue #296: unread_count == 0 must export nothing, not the whole history."""
+@pytest.mark.parametrize(
+    "unread, available, calls",
+    [
+        (0, 150, []),  # Issue #296: never fetch the whole history for a read chat.
+        (100, 150, [(100, 0)]),
+        (101, 150, [(100, 0), (1, 100)]),
+        (101, 7, [(100, 0)]),
+        (101, 100, [(100, 0), (1, 100)]),
+    ],
+)
+async def test_export_unread_pages(tmp_path, monkeypatch, unread, available, calls):
     chat_id = -100123
-    history = [_fake_message(i, f"m{i}") for i in range(1, 351)]
+    history = [_fake_message(i) for i in range(available, 0, -1)]
     client = FakeExportClient(
-        dialogs=[_dialog(chat_id, unread_count=0)],
+        dialogs=[_dialog(chat_id, unread_count=unread)],
         messages_by_chat={chat_id: history},
     )
+    client.send_read_acknowledge = AsyncMock()
     _patch_export(monkeypatch, client, tmp_path)
 
     out = tmp_path / "out.json"
     result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
+
+    assert [(c["limit"], c["add_offset"]) for c in client.get_messages_calls] == calls
+    client.send_read_acknowledge.assert_not_awaited()
+    expected_ids = [msg.id for msg in history[:unread]]
     summary = _summary(result)
-
-    assert client.get_messages_calls == []
     assert summary["chats_processed"] == 1
-    assert summary["messages_exported"] == 0
-
-    data = json.loads(out.read_text(encoding="utf-8"))
-    chat_entry = data["chats"][str(chat_id)]
-    assert chat_entry["unread_count_at_export"] == 0
-    assert chat_entry["messages_exported"] == 0
-    assert chat_entry["messages"] == []
+    assert summary["messages_exported"] == len(expected_ids)
+    entry = json.loads(out.read_text(encoding="utf-8"))["chats"][str(chat_id)]
+    assert entry["unread_count_at_export"] == unread
+    assert entry["messages_exported"] == len(expected_ids)
+    assert [msg["id"] for msg in entry["messages"]] == expected_ids
 
 
 @pytest.mark.asyncio

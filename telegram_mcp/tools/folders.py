@@ -69,6 +69,10 @@ async def _read_folder_limits(cl):
             }
     except Exception:
         pass
+    return _folder_limit_settings(premium, available, values)
+
+
+def _folder_limit_settings(premium, available, values) -> dict:
     keys = {
         "folders": "dialog_filters_limit",
         "chats_per_folder": "dialog_filters_chats_limit",
