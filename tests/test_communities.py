@@ -108,6 +108,31 @@ async def test_list_communities_marks_and_sanitizes(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("photo", "has_photo"),
+    [
+        (types.ChatPhoto(photo_id=123, dc_id=2), True),
+        (types.ChatPhotoEmpty(), False),
+        (None, False),
+    ],
+)
+async def test_community_tools_report_photo_presence(client, photo, has_photo):
+    target = client.joined[0]
+    target.photo = photo
+    client.participant.chats[0].photo = photo
+
+    _, listing = await communities.mcp.call_tool("list_communities", {"account": "default"})
+    _, details = await communities.mcp.call_tool(
+        "get_community_chats", {"community": target.id, "account": "default"}
+    )
+
+    assert parsed(listing["result"])["communities"][0]["has_photo"] is has_photo
+    result = parsed(details["result"])
+    assert result["has_photo"] is has_photo
+    assert [chat["has_photo"] for chat in result["chats"]] == [has_photo, False]
+
+
+@pytest.mark.asyncio
 async def test_tools_handle_empty_joined_communities_response(client):
     client.joined = None
 
