@@ -163,6 +163,16 @@ async def _graph(conn: _StatsConnection, graph: Any, function_name: str) -> Dict
         return {"error": message}
 
 
+async def _load_graphs(
+    conn: _StatsConnection, stats: Any, names: Iterable[str], function_name: str
+) -> Dict[str, Any]:
+    """Load named graphs in response order using the same statistics connection."""
+    return {
+        name: await _graph(conn, getattr(stats, name + _GRAPH_SUFFIX), function_name)
+        for name in names
+    }
+
+
 def _unknown_graphs_error(entity: Any, graphs: Optional[List[str]]) -> Optional[str]:
     """An error for requested graph names this kind of chat never has, else None."""
     if graphs is None:
@@ -390,10 +400,7 @@ async def get_channel_stats(
             result = _summary(stats, entity)
             is_channel = result["type"] == "channel"
 
-            result["graphs"] = {}
-            for name in wanted:
-                graph = getattr(stats, name + _GRAPH_SUFFIX)
-                result["graphs"][name] = await _graph(conn, graph, "get_channel_stats")
+            result["graphs"] = await _load_graphs(conn, stats, wanted, "get_channel_stats")
             result["available_graphs"] = available
 
         result.update(_channel_details(stats) if is_channel else _supergroup_details(stats))
@@ -461,12 +468,9 @@ async def get_message_stats(
             stats, error = await _load_primary_stats(conn, request, chat_id)
             if error is not None:
                 return error
-            graphs = {
-                "views": await _graph(conn, stats.views_graph, "get_message_stats"),
-                "reactions_by_emotion": await _graph(
-                    conn, stats.reactions_by_emotion_graph, "get_message_stats"
-                ),
-            }
+            graphs = await _load_graphs(
+                conn, stats, ("views", "reactions_by_emotion"), "get_message_stats"
+            )
 
         result = {"chat_id": get_marked_id(entity), "message_id": message_id, "graphs": graphs}
         return json.dumps(result, ensure_ascii=False)
