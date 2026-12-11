@@ -343,12 +343,12 @@ async def _folder_membership_error(folder, self_id, cl) -> Optional[str]:
 async def _apply_folder_patch(target, patch, self_id, cl):
     """Build the proposed folder and carry forward the ID used for Saved Messages."""
     updated = copy.deepcopy(target)
-    if "title" in patch:
-        updated.title = TextWithEntities(patch["title"], [])
-    if "title_entities" in patch:
-        updated.title = TextWithEntities(
-            updated.title.text, _title_entities(patch["title_entities"], updated.title.text)
-        )
+    title = patch.get("title")
+    entity_data = patch.get("title_entities")
+    if title is not None or entity_data is not None:
+        text = title if title is not None else updated.title.text
+        entities = _title_entities(entity_data, text) if entity_data is not None else []
+        updated.title = TextWithEntities(text, entities)
     for name in set(_FOLDER_FLAGS) | {"emoticon", "color"}:
         if name in patch:
             setattr(updated, name, patch[name])
