@@ -4773,7 +4773,7 @@ async def export_unread_messages(
                 collected += len(batch)
 
                 # Stop when we've covered the unread range (or hit the end)
-                if len(batch) < 100 or (unread_count and collected >= unread_count):
+                if len(batch) < 100 or collected >= unread_count:
                     break
 
             result["chats"][numeric_id] = {
