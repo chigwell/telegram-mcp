@@ -227,6 +227,11 @@ def parse_scene_times(stderr: str, offset: float) -> List[float]:
     return sorted({round(float(m) + offset, 2) for m in _PTS_TIME.findall(stderr)})
 
 
+def _window_args(start: float, end: float) -> List[str]:
+    """FFmpeg takes a seek time and a duration, both in seconds."""
+    return ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}"]
+
+
 async def scene_times(path: str, start: float, end: float, timeout: float) -> List[float]:
     """Times of picture cuts in [start, end). Decodes the whole window (keyframes alone
     miss most cuts) but scores only a few small frames per second."""
@@ -236,10 +241,7 @@ async def scene_times(path: str, start: float, end: float, timeout: float) -> Li
             ffmpeg,
             "-nostdin",
             "-hide_banner",
-            "-ss",
-            f"{start:.3f}",
-            "-t",
-            f"{end - start:.3f}",
+            *_window_args(start, end),
             *INPUT_LIMITS,
             "-i",
             path,
@@ -369,10 +371,7 @@ async def extract_audio(
             "-nostdin",
             "-loglevel",
             "error",
-            "-ss",
-            f"{start:.3f}",
-            "-t",
-            f"{end - start:.3f}",
+            *_window_args(start, end),
             *INPUT_LIMITS,
             "-i",
             path,

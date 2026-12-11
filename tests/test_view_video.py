@@ -575,11 +575,14 @@ async def test_every_ffmpeg_call_limits_its_input(monkeypatch):
     monkeypatch.setattr(video_tools, "binaries", lambda: ("ffmpeg", "ffprobe"))
     monkeypatch.setattr(video_tools, "_run", _run)
     await video_tools.probe("v.mp4")
-    await video_tools.scene_times("v.mp4", 0, 4, 60)
+    await video_tools.scene_times("v.mp4", 1.23456, 4.56789, 60)
     await video_tools.grab_frame("v.mp4", 1, 60)
-    await video_tools.extract_audio("v.mp4", 0, 4, 60)
+    await video_tools.extract_audio("v.mp4", 1.23456, 4.56789, 60)
     limits = list(video_tools.INPUT_LIMITS)
     assert len(seen) == 5
+    for args in (seen[2], seen[4]):
+        start = args.index("-ss")
+        assert args[start : start + 4] == ["-ss", "1.235", "-t", "3.333"]
     for args in seen:
         before = args[: args.index("v.mp4")]
         if args[0] == "ffmpeg":
