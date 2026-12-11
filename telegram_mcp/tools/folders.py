@@ -986,10 +986,9 @@ def _chatlist_entity_name(entity) -> str:
     return sanitize_name(title) or "-"
 
 
-def _chatlist_entity_line(peer, entities_by_peer_id) -> str:
-    entity = entities_by_peer_id.get(utils.get_peer_id(peer))
+def _chatlist_entity_line(entity, peer_id: int) -> str:
     if entity is None:
-        return f"unknown | - | - | {utils.get_peer_id(peer)}"
+        return f"unknown | - | - | {peer_id}"
     username = getattr(entity, "username", None)
     handle = f"@{sanitize_name(username)}" if username else "-"
     return (
@@ -999,19 +998,19 @@ def _chatlist_entity_line(peer, entities_by_peer_id) -> str:
 
 
 def _chatlist_section(heading, peers, entities_by_peer_id) -> list:
-    visible = [peer for peer in peers if not _hidden_by_allowlist_peer(peer, entities_by_peer_id)]
+    visible = []
+    for peer in peers:
+        peer_id = utils.get_peer_id(peer)
+        entity = entities_by_peer_id.get(peer_id)
+        hidden = _hidden_unknown_peer(peer) if entity is None else _hidden_by_allowlist(entity)
+        if not hidden:
+            visible.append((entity, peer_id))
+
     lines = [f"{heading} ({len(visible)}):"]
-    lines.extend(f"- {_chatlist_entity_line(peer, entities_by_peer_id)}" for peer in visible)
+    lines.extend(f"- {_chatlist_entity_line(entity, peer_id)}" for entity, peer_id in visible)
     if len(visible) < len(peers):
         lines.append(f"({len(peers) - len(visible)} more hidden by the chat allowlist)")
     return lines
-
-
-def _hidden_by_allowlist_peer(peer, entities_by_peer_id) -> bool:
-    entity = entities_by_peer_id.get(utils.get_peer_id(peer))
-    if entity is None:
-        return _hidden_unknown_peer(peer)
-    return _hidden_by_allowlist(entity)
 
 
 @mcp.tool(
