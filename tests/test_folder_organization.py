@@ -689,11 +689,29 @@ async def test_overlap_reported_before_peer_limit(client):
 
 
 @pytest.mark.asyncio
-async def test_empty_inclusion_rejected_without_deleting(client):
+@pytest.mark.parametrize(
+    "rule", [None, "contacts", "non_contacts", "groups", "broadcasts", "bots"]
+)
+async def test_update_without_explicit_peers_requires_an_inclusion_rule(client, rule):
     patch = {flag: False for flag in ("contacts", "non_contacts", "groups", "broadcasts", "bots")}
     patch.update(include_chat_ids=[], pinned_chat_ids=[])
-    assert "inclusion rule" in await folders.update_folder(2, patch)
-    assert [type(r) for r in client.requests] == [functions.messages.GetDialogFiltersRequest]
+    if rule is not None:
+        patch[rule] = True
+
+    result = await folders.update_folder(2, patch)
+    if rule is None:
+        assert result == "Error: folder needs at least one included peer or inclusion rule."
+        assert [type(r) for r in client.requests] == [functions.messages.GetDialogFiltersRequest]
+        return
+
+    assert parsed(result)["changed"] is True
+    assert [type(r) for r in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+        functions.messages.GetDialogFiltersRequest,
+        functions.messages.UpdateDialogFilterRequest,
+    ]
+    assert getattr(client.updates[0].filter, rule) is True
 
 
 @pytest.mark.asyncio
