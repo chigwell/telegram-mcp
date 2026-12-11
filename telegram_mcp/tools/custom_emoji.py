@@ -77,17 +77,14 @@ async def get_custom_emoji_packs(
         await ensure_connected(cl)
 
         if query and query.strip():
-            result = await cl(
-                functions.messages.SearchEmojiStickerSetsRequest(q=query.strip(), hash=0)
-            )
-            raw_sets = getattr(result, "sets", []) or []
+            request = functions.messages.SearchEmojiStickerSetsRequest(q=query.strip(), hash=0)
         elif featured:
-            result = await cl(functions.messages.GetFeaturedEmojiStickersRequest(hash=0))
-            raw_sets = getattr(result, "sets", []) or []
+            request = functions.messages.GetFeaturedEmojiStickersRequest(hash=0)
         else:
-            result = await cl(functions.messages.GetEmojiStickersRequest(hash=0))
-            raw_sets = getattr(result, "sets", []) or []
+            request = functions.messages.GetEmojiStickersRequest(hash=0)
 
+        result = await cl(request)
+        raw_sets = getattr(result, "sets", []) or []
         packs = []
         for item in raw_sets:
             s = getattr(item, "set", item)
