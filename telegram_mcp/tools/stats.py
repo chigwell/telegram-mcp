@@ -173,14 +173,12 @@ async def _load_graphs(
     }
 
 
-def _unknown_graphs_error(entity: Any, graphs: List[str]) -> Optional[str]:
+def _unknown_graphs_error(stats_class: type, kind: str, graphs: List[str]) -> Optional[str]:
     """An error for requested graph names this kind of chat never has, else None."""
-    stats_class = stats_types.BroadcastStats if entity.broadcast else stats_types.MegagroupStats
     known = _graph_names(inspect.signature(stats_class.__init__).parameters)
     unknown = [name for name in graphs if name not in known]
     if not unknown:
         return None
-    kind = "channels" if entity.broadcast else "supergroups"
     return (
         f"Error: no graph(s) {', '.join(map(str, unknown))} for {kind}. "
         f"Available: {', '.join(known)}."
@@ -306,15 +304,17 @@ async def _prepare_stats_request(
             if message_id is None
             else functions.stats.GetMessageStatsRequest
         )
+        stats_class, kind = stats_types.BroadcastStats, "channels"
     elif is_channel and message_id is None and entity.megagroup:
         request_type = functions.stats.GetMegagroupStatsRequest
+        stats_class, kind = stats_types.MegagroupStats, "supergroups"
     elif message_id is not None:
         return "Error: message statistics are only available for channel posts."
     else:
         return "Error: statistics are only available for channels and supergroups."
 
     if graphs is not None:
-        error = _unknown_graphs_error(entity, graphs)
+        error = _unknown_graphs_error(stats_class, kind, graphs)
         if error is not None:
             return error
 
