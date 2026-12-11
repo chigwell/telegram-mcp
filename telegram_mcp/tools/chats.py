@@ -845,6 +845,25 @@ async def delete_forum_topic(
         return log_and_format_error("delete_forum_topic", e, chat_id=chat_id, topic_id=topic_id)
 
 
+async def _dialog_description(cl, entity):
+    """Fetch one dialog's description, keeping failures local to that dialog."""
+    about_text = ""
+    try:
+        if isinstance(entity, Channel):
+            full = await cl(functions.channels.GetFullChannelRequest(channel=entity))
+            about_text = getattr(full.full_chat, "about", "") or ""
+        elif isinstance(entity, Chat):
+            full = await cl(functions.messages.GetFullChatRequest(chat_id=entity.id))
+            about_text = getattr(full.full_chat, "about", "") or ""
+        elif isinstance(entity, User):
+            full = await cl(functions.users.GetFullUserRequest(id=entity))
+            about_text = getattr(full.full_user, "about", "") or ""
+    except Exception:
+        logger.warning("list_chats: failed to fetch one chat description")
+        about_text = "<error fetching description>"
+    return about_text
+
+
 @mcp.tool(annotations=ToolAnnotations(title="List Chats", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def list_chats(
@@ -979,21 +998,7 @@ async def list_chats(
             # so one failure (permissions, flood, etc.) doesn't abort the whole
             # listing.
             if with_about:
-                about_text = ""
-                try:
-                    if isinstance(entity, Channel):
-                        full = await cl(functions.channels.GetFullChannelRequest(channel=entity))
-                        about_text = getattr(full.full_chat, "about", "") or ""
-                    elif isinstance(entity, Chat):
-                        full = await cl(functions.messages.GetFullChatRequest(chat_id=entity.id))
-                        about_text = getattr(full.full_chat, "about", "") or ""
-                    elif isinstance(entity, User):
-                        full = await cl(functions.users.GetFullUserRequest(id=entity))
-                        about_text = getattr(full.full_user, "about", "") or ""
-                except Exception:
-                    logger.warning("list_chats: failed to fetch one chat description")
-                    about_text = "<error fetching description>"
-
+                about_text = await _dialog_description(cl, entity)
                 record["about"] = sanitize_user_content(about_text, max_length=200)
 
             if include_last_message:
