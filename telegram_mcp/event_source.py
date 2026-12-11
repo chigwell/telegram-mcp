@@ -214,6 +214,17 @@ def replay_options(params):
     return age
 
 
+def capture_replay_window(cursor_value=None, max_age=None):
+    """Freeze the age filter for history only, leaving later events eligible."""
+    from telegram_mcp.tools import events
+
+    return {
+        "max_age": max_age if cursor_value is not None else None,
+        "replay_head": events._event_seq,
+        "replay_time": time.time(),
+    }
+
+
 def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_time=None):
     """Count matching occurrences, and never advance over an unread matching event."""
     from telegram_mcp.tools import events
