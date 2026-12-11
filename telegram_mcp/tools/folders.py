@@ -25,6 +25,8 @@ _FOLDER_RULE_FLAGS = (
     "exclude_archived",
 )
 _FOLDER_FLAGS = (*_FOLDER_RULE_FLAGS, "title_noanimate")
+_FOLDER_DISPLAY_OPTIONS = ("emoticon", "color", "title_noanimate")
+_FOLDER_OPTIONAL_FIELDS = (*_FOLDER_DISPLAY_OPTIONS, *_FOLDER_RULE_FLAGS)
 _PEER_FIELDS = {
     "include_chat_ids": "include_peers",
     "pinned_chat_ids": "pinned_peers",
@@ -141,15 +143,13 @@ def _folder_state(f, self_id=None):
     definition = {
         "title": _folder_title_text(f.title),
         "title_entities": [entity.to_dict() for entity in getattr(f.title, "entities", [])],
-        "emoticon": getattr(f, "emoticon", None),
-        "color": getattr(f, "color", None),
-        "title_noanimate": getattr(f, "title_noanimate", None),
+        **{name: getattr(f, name, None) for name in _FOLDER_DISPLAY_OPTIONS},
     }
     for name, field in _PEER_FIELDS.items():
         if hasattr(f, field):
             definition[name] = [_stable_peer_id(peer, self_id) for peer in getattr(f, field)]
     if not shared:
-        definition.update({name: getattr(f, name, None) for name in _FOLDER_FLAGS})
+        definition.update({name: getattr(f, name, None) for name in _FOLDER_RULE_FLAGS})
     state = {
         "id": f.id,
         "type": "shared" if shared else "private",
@@ -238,9 +238,7 @@ def _validate_folder_patch(folder_id, patch):
         raise _FolderValidationError(
             "Error: folder_id must be an existing private folder ID (2..2147483647)."
         )
-    allowed = (
-        set(_FOLDER_FLAGS) | set(_PEER_FIELDS) | {"title", "title_entities", "emoticon", "color"}
-    )
+    allowed = {*_FOLDER_OPTIONAL_FIELDS, *_PEER_FIELDS, "title", "title_entities"}
     if not isinstance(patch, dict) or set(patch) - allowed:
         raise _FolderValidationError("Error: patch contains unsupported folder fields.")
     if "title" in patch:
@@ -353,7 +351,7 @@ async def _apply_folder_patch(target, patch, self_id, cl):
         text = title if title is not None else updated.title.text
         entities = _title_entities(entity_data, text) if entity_data is not None else []
         updated.title = TextWithEntities(text, entities)
-    for name in set(_FOLDER_FLAGS) | {"emoticon", "color"}:
+    for name in _FOLDER_OPTIONAL_FIELDS:
         if name in patch:
             setattr(updated, name, patch[name])
     known = {
