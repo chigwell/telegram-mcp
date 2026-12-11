@@ -936,9 +936,8 @@ async def reorder_folders(folder_ids: List[int], account: Optional[str] = None) 
             if fid not in existing_ids:
                 return f"Folder ID {fid} not found. Use list_folders to see available folders."
 
-        # Validate all existing folders are included
-        if set(folder_ids) != existing_ids:
-            missing = existing_ids - set(folder_ids)
+        missing = existing_ids - set(folder_ids)
+        if missing:
             return f"All folder IDs must be included. Missing: {missing}"
 
         # Reorder

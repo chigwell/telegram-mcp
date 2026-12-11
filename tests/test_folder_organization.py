@@ -249,6 +249,7 @@ def test_find_folder_accepts_private_and_shared_filters_in_order():
         ([3, 2, 3], "Folders reordered: [3, 2, 3]", True),
         ([3], "All folder IDs must be included. Missing: {2}", False),
         ([3, 0, 2], "Folder ID 0 not found. Use list_folders to see available folders.", False),
+        ([3, 9, 0], "Folder ID 9 not found. Use list_folders to see available folders.", False),
     ],
 )
 async def test_reorder_folders_uses_private_and_shared_filters(
@@ -263,7 +264,8 @@ async def test_reorder_folders_uses_private_and_shared_filters(
     monkeypatch.setattr(folders, "get_client", lambda account=None: cl)
     monkeypatch.setattr(folders, "ensure_connected", AsyncMock())
 
-    assert await folders.reorder_folders(folder_ids) == expected
+    _, response = await folders.mcp.call_tool("reorder_folders", {"folder_ids": folder_ids})
+    assert response["result"] == expected
     requests = [functions.messages.GetDialogFiltersRequest()]
     if writes_order:
         requests.append(functions.messages.UpdateDialogFiltersOrderRequest(order=folder_ids))
