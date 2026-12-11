@@ -125,6 +125,51 @@ async def test_channel_reports_missing_invitees(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_add_action", [False, True])
+async def test_channel_counts_add_actions_or_falls_back_to_missing_invitees(
+    monkeypatch, has_add_action
+):
+    channel = types.Channel(id=777, title="Announcements", photo=None, date=None)
+    user_ids = [41, 42, 43]
+    client = FakeInviteClient()
+    updates = [
+        SimpleNamespace(),
+        SimpleNamespace(
+            message=SimpleNamespace(
+                action=types.MessageActionChatCreate(title="Announcements", users=[41, 42])
+            )
+        ),
+    ]
+    if has_add_action:
+        updates.append(
+            SimpleNamespace(
+                message=SimpleNamespace(action=types.MessageActionChatAddUser(users=[41]))
+            )
+        )
+    response = types.messages.InvitedUsers(
+        updates=types.Updates(updates=updates, users=[], chats=[], date=None, seq=0),
+        missing_invitees=[types.MissingInvitee(user_id=43)],
+    )
+    monkeypatch.setattr(client, "_invited_users", lambda ids: response)
+    _patch(
+        monkeypatch,
+        client,
+        {777: channel, **{uid: SimpleNamespace(id=uid) for uid in user_ids}},
+    )
+
+    result = await groups.invite_to_group(group_id=777, user_ids=user_ids)
+
+    (request,) = client.requests
+    assert isinstance(request, functions.channels.InviteToChannelRequest)
+    assert [user.id for user in request.users] == user_ids
+    assert result == (
+        "Successfully invited 1 users to Announcements (1 already a participant) (not added: 43)"
+        if has_add_action
+        else "Successfully invited 2 users to Announcements (not added: 43)"
+    )
+
+
+@pytest.mark.asyncio
 async def test_basic_group_reports_missing_invitees(monkeypatch):
     group = SimpleNamespace(id=555, title="Basic Group")
     u1, u2 = SimpleNamespace(id=41), SimpleNamespace(id=42)
