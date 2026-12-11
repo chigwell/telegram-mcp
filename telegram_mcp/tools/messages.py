@@ -1480,14 +1480,18 @@ async def _keyboard_message(cl, entity, message_id, limit):
     if msg is None:
         return None, None
     keyboard = keyboard_of(msg)
-    if keyboard is None:
-        # Telethon sometimes drops reply_markup from a fetch by id (bot DMs); the
-        # same message in recent history still carries it.
-        recent = await cl.get_messages(entity, limit=_KEYBOARD_HISTORY_LIMIT)
-        same = next((m for m in recent if m.id == msg.id and keyboard_of(m)), None)
-        if same:
-            return same, keyboard_of(same)
-    return msg, keyboard
+    if keyboard is not None:
+        return msg, keyboard
+
+    # Telethon sometimes drops reply_markup from a fetch by id (bot DMs); the
+    # same message in recent history still carries it.
+    for candidate in await cl.get_messages(entity, limit=_KEYBOARD_HISTORY_LIMIT):
+        if candidate.id != msg.id:
+            continue
+        keyboard = keyboard_of(candidate)
+        if keyboard is not None:
+            return candidate, keyboard
+    return msg, None
 
 
 def _int_or_error(value, name):
@@ -4562,39 +4566,37 @@ async def get_drafts(account: Optional[str] = None) -> str:
             }
         has_blocked_usernames = any(isinstance(x, str) for x in get_blocked_chat_ids())
 
-        # GetAllDraftsRequest returns Updates object with updates array
-        if hasattr(result, "updates"):
-            for update in result.updates:
-                if hasattr(update, "draft") and update.draft:
-                    draft = update.draft
-                    peer_id = None
+        for update in getattr(result, "updates", ()):
+            draft = getattr(update, "draft", None)
+            if not draft:
+                continue
 
-                    # Extract peer ID based on type
-                    if hasattr(update, "peer"):
-                        peer = update.peer
-                        if hasattr(peer, "user_id"):
-                            peer_id = peer.user_id
-                        elif hasattr(peer, "chat_id"):
-                            peer_id = -peer.chat_id
-                        elif hasattr(peer, "channel_id"):
-                            peer_id = -1000000000000 - peer.channel_id
+            peer = getattr(update, "peer", None)
+            if hasattr(peer, "user_id"):
+                peer_id = peer.user_id
+            elif hasattr(peer, "chat_id"):
+                peer_id = -peer.chat_id
+            elif hasattr(peer, "channel_id"):
+                peer_id = -1000000000000 - peer.channel_id
+            else:
+                peer_id = None
 
-                    if policy_enabled and peer_id is not None:
-                        chat = entities_by_id.get(peer_id)
-                        if chat is None and has_blocked_usernames:
-                            try:
-                                chat = await resolve_entity(peer_id, cl)
-                            except Exception:
-                                pass
-                        if not is_chat_allowed(peer_id, chat):
-                            continue
-                        allowed_topics = get_allowed_topics(peer_id, chat)
-                        # A forum draft names its topic in top_msg_id; General has none.
-                        draft_topic = getattr(update, "top_msg_id", None) or GENERAL_TOPIC_ID
-                        if allowed_topics is not None and draft_topic not in allowed_topics:
-                            continue
+            if policy_enabled and peer_id is not None:
+                chat = entities_by_id.get(peer_id)
+                if chat is None and has_blocked_usernames:
+                    try:
+                        chat = await resolve_entity(peer_id, cl)
+                    except Exception:
+                        pass
+                if not is_chat_allowed(peer_id, chat):
+                    continue
+                allowed_topics = get_allowed_topics(peer_id, chat)
+                # A forum draft names its topic in top_msg_id; General has none.
+                draft_topic = getattr(update, "top_msg_id", None) or GENERAL_TOPIC_ID
+                if allowed_topics is not None and draft_topic not in allowed_topics:
+                    continue
 
-                    drafts_info.append(_draft_record(draft, peer_id))
+            drafts_info.append(_draft_record(draft, peer_id))
 
         if not drafts_info:
             return "No drafts found."
@@ -4664,6 +4666,24 @@ def _export_access_error(chat_id, entity, tool_name):
     if topic_limit is not None:
         return {"error": topic_limited_tool_message(chat_id, topic_limit, tool_name)}
     return None
+
+
+async def _iter_export_chats(cl, chat_ids, chats, stats, *, resume, tool_name):
+    """Yield chats to read, recording access refusals and resume skips in order."""
+    for raw_id in chat_ids:
+        chat_id = _numeric_chat_id(raw_id)
+        entity = await resolve_entity(chat_id, cl)
+        refusal = _export_access_error(chat_id, entity, tool_name)
+        if refusal is not None:
+            chats[str(chat_id)] = refusal
+            continue
+
+        numeric_id = str(get_marked_id(entity))
+        if resume and numeric_id in chats:
+            stats["chats_skipped"] += 1
+            continue
+
+        yield entity, numeric_id
 
 
 def _export_records(batch, numeric_id, include_media_metadata):
@@ -4753,21 +4773,9 @@ async def export_unread_messages(
 
         stats = {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0}
 
-        for raw_id in chat_ids:
-            raw_id = _numeric_chat_id(raw_id)
-            entity = await resolve_entity(raw_id, cl)
-            refusal = _export_access_error(raw_id, entity, "export_unread_messages")
-            if refusal is not None:
-                result["chats"][str(raw_id)] = refusal
-                continue
-
-            numeric_id = str(get_marked_id(entity))
-
-            # Resume: skip already-exported chats
-            if resume and numeric_id in result["chats"]:
-                stats["chats_skipped"] += 1
-                continue
-
+        async for entity, numeric_id in _iter_export_chats(
+            cl, chat_ids, result["chats"], stats, resume=resume, tool_name="export_unread_messages"
+        ):
             # Fetch dialog state to get unread_count for this chat
             try:
                 unread_count = 0
@@ -4891,21 +4899,9 @@ async def export_chat_history(
 
         chat_list = chat_id if isinstance(chat_id, list) else [chat_id]
 
-        for raw_id in chat_list:
-            raw_id = _numeric_chat_id(raw_id)
-            entity = await resolve_entity(raw_id, cl)
-            refusal = _export_access_error(raw_id, entity, "export_chat_history")
-            if refusal is not None:
-                result["chats"][str(raw_id)] = refusal
-                continue
-
-            numeric_id = str(get_marked_id(entity))
-
-            # Resume: skip already-exported chats
-            if resume and numeric_id in result["chats"]:
-                stats["chats_skipped"] += 1
-                continue
-
+        async for entity, numeric_id in _iter_export_chats(
+            cl, chat_list, result["chats"], stats, resume=resume, tool_name="export_chat_history"
+        ):
             exported_msgs: list = []
             collected = 0
             offset_id = 0

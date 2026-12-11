@@ -1,5 +1,6 @@
 """Profile MCP tools."""
 
+from telegram_mcp.photo_source import current_avatar_id as _current_avatar_id
 from telegram_mcp.photo_source import fetch_user_photo_page
 from telegram_mcp.runtime import *
 
@@ -136,6 +137,13 @@ async def delete_profile_photo(
         return log_and_format_error("delete_profile_photo", e, photo_id=photo_id)
 
 
+_PRIVACY_KEY_TYPES = {
+    "status": types.InputPrivacyKeyStatusTimestamp,
+    "phone": types.InputPrivacyKeyPhoneNumber,
+    "profile_photo": types.InputPrivacyKeyProfilePhoto,
+}
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Privacy Settings", openWorldHint=True, readOnlyHint=True
@@ -149,12 +157,10 @@ async def get_privacy_settings(account: Optional[str] = None) -> str:
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        # Import needed types directly
-        from telethon.tl.types import InputPrivacyKeyStatusTimestamp
 
         try:
             settings = await cl(
-                functions.account.GetPrivacyRequest(key=InputPrivacyKeyStatusTimestamp())
+                functions.account.GetPrivacyRequest(key=_PRIVACY_KEY_TYPES["status"]())
             )
             return str(settings)
         except TypeError as e:
@@ -218,12 +224,11 @@ def _merged_privacy_rules(current, allow, disallow):
             bucket.update((user_id, known[user_id]) for user_id in rule.users)
         else:
             rest.append(_input_privacy_rule(rule))
-    for user in allow:
-        disallowed.pop(user.user_id, None)
-        allowed[user.user_id] = user
-    for user in disallow:
-        allowed.pop(user.user_id, None)
-        disallowed[user.user_id] = user
+    # Apply disallow second so it wins when both lists name the same user.
+    for users, target, opposite in ((allow, allowed, disallowed), (disallow, disallowed, allowed)):
+        for user in users:
+            opposite.pop(user.user_id, None)
+            target[user.user_id] = user
     rules = []
     if allowed:
         rules.append(types.InputPrivacyValueAllowUsers(users=list(allowed.values())))
@@ -263,22 +268,17 @@ async def set_privacy_settings(
     """
     try:
         cl = get_client(account)
-        key_mapping = {
-            "status": types.InputPrivacyKeyStatusTimestamp,
-            "phone": types.InputPrivacyKeyPhoneNumber,
-            "profile_photo": types.InputPrivacyKeyProfilePhoto,
-        }
-        if key not in key_mapping:
+        if key not in _PRIVACY_KEY_TYPES:
             return (
                 f"Error: Unsupported privacy key '{key}'. "
-                f"Supported keys: {', '.join(key_mapping.keys())}"
+                f"Supported keys: {', '.join(_PRIVACY_KEY_TYPES)}"
             )
         if not allow_users and not disallow_users:
             return (
                 "Error: Pass allow_users and/or disallow_users. This tool only adds "
                 "exceptions; the main choice is changed in the Telegram app."
             )
-        privacy_key = key_mapping[key]()
+        privacy_key = _PRIVACY_KEY_TYPES[key]()
 
         allow = await _resolve_privacy_users(allow_users, cl)
         disallow = await _resolve_privacy_users(disallow_users, cl)
@@ -308,10 +308,6 @@ def _additional_usernames(user) -> list:
         for entry in collectible_usernames
         if getattr(entry, "username", None) and entry.username != primary_username
     ]
-
-
-def _current_avatar_id(user):
-    return getattr(getattr(user, "photo", None), "photo_id", None)
 
 
 def _flags_that_are_set(user, flag_names) -> dict:
@@ -371,6 +367,22 @@ def _business_profile(full_user) -> dict:
     return profile
 
 
+async def _resolve_personal_channel(cl, full_user) -> Optional[str]:
+    """Return the public link, or the channel ID when the link is unavailable."""
+    channel_id = getattr(full_user, "personal_channel_id", None)
+    if not channel_id:
+        return None
+
+    try:
+        channel = await cl.get_entity(channel_id)
+        username = getattr(channel, "username", None)
+        if username:
+            return f"https://t.me/{username}"
+    except Exception:
+        pass
+    return str(channel_id)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Get Full User", openWorldHint=True, readOnlyHint=True)
 )
@@ -399,18 +411,7 @@ async def get_full_user(username: Union[int, str], account: Optional[str] = None
         user = full.users[0] if full.users else None
         full_user = full.full_user
 
-        personal_channel_id = getattr(full_user, "personal_channel_id", None)
-        personal_channel = None
-        if personal_channel_id:
-            try:
-                ch = await cl.get_entity(personal_channel_id)
-                ch_username = getattr(ch, "username", None)
-                personal_channel = (
-                    f"https://t.me/{ch_username}" if ch_username else str(personal_channel_id)
-                )
-            except Exception:
-                personal_channel = str(personal_channel_id)
-
+        personal_channel = await _resolve_personal_channel(cl, full_user)
         birthday_str = _birthday_string(full_user)
 
         result = {

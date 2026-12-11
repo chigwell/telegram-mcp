@@ -229,6 +229,27 @@ async def test_view_video_without_transcript(tool):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cuts", "expected"),
+    [
+        ([2.49, 2.5, 10.5], [0.5, 2.5, 10.5]),
+        ([7.5, 3.5, 10.5], [0.5, 7.5, 10.5]),
+    ],
+    ids=["minimum-gap-is-inclusive", "equal-distance-keeps-first-cut"],
+)
+async def test_view_video_selects_cuts_in_distance_order(tool, monkeypatch, cuts, expected):
+    async def _scenes(path, start, end, timeout):
+        return cuts
+
+    monkeypatch.setattr(video_tools, "scene_times", _scenes)
+    text, _, _ = _split(
+        await media.view_video(-100123, 77, end=12, transcribe=False, max_frames=3)
+    )
+    assert tool.calls == [("frame", at) for at in expected]
+    assert "3 frame(s), 2 at picture changes" in text
+
+
+@pytest.mark.asyncio
 async def test_view_video_caps_frames(tool):
     _, _, images = _split(await media.view_video(-100123, 77, max_frames=500))
     assert len(images) <= video_tools.MAX_FRAMES
@@ -420,6 +441,37 @@ async def test_streamed_webm_without_duration_is_measured(tmp_path):
     assert info.duration is not None and 2.5 < info.duration <= 3.0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [None, asyncio.TimeoutError, video_tools.OutputTooLarge])
+async def test_probe_preserves_metadata_when_packet_scan_fails(monkeypatch, error):
+    calls = []
+
+    async def _run(args, timeout, **kwargs):
+        calls.append((args, timeout, kwargs))
+        if "json" in args:
+            return (
+                0,
+                b'{"streams": [{"codec_type": "video", "width": 160, "height": 120},'
+                b'{"codec_type": "audio"}]}',
+                b"",
+            )
+        if error is not None:
+            raise error()
+        return 1, b"0,1\n1,1\n", b"read error"
+
+    monkeypatch.setattr(video_tools, "binaries", lambda: ("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(video_tools, "_run", _run)
+
+    info = await video_tools.probe("stream.webm", timeout=10)
+
+    assert info == video_tools.VideoInfo(None, 160, 120, True, True)
+    assert len(calls) == 2
+    args, timeout, limits = calls[1]
+    assert "packet=pts_time,duration_time" in args
+    assert timeout == 5
+    assert limits == {"max_stdout": 16 * 1048576}
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
 @pytest.mark.asyncio
 async def test_output_cap_kills_the_process():
@@ -427,6 +479,44 @@ async def test_output_cap_kills_the_process():
     args += ["sine=duration=600", "-f", "s16le", "pipe:1"]
     with pytest.raises(video_tools.OutputTooLarge):
         await video_tools._run(args, 60, max_stdout=100_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "packets, duration",
+    [(b"12,3\nN/A,90\n10,N/A\n14\n", 5.0), (b"N/A,N/A\n", None)],
+    ids=["out-of-order", "no-usable-timestamps"],
+)
+async def test_view_video_uses_packet_duration(request, monkeypatch, packets, duration):
+    probe = video_tools.probe
+    tool = request.getfixturevalue("tool")
+    tool.msg = _video_msg(file=SimpleNamespace(ext=".webm", mime_type="video/webm", size=10))
+
+    async def _run(args, timeout, **kwargs):
+        if "json" in args:
+            return 0, b'{"streams":[{"codec_type":"video","width":640,"height":360}]}', b""
+        assert "packet=pts_time,duration_time" in args
+        return 0, packets, b""
+
+    monkeypatch.setattr(video_tools, "probe", probe)
+    monkeypatch.setattr(video_tools, "_run", _run)
+
+    blocks = await media.mcp.call_tool(
+        "view_video", {"chat_id": -100123, "message_id": 77, "transcribe": False}
+    )
+
+    assert tool.downloads == 1
+    if duration is None:
+        assert [block.text for block in blocks] == [
+            "Message 77: the video's length is unknown; pass end (seconds) to say how far to look."
+        ]
+        assert tool.calls == []
+    else:
+        assert blocks[0].text.splitlines()[0] == (
+            "Video 77: 0:05 long, 640x360. Looking at 0:00-0:05."
+        )
+        assert any(block.type == "image" for block in blocks)
+        assert ("scenes", 0.0, duration) in tool.calls
 
 
 @pytest.mark.asyncio
@@ -517,6 +607,19 @@ def test_packet_span_includes_the_last_frame():
 
 
 @pytest.mark.asyncio
+async def test_run_keeps_both_byte_streams_and_the_exit_code():
+    import sys
+
+    code = (
+        "import sys; sys.stdout.buffer.write(b'frame\\x00'); "
+        "sys.stderr.buffer.write(b'\\xffdiagnostic\\n'); sys.exit(3)"
+    )
+    assert await video_tools._run(
+        [sys.executable, "-c", code], 5, max_stdout=6, max_stderr=12
+    ) == (3, b"frame\x00", b"\xffdiagnostic\n")
+
+
+@pytest.mark.asyncio
 async def test_run_deadline_covers_process_exit():
     """A child that closes its pipes and lingers is still killed at the deadline."""
     import sys
@@ -554,17 +657,47 @@ async def test_every_ffmpeg_call_limits_its_input(monkeypatch):
     monkeypatch.setattr(video_tools, "binaries", lambda: ("ffmpeg", "ffprobe"))
     monkeypatch.setattr(video_tools, "_run", _run)
     await video_tools.probe("v.mp4")
-    await video_tools.scene_times("v.mp4", 0, 4, 60)
+    await video_tools.scene_times("v.mp4", 1.23456, 4.56789, 60)
     await video_tools.grab_frame("v.mp4", 1, 60)
-    await video_tools.extract_audio("v.mp4", 0, 4, 60)
+    await video_tools.extract_audio("v.mp4", 1.23456, 4.56789, 60)
     limits = list(video_tools.INPUT_LIMITS)
     assert len(seen) == 5
-    for args in seen:
+    assert seen[0] == [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height,duration",
+        "-of",
+        "json",
+        *limits,
+        "v.mp4",
+    ]
+    assert seen[1] == [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=pts_time,duration_time",
+        "-of",
+        "csv=p=0",
+        *limits,
+        "v.mp4",
+    ]
+    for args in (seen[2], seen[4]):
+        start = args.index("-ss")
+        assert args[start : start + 4] == ["-ss", "1.235", "-t", "3.333"]
+    frame_args = seen[3]
+    assert frame_args[frame_args.index("-ss") : frame_args.index("-i")] == [
+        "-ss",
+        "1.000",
+        *limits,
+    ]
+    for args in seen[2:]:
         before = args[: args.index("v.mp4")]
-        if args[0] == "ffmpeg":
-            assert before[-1] == "-i"
-            before = before[:-1]
-        assert before[-len(limits) :] == limits, args
+        assert before[-(len(limits) + 1) :] == [*limits, "-i"], args
 
 
 HLS_PLAYLIST = "#EXTM3U\n#EXT-X-TARGETDURATION:12\n#EXTINF:12,\nother.mp4\n#EXT-X-ENDLIST\n"

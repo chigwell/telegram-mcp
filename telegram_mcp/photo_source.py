@@ -48,7 +48,8 @@ def validate_source(source: str) -> str:
     return normalised_source
 
 
-def _current_photo_id(entity: Any) -> Optional[int]:
+def current_avatar_id(entity: Any) -> Optional[int]:
+    """Read the current avatar ID from the peer's photo metadata."""
     entity_photo = getattr(entity, "photo", None)
     return getattr(entity_photo, "photo_id", None)
 
@@ -64,17 +65,24 @@ async def fetch_user_photo_page(client, user, limit: int, *, offset: int = 0):
     )
 
 
+def _avatar_reference(
+    photo: Any, current_photo_id: Optional[int], *, date_source: Any
+) -> PhotoReference:
+    """Describe an avatar using the timestamp from its history entry."""
+    identifier = photo.id
+    return PhotoReference(
+        identifier=identifier,
+        photo=photo,
+        is_current=identifier == current_photo_id,
+        taken_at=getattr(date_source, "date", None),
+    )
+
+
 async def _list_user_avatar_references(client, entity, limit: int) -> List[PhotoReference]:
     retrieved = await fetch_user_photo_page(client, entity, limit)
-    current_photo_id = _current_photo_id(entity)
+    current_photo_id = current_avatar_id(entity)
     return [
-        PhotoReference(
-            identifier=photo.id,
-            photo=photo,
-            is_current=photo.id == current_photo_id,
-            taken_at=getattr(photo, "date", None),
-        )
-        for photo in retrieved.photos
+        _avatar_reference(photo, current_photo_id, date_source=photo) for photo in retrieved.photos
     ]
 
 
@@ -82,21 +90,14 @@ async def _list_chat_avatar_references(client, entity, limit: int) -> List[Photo
     service_messages = await client.get_messages(
         entity, limit=limit, filter=types.InputMessagesFilterChatPhotos()
     )
-    current_photo_id = _current_photo_id(entity)
+    current_photo_id = current_avatar_id(entity)
 
     references: List[PhotoReference] = []
     for message in service_messages:
         changed_photo = getattr(getattr(message, "action", None), "photo", None)
         if changed_photo is None:
             continue
-        references.append(
-            PhotoReference(
-                identifier=changed_photo.id,
-                photo=changed_photo,
-                is_current=changed_photo.id == current_photo_id,
-                taken_at=getattr(message, "date", None),
-            )
-        )
+        references.append(_avatar_reference(changed_photo, current_photo_id, date_source=message))
     return references
 
 

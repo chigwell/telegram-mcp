@@ -18,7 +18,7 @@ import io
 import json
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple
 
 DEFAULT_FRAMES = 8
@@ -74,12 +74,13 @@ def binaries() -> Tuple[str, str]:
     return ffmpeg, ffprobe
 
 
-async def _drain(stream, limit: int, chunks: list) -> None:
+async def _drain(stream: asyncio.StreamReader, limit: int) -> bytes:
+    chunks = []
     total = 0
     while True:
         chunk = await stream.read(65536)
         if not chunk:
-            return
+            return b"".join(chunks)
         total += len(chunk)
         if total > limit:
             raise OutputTooLarge(f"output above {limit} bytes")
@@ -103,16 +104,14 @@ async def _run(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out: list = []
-    err: list = []
     readers = [
-        asyncio.ensure_future(_drain(proc.stdout, max_stdout, out)),
-        asyncio.ensure_future(_drain(proc.stderr, max_stderr, err)),
+        asyncio.ensure_future(_drain(proc.stdout, max_stdout)),
+        asyncio.ensure_future(_drain(proc.stderr, max_stderr)),
     ]
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout  # one deadline for the pipes and the exit
     try:
-        await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout)
+        out, err = await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout)
         code = await asyncio.wait_for(proc.wait(), timeout=max(0.0, deadline - loop.time()))
     except BaseException:
         for reader in readers:
@@ -122,7 +121,7 @@ async def _run(
             await proc.wait()
         await asyncio.gather(*readers, return_exceptions=True)
         raise
-    return code, b"".join(out), b"".join(err)
+    return code, out, err
 
 
 def _number(value) -> Optional[float]:
@@ -155,76 +154,96 @@ def parse_probe(payload: dict) -> VideoInfo:
     )
 
 
+def _ffprobe_args(
+    ffprobe: str,
+    path: str,
+    *,
+    entries: str,
+    output_format: str,
+    stream: Optional[str] = None,
+) -> List[str]:
+    """Build a probe command with the input limits before the file path."""
+    args = [ffprobe, "-v", "error"]
+    if stream is not None:
+        args.extend(["-select_streams", stream])
+    return [*args, "-show_entries", entries, "-of", output_format, *INPUT_LIMITS, path]
+
+
 async def probe(path: str, timeout: float = STEP_TIMEOUT_SECONDS) -> VideoInfo:
     _, ffprobe = binaries()
     code, out, err = await _run(
-        [
+        _ffprobe_args(
             ffprobe,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:stream=codec_type,width,height,duration",
-            "-of",
-            "json",
-            *INPUT_LIMITS,
             path,
-        ],
+            entries="format=duration:stream=codec_type,width,height,duration",
+            output_format="json",
+        ),
         timeout,
     )
     if code != 0:
         raise ValueError(f"ffprobe could not read the file: {err.decode(errors='replace')[-300:]}")
     info = parse_probe(json.loads(out or b"{}"))
-    if info.duration is None and info.has_video:
-        # Streamed WebM and similar files carry no duration: measure it from packet times
-        # (demuxing only, no decoding), within part of the budget. If that fails too, the
-        # duration stays unknown and the caller asks for an explicit end.
-        try:
-            code, out, _ = await _run(
-                [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "packet=pts_time,duration_time",
-                    "-of",
-                    "csv=p=0",
-                    *INPUT_LIMITS,
-                    path,
-                ],
-                min(timeout * 0.5, PACKET_SCAN_SECONDS),
-                max_stdout=16 * 1048576,
-            )
-        except (asyncio.TimeoutError, OutputTooLarge):
-            code, out = 1, b""
-        measured = packet_span(out.decode(errors="replace")) if code == 0 else None
-        if measured is not None:
-            info = VideoInfo(measured, info.width, info.height, info.has_video, info.has_audio)
-    return info
+    if info.duration is not None or not info.has_video:
+        return info
+    duration = await _probe_packet_duration(ffprobe, path, timeout)
+    return replace(info, duration=duration) if duration is not None else info
+
+
+async def _probe_packet_duration(ffprobe: str, path: str, timeout: float) -> Optional[float]:
+    """Measure duration from video packets, within part of the probe budget.
+
+    Streamed WebM and similar files may omit duration metadata. A failed scan
+    leaves the duration unknown so the caller can fall back to an explicit end.
+    """
+    try:
+        code, out, _ = await _run(
+            _ffprobe_args(
+                ffprobe,
+                path,
+                entries="packet=pts_time,duration_time",
+                output_format="csv=p=0",
+                stream="v:0",
+            ),
+            min(timeout * 0.5, PACKET_SCAN_SECONDS),
+            max_stdout=16 * 1048576,
+        )
+    except (asyncio.TimeoutError, OutputTooLarge):
+        return None
+    return packet_span(out.decode(errors="replace")) if code == 0 else None
 
 
 def packet_span(csv: str) -> Optional[float]:
-    """Length covered by "pts_time,duration_time" packet lines: from the first packet's
-    start to the end of the last one (the last frame lasts too)."""
-    starts, ends = [], []
+    """Length covered by "pts_time,duration_time" lines, regardless of packet order."""
+    earliest_start = latest_end = None
     for line in csv.split():
         fields = line.split(",")
         start = _number(fields[0])
         if start is None:
             continue
         length = _number(fields[1]) if len(fields) > 1 else None
-        starts.append(start)
-        ends.append(start + (length or 0.0))
-    if not starts:
+        end = start + (length or 0.0)
+        if earliest_start is None:
+            earliest_start, latest_end = start, end
+        else:
+            earliest_start = min(earliest_start, start)
+            latest_end = max(latest_end, end)
+    if earliest_start is None:
         return None
-    span = max(ends) - min(starts)
+    span = latest_end - earliest_start
     return span if span > 0 else None
 
 
 def parse_scene_times(stderr: str, offset: float) -> List[float]:
     """showinfo prints pts_time relative to the seek point; shift back to file time."""
     return sorted({round(float(m) + offset, 2) for m in _PTS_TIME.findall(stderr)})
+
+
+def _ffmpeg_input_args(path: str, start: float, end: Optional[float] = None) -> List[str]:
+    """Put the seek, optional duration and input limits before the input file."""
+    args = ["-ss", f"{start:.3f}"]
+    if end is not None:
+        args.extend(["-t", f"{end - start:.3f}"])
+    return [*args, *INPUT_LIMITS, "-i", path]
 
 
 async def scene_times(path: str, start: float, end: float, timeout: float) -> List[float]:
@@ -236,13 +255,7 @@ async def scene_times(path: str, start: float, end: float, timeout: float) -> Li
             ffmpeg,
             "-nostdin",
             "-hide_banner",
-            "-ss",
-            f"{start:.3f}",
-            "-t",
-            f"{end - start:.3f}",
-            *INPUT_LIMITS,
-            "-i",
-            path,
+            *_ffmpeg_input_args(path, start, end),
             "-an",
             "-sn",
             "-vf",
@@ -278,8 +291,11 @@ def pick_times(start: float, end: float, cuts: Sequence[float], max_frames: int)
     for pool in ([t for t in cuts if start <= t < end], grid):
         pool = list(pool)
         while pool and len(picks) < max_frames:
-            best = max(pool, key=lambda c: min(abs(c - p) for p in picks))
-            if min(abs(best - p) for p in picks) < min_gap:
+            distances = (
+                (candidate, min(abs(candidate - picked) for picked in picks)) for candidate in pool
+            )
+            best, gap = max(distances, key=lambda entry: entry[1])
+            if gap < min_gap:
                 break
             picks.append(best)
             pool.remove(best)
@@ -302,11 +318,7 @@ async def grab_frame(
                 "-nostdin",
                 "-loglevel",
                 "error",
-                "-ss",
-                f"{seek:.3f}",
-                *INPUT_LIMITS,
-                "-i",
-                path,
+                *_ffmpeg_input_args(path, seek),
                 "-an",
                 "-frames:v",
                 "1",
@@ -366,13 +378,7 @@ async def extract_audio(
             "-nostdin",
             "-loglevel",
             "error",
-            "-ss",
-            f"{start:.3f}",
-            "-t",
-            f"{end - start:.3f}",
-            *INPUT_LIMITS,
-            "-i",
-            path,
+            *_ffmpeg_input_args(path, start, end),
             "-vn",
             "-ac",
             "1",

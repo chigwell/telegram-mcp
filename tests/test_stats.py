@@ -242,7 +242,8 @@ async def test_channel_stats_summary_and_default_graphs(use_client):
     )
     client = use_client(FakeStatsClient(broadcast_stats(), async_graphs={"mute-token": mute}))
 
-    result = json.loads(await _get_channel_stats(chat_id=CHANNEL_ID))
+    _, response = await mcp.call_tool("get_channel_stats", {"chat_id": CHANNEL_ID})
+    result = json.loads(response["result"])
 
     assert result["chat_id"] == CHANNEL_ID
     assert result["type"] == "channel"
@@ -277,10 +278,32 @@ async def test_channel_stats_summary_and_default_graphs(use_client):
 
 
 @pytest.mark.asyncio
+async def test_channel_stats_keeps_recent_interactions_in_order_by_type(use_client):
+    telegram_stats = broadcast_stats()
+    post, story = telegram_stats.recent_posts_interactions
+    telegram_stats.recent_posts_interactions = [
+        story,
+        post,
+        object(),
+        types.PostInteractionCountersStory(story_id=1, views=50, forwards=0, reactions=0),
+        types.PostInteractionCountersMessage(msg_id=2, views=75, forwards=0, reactions=1),
+    ]
+    client = use_client(FakeStatsClient(telegram_stats))
+
+    _, response = await mcp.call_tool("get_channel_stats", {"chat_id": CHANNEL_ID, "graphs": []})
+    result = json.loads(response["result"])
+
+    assert [entry["message_id"] for entry in result["recent_posts"]] == [42, 2]
+    assert [entry["story_id"] for entry in result["recent_stories"]] == [3, 1]
+    assert client.stats_requests() == ["GetBroadcastStatsRequest"]
+
+
+@pytest.mark.asyncio
 async def test_supergroup_stats_use_megagroup_request(use_client):
     client = use_client(FakeStatsClient(megagroup_stats()), entity=SUPERGROUP)
 
-    result = json.loads(await _get_channel_stats(chat_id=SUPERGROUP.id))
+    _, response = await mcp.call_tool("get_channel_stats", {"chat_id": SUPERGROUP.id})
+    result = json.loads(response["result"])
 
     assert client.stats_requests() == ["GetMegagroupStatsRequest"]
     assert result["type"] == "supergroup"
@@ -337,14 +360,34 @@ async def test_unknown_graph_is_refused_before_any_request(use_client):
 
 @pytest.mark.asyncio
 async def test_requested_graph_telegram_did_not_send(use_client):
-    result_stats = broadcast_stats()
+    result_stats = megagroup_stats()
     result_stats.languages_graph = None
-    use_client(FakeStatsClient(result_stats))
+    client = use_client(FakeStatsClient(result_stats), entity=SUPERGROUP)
 
-    result = json.loads(await _get_channel_stats(chat_id=CHANNEL_ID, graphs=["languages"]))
+    _, rejected = await mcp.call_tool(
+        "get_channel_stats", {"chat_id": SUPERGROUP.id, "graphs": ["unknown"]}
+    )
+    assert rejected["result"] == (
+        "Error: no graph(s) unknown for supergroups. Available: growth, members, "
+        "new_members_by_source, languages, messages, actions, top_hours, weekdays."
+    )
+    assert client.home_requests == []
 
+    _, accepted = await mcp.call_tool(
+        "get_channel_stats", {"chat_id": SUPERGROUP.id, "graphs": ["languages"]}
+    )
+    result = json.loads(accepted["result"])
     assert result["graphs"]["languages"] == {"error": "Telegram did not return this graph."}
-    assert "languages" not in result["available_graphs"]
+    assert result["available_graphs"] == [
+        "growth",
+        "members",
+        "new_members_by_source",
+        "messages",
+        "actions",
+        "top_hours",
+        "weekdays",
+    ]
+    assert client.stats_requests() == ["GetMegagroupStatsRequest"]
 
 
 # ---------------------------------------------------------------------------
@@ -549,13 +592,23 @@ async def test_flood_wait_on_the_stats_request_is_reported(use_client):
 
 
 @pytest.mark.asyncio
-async def test_channel_stats_without_stats_access_sends_no_stats_request(use_client):
-    client = use_client(FakeStatsClient(broadcast_stats(), can_view_stats=False))
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [("get_channel_stats", {}), ("get_message_stats", {"message_id": 42})],
+)
+async def test_missing_stats_access_stops_after_full_channel(use_client, tool, arguments):
+    client = use_client(FakeStatsClient(None, can_view_stats=False, stats_dc=4))
 
-    result = await _get_channel_stats(chat_id=CHANNEL_ID)
+    _, response = await mcp.call_tool(tool, {"chat_id": CHANNEL_ID, **arguments})
 
-    assert result.startswith(f"Error: this account cannot view statistics for {CHANNEL_ID}.")
+    assert response["result"].startswith(
+        f"Error: this account cannot view statistics for {CHANNEL_ID}."
+    )
+    assert [type(request) for request in client.home_requests] == [
+        functions.channels.GetFullChannelRequest
+    ]
     assert client.stats_requests() == []
+    assert client.borrowed == []
 
 
 @pytest.mark.asyncio
@@ -580,9 +633,13 @@ async def test_channel_stats_admin_required(use_client):
 async def test_channel_stats_rejects_other_chats(use_client, entity):
     client = use_client(FakeStatsClient(broadcast_stats()), entity=entity)
 
-    result = await _get_channel_stats(chat_id=entity.id)
+    _, response = await mcp.call_tool(
+        "get_channel_stats", {"chat_id": entity.id, "graphs": ["unknown"]}
+    )
 
-    assert result == "Error: statistics are only available for channels and supergroups."
+    assert (
+        response["result"] == "Error: statistics are only available for channels and supergroups."
+    )
     assert client.home_requests == []
 
 
@@ -609,7 +666,10 @@ async def test_message_stats_views_and_reactions(use_client):
         )
     )
 
-    result = json.loads(await _get_message_stats(chat_id=CHANNEL_ID, message_id=42))
+    _, response = await mcp.call_tool(
+        "get_message_stats", {"chat_id": CHANNEL_ID, "message_id": 42}
+    )
+    result = json.loads(response["result"])
 
     request = client.stats_dc_requests[0]
     assert isinstance(request, functions.stats.GetMessageStatsRequest)
@@ -625,12 +685,54 @@ async def test_message_stats_views_and_reactions(use_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected_tokens"),
+    [
+        (GraphExpiredReloadError(request=None), ["views", "reactions"]),
+        (FloodWaitError(request=None, capture=30), ["views"]),
+    ],
+)
+async def test_message_stats_loads_graphs_in_order_after_failure(
+    use_client, failure, expected_tokens
+):
+    client = use_client(
+        FakeStatsClient(
+            stats_types.MessageStats(
+                views_graph=types.StatsGraphAsync(token="views"),
+                reactions_by_emotion_graph=types.StatsGraphAsync(token="reactions"),
+            ),
+            async_graphs={
+                "views": failure,
+                "reactions": graph([["x", NOV_1], ["y0", 9]], {"y0": "👍"}),
+            },
+            stats_dc=4,
+        )
+    )
+
+    _, response = await mcp.call_tool(
+        "get_message_stats", {"chat_id": CHANNEL_ID, "message_id": 42}
+    )
+
+    assert [request.token for request in client.stats_dc_requests[1:]] == expected_tokens
+    assert client.returned == 1
+    if isinstance(failure, FloodWaitError):
+        assert response["result"].startswith(FLOOD_PREFIX)
+    else:
+        graphs = json.loads(response["result"])["graphs"]
+        assert list(graphs) == ["views", "reactions_by_emotion"]
+        assert graphs["views"]["error"].startswith("An error occurred")
+        assert graphs["reactions_by_emotion"]["series"] == [{"name": "👍", "values": [9]}]
+
+
+@pytest.mark.asyncio
 async def test_message_stats_rejects_a_supergroup(use_client):
     client = use_client(FakeStatsClient(None), entity=SUPERGROUP)
 
-    result = await _get_message_stats(chat_id=SUPERGROUP.id, message_id=42)
+    _, response = await mcp.call_tool(
+        "get_message_stats", {"chat_id": SUPERGROUP.id, "message_id": 42}
+    )
 
-    assert result == "Error: message statistics are only available for channel posts."
+    assert response["result"] == "Error: message statistics are only available for channel posts."
     assert client.home_requests == []
 
 

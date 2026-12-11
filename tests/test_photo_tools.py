@@ -1,7 +1,8 @@
 import io
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp.server.fastmcp import Image
@@ -69,8 +70,11 @@ async def test_list_photos_returns_text_only_and_exposes_openable_ids(patched_me
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ids", [[100, 200], []])
 async def test_user_photo_tools_read_the_same_avatar_page(monkeypatch, ids):
-    user = types.User(id=7)
-    client = AsyncMock(return_value=SimpleNamespace(photos=[SimpleNamespace(id=i) for i in ids]))
+    current = types.UserProfilePhoto(photo_id=200, dc_id=1)
+    user = types.User(id=7, photo=current)
+    photo_date = datetime(2026, 8, 22, tzinfo=timezone.utc)
+    photos = [SimpleNamespace(id=photo_id, date=photo_date) for photo_id in ids]
+    client = AsyncMock(return_value=SimpleNamespace(photos=photos))
     monkeypatch.setattr(runtime, "clients", {"default": client})
     for module in (profile, media):
         monkeypatch.setattr(module, "get_client", lambda account=None: client)
@@ -80,7 +84,10 @@ async def test_user_photo_tools_read_the_same_avatar_page(monkeypatch, ids):
     indexed = json.loads(await media.list_photos(7, limit=2))
 
     assert legacy_ids == ids
-    assert [photo["id"] for photo in indexed["photos"]] == ids
+    assert indexed["photos"] == [
+        {"id": photo_id, "date": photo_date.isoformat(), "is_current": photo_id == 200}
+        for photo_id in ids
+    ]
     requests = [call.args[0] for call in client.await_args_list]
     assert len(requests) == 2
     for request in requests:
@@ -90,24 +97,111 @@ async def test_user_photo_tools_read_the_same_avatar_page(monkeypatch, ids):
 
 
 @pytest.mark.asyncio
-async def test_list_photos_sanitizes_captions(patched_media):
-    async def _list(cl, entity, source, limit):
-        return [_reference(5, caption="hello")]
+@pytest.mark.parametrize("avatar_id", [1820385360168986609, None])
+async def test_full_user_avatar_id_matches_list_photos(monkeypatch, avatar_id):
+    photo = (
+        types.UserProfilePhoto(photo_id=avatar_id, dc_id=1)
+        if avatar_id is not None
+        else types.UserProfilePhotoEmpty()
+    )
+    user = types.User(id=7, photo=photo)
+    history = [SimpleNamespace(id=100), SimpleNamespace(id=1820385360168986609)]
+    full = SimpleNamespace(users=[user], full_user=SimpleNamespace(about=None))
+    client = AsyncMock(side_effect=[full, SimpleNamespace(photos=history)])
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(profile, "ensure_connected", AsyncMock())
+    for module in (profile, media):
+        monkeypatch.setattr(module, "get_client", lambda account=None: client)
+        monkeypatch.setattr(module, "resolve_entity", AsyncMock(return_value=user))
 
-    patched_media.setattr(media, "list_photo_references", _list)
-    patched_media.setattr(media, "sanitize_user_content", lambda text, max_length: "SANITIZED")
+    details = json.loads(await profile.get_full_user(7))
+    listed = json.loads(await media.list_photos(7, limit=2))
 
-    indexed = json.loads(await media.list_photos("chat", source="messages"))
+    assert details["current_avatar_id"] == avatar_id
+    assert [item["id"] for item in listed["photos"]] == [photo.id for photo in history]
+    assert [item["id"] for item in listed["photos"] if item["is_current"]] == (
+        [avatar_id] if avatar_id is not None else []
+    )
+    assert [type(call.args[0]) for call in client.await_args_list] == [
+        functions.users.GetFullUserRequest,
+        functions.photos.GetUserPhotosRequest,
+    ]
 
-    assert indexed["photos"][0]["caption"] == "SANITIZED"
+
+@pytest.mark.asyncio
+async def test_list_channel_avatars_uses_service_message_dates_and_skips_removals(monkeypatch):
+    photo_date = datetime(2026, 8, 22, tzinfo=timezone.utc)
+    service_date = datetime(2026, 8, 23, tzinfo=timezone.utc)
+    channel = types.Channel(
+        id=9, title="Channel", photo=types.ChatPhoto(photo_id=200, dc_id=1), date=photo_date
+    )
+    messages = [
+        SimpleNamespace(action=types.MessageActionChatDeletePhoto(), date=service_date),
+        SimpleNamespace(
+            action=types.MessageActionChatEditPhoto(
+                photo=SimpleNamespace(id=200, date=photo_date)
+            ),
+            date=service_date,
+        ),
+        SimpleNamespace(
+            action=types.MessageActionChatEditPhoto(photo=SimpleNamespace(id=100, date=photo_date))
+        ),
+    ]
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=messages))
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(media, "get_client", lambda account=None: client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value=channel))
+
+    indexed = json.loads(await media.list_photos(-1000000000009, limit=3))
+
+    assert indexed["photos"] == [
+        {"id": 200, "date": service_date.isoformat(), "is_current": True},
+        {"id": 100, "date": None, "is_current": False},
+    ]
+    (entity,) = client.get_messages.await_args.args
+    assert entity is channel
+    assert client.get_messages.await_count == 1
+    assert client.get_messages.await_args.kwargs["limit"] == 3
+    assert isinstance(
+        client.get_messages.await_args.kwargs["filter"], types.InputMessagesFilterChatPhotos
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sanitized_caption", ["SANITIZED", ""])
+async def test_list_photos_sanitizes_captions(patched_media, sanitized_caption):
+    list_references = AsyncMock(return_value=[_reference(5, caption="hello"), _reference(4)])
+    patched_media.setattr(media, "list_photo_references", list_references)
+    sanitizer = Mock(return_value=sanitized_caption)
+    patched_media.setattr(media, "sanitize_user_content", sanitizer)
+    patched_media.setattr(runtime, "clients", media.clients)
+
+    _, result = await media.mcp.call_tool(
+        "list_photos", {"chat_id": 7, "source": "messages", "account": "default"}
+    )
+
+    indexed = json.loads(result["result"])
+    assert indexed["photos"] == [
+        {"id": 5, "date": None, "is_current": False, "caption": sanitized_caption},
+        {"id": 4, "date": None, "is_current": False},
+    ]
+    assert list_references.await_count == 1
+    sanitizer.assert_called_once_with("hello", max_length=256)
 
 
 @pytest.mark.asyncio
 async def test_list_photos_rejects_an_unknown_source_without_calling_telegram(patched_media):
-    result = await media.list_photos("chat", source="stories")
+    get_client = Mock()
+    patched_media.setattr(media, "get_client", get_client)
+    patched_media.setattr(runtime, "clients", media.clients)
 
-    assert "Unknown photo source" in result
-    assert "avatars" in result
+    _, result = await media.mcp.call_tool(
+        "list_photos", {"chat_id": 7, "source": "stories", "account": "default"}
+    )
+
+    assert "Unknown photo source" in result["result"]
+    assert "avatars" in result["result"]
+    get_client.assert_not_called()
 
 
 @pytest.mark.asyncio

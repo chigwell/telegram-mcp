@@ -30,34 +30,33 @@ from telegram_mcp.runtime import (
 COMMUNITY_BARE_ID_OFFSET = 1000000000000
 
 
-def _community_record(entity) -> dict:
+async def _load_joined_communities(cl):
+    await ensure_connected(cl)
+    result = await cl(functions.communities.GetJoinedCommunitiesRequest())
+    return getattr(result, "chats", None) or []
+
+
+def _has_chat_photo(photo) -> bool:
+    return photo is not None and not isinstance(photo, types.ChatPhotoEmpty)
+
+
+def _community_record(entity, marked_id: int) -> dict:
     """Build a sanitized summary record for a Community chat object."""
     photo = getattr(entity, "photo", None)
     return {
-        "id": get_marked_id(entity),
+        "id": marked_id,
         "title": sanitize_name(getattr(entity, "title", "")),
         "creator": bool(getattr(entity, "creator", False)),
         "created": (
             getattr(entity, "date", None).isoformat() if getattr(entity, "date", None) else None
         ),
-        "has_photo": photo is not None and not isinstance(photo, types.ChatPhotoEmpty),
+        "has_photo": _has_chat_photo(photo),
         "collapsed_in_dialogs": bool(getattr(entity, "collapsed_in_dialogs", False)),
     }
 
 
-def _chat_role(chat_id_bare: int, participant) -> str:
-    creator_ids = set(getattr(participant, "creator_chat_ids", None) or [])
-    joined_ids = set(getattr(participant, "joined_chat_ids", None) or [])
-    if chat_id_bare in creator_ids:
-        return "creator"
-    if chat_id_bare in joined_ids:
-        return "member"
-    return "unknown"
-
-
-def _community_chat_record(chat, participant) -> dict:
+def _community_chat_record(chat, bare_id: int, role: str) -> dict:
     """Build a sanitized record for one chat inside a community."""
-    bare_id = int(getattr(chat, "id", 0) or 0)
     marked = get_marked_id(chat)
     is_broadcast = bool(getattr(chat, "broadcast", False))
     is_group = bool(getattr(chat, "megagroup", False))
@@ -75,8 +74,8 @@ def _community_chat_record(chat, participant) -> dict:
         "username": username,
         "creator": bool(getattr(chat, "creator", False)),
         "linked_community_id": int(getattr(chat, "linked_community_id", 0) or 0) or None,
-        "role_in_community": _chat_role(bare_id, participant),
-        "has_photo": photo is not None and not isinstance(photo, types.ChatPhotoEmpty),
+        "role_in_community": role,
+        "has_photo": _has_chat_photo(photo),
     }
 
 
@@ -84,6 +83,11 @@ def _collect_community_chats(participant, community) -> tuple[list[dict], int]:
     """Collect visible member chats and count those hidden by privacy filters."""
     filters_active = is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
     community_bare_id = int(getattr(community, "id", 0) or 0)
+    roles_by_chat = dict.fromkeys(getattr(participant, "joined_chat_ids", None) or [], "member")
+    # Creator takes precedence when a chat appears in both lists.
+    roles_by_chat.update(
+        dict.fromkeys(getattr(participant, "creator_chat_ids", None) or [], "creator")
+    )
     chats = []
     skipped = 0
     for chat in getattr(participant, "chats", None) or []:
@@ -92,7 +96,8 @@ def _collect_community_chats(participant, community) -> tuple[list[dict], int]:
         is_umbrella = getattr(chat, "_", "") == "Community" or chat_bare_id == community_bare_id
         if is_umbrella:
             continue
-        record = _community_chat_record(chat, participant)
+        role = roles_by_chat.get(chat_bare_id, "unknown")
+        record = _community_chat_record(chat, chat_bare_id, role)
         if filters_active and not is_chat_allowed(record["id"], chat):
             skipped += 1
             continue
@@ -100,17 +105,16 @@ def _collect_community_chats(participant, community) -> tuple[list[dict], int]:
     return chats, skipped
 
 
-def _community_id_probes(identifier: Union[int, str]):
+def _community_id_probes(identifier: str) -> Optional[set[int]]:
     """Expand a numeric identifier into candidate bare community ids.
 
     Users may paste the bare community id (1095183913239), the Telethon
     marked form (-2095183913239, i.e. -1000000000000 - bare) or the
     Bot-API style marked form (-1001095183913239, i.e. "-100" + bare).
     """
-    ident = str(identifier).strip()
-    if not ident.lstrip("-").isdigit():
+    if not identifier.lstrip("-").isdigit():
         return None
-    value = int(ident)
+    value = int(identifier)
     probes = {value}
     if value > 0:
         probes.add(value - COMMUNITY_BARE_ID_OFFSET)
@@ -124,18 +128,18 @@ def _community_id_probes(identifier: Union[int, str]):
 
 
 def _find_community(communities, identifier: Union[int, str]):
-    """Match a requested community by marked id, bare id, or title."""
+    """Return the matching community and whether it matched by ID."""
     ident = str(identifier).strip()
-    probes = _community_id_probes(identifier)
+    probes = _community_id_probes(ident)
     for entity in communities:
         bare_id = int(getattr(entity, "id", 0) or 0)
         marked_id = get_marked_id(entity)
         title = getattr(entity, "title", "") or ""
         if probes is not None and (bare_id in probes or marked_id in probes):
-            return entity
+            return entity, True
         if probes is None and ident.lower() in title.lower():
-            return entity
-    return None
+            return entity, False
+    return None, False
 
 
 @mcp.tool(
@@ -157,20 +161,17 @@ async def list_communities(account: Optional[str] = None) -> str:
     """
     try:
         cl = get_client(account)
-        await ensure_connected(cl)
-
-        result = await cl(functions.communities.GetJoinedCommunitiesRequest())
-        communities = getattr(result, "chats", None) or []
+        communities = await _load_joined_communities(cl)
 
         filters_active = is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
         items = []
         skipped = 0
         for entity in communities:
-            marked = get_marked_id(entity)
-            if filters_active and not is_chat_allowed(marked, entity):
+            marked_id = get_marked_id(entity)
+            if filters_active and not is_chat_allowed(marked_id, entity):
                 skipped += 1
                 continue
-            items.append(_community_record(entity))
+            items.append(_community_record(entity, marked_id))
 
         return json.dumps(
             {
@@ -208,11 +209,8 @@ async def get_community_chats(
     """
     try:
         cl = get_client(account)
-        await ensure_connected(cl)
-
-        result = await cl(functions.communities.GetJoinedCommunitiesRequest())
-        communities = getattr(result, "chats", None) or []
-        target = _find_community(communities, community)
+        communities = await _load_joined_communities(cl)
+        target, matched_by_id = _find_community(communities, community)
         if target is None:
             return log_and_format_error(
                 "get_community_chats",
@@ -228,7 +226,7 @@ async def get_community_chats(
         marked_community_id = get_marked_id(target)
         access_error = check_chat_access(marked_community_id, target)
         if access_error:
-            if _community_id_probes(community) is not None:
+            if matched_by_id:
                 return privacy_refusal("get_community_chats", marked_community_id, access_error)
             policy = (
                 "TELEGRAM_BLOCKED_CHAT_IDS"
@@ -253,7 +251,7 @@ async def get_community_chats(
         )
 
         chats, skipped = _collect_community_chats(participant, target)
-        payload = _community_record(target)
+        payload = _community_record(target, marked_community_id)
         payload["chats"] = chats
         payload["privacy_skipped"] = skipped
 

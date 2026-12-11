@@ -1,4 +1,4 @@
-"""edit_admin_rights: replace mode sets the whole rights set, patch mode only what is passed."""
+"""Channel admin rights sent by promote_admin and edit_admin_rights."""
 
 import inspect
 from types import SimpleNamespace
@@ -6,7 +6,11 @@ from types import SimpleNamespace
 import pytest
 from mcp.server.fastmcp.utilities.func_metadata import func_metadata
 from pydantic import ValidationError
-from telethon.errors.rpcerrorlist import RightForbiddenError, UserNotParticipantError
+from telethon.errors.rpcerrorlist import (
+    RightForbiddenError,
+    UserNotMutualContactError,
+    UserNotParticipantError,
+)
 from telethon.tl import functions, types
 from telethon.tl.types import ChatAdminRights
 
@@ -87,6 +91,62 @@ def _granted(request):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"rights": {}},
+        {"rights": {"change_info": False, "add_admins": True, "pin_messages": None}},
+    ],
+)
+async def test_promote_admin_fills_only_missing_rights(install, arguments):
+    client = install(FakeClient())
+
+    _, response = await groups.mcp.call_tool(
+        "promote_admin", {"group_id": CHAT_ID, "user_id": USER_ID, **arguments}
+    )
+
+    assert response["result"] == f"Successfully promoted user {USER_ID} to admin in Supergroup"
+    (request,) = client.requests
+    assert isinstance(request, functions.channels.EditAdminRequest)
+    assert request.channel is SUPERGROUP and request.user_id is TARGET and request.rank == "Admin"
+    expected = {
+        "change_info": True,
+        "post_messages": True,
+        "edit_messages": True,
+        "delete_messages": True,
+        "ban_users": True,
+        "invite_users": True,
+        "pin_messages": True,
+        "add_admins": False,
+        "anonymous": False,
+        "manage_call": True,
+        "manage_topics": True,
+        "other": True,
+        **arguments.get("rights", {}),
+    }
+    assert {name: getattr(request.admin_rights, name) for name in LAYER_RIGHTS} == {
+        name: expected.get(name) for name in LAYER_RIGHTS
+    }
+
+
+@pytest.mark.asyncio
+async def test_promote_admin_reports_that_the_user_is_not_a_mutual_contact(install):
+    client = install(FakeClient(edit_error=UserNotMutualContactError(None)))
+
+    _, response = await groups.mcp.call_tool(
+        "promote_admin", {"group_id": CHAT_ID, "user_id": USER_ID}
+    )
+
+    assert response["result"] == (
+        "Error: Cannot promote users who are not mutual contacts. "
+        "Please ensure the user is in your contacts and has added you back."
+    )
+    (request,) = client.requests
+    assert isinstance(request, functions.channels.EditAdminRequest)
+
+
+@pytest.mark.asyncio
 async def test_replace_mode_sends_exactly_the_true_flags_and_clears_the_rank(install):
     client = install(FakeClient(target=_admin({"ban_users", "delete_messages"}, rank="Mod")))
 
@@ -109,6 +169,10 @@ async def test_patch_changes_only_the_passed_rights(install):
 
     assert result.startswith("Admin rights patched for user 7 in Supergroup.")
     assert "Turned on: invite_users." in result and "Turned off: delete_messages." in result
+    assert [type(request) for request in client.requests] == [
+        functions.channels.GetParticipantRequest,
+        functions.channels.EditAdminRequest,
+    ]
     (edit,) = client.edits()
     # post_stories is not a parameter of the tool and is kept too.
     assert _granted(edit) == {"ban_users", "other", "post_stories", "invite_users"}
@@ -137,7 +201,8 @@ async def test_patch_that_changes_nothing_sends_nothing(install):
     )
 
     assert result.startswith("Nothing to change for user 7")
-    assert client.edits() == []
+    (request,) = client.requests
+    assert isinstance(request, functions.channels.GetParticipantRequest)
 
 
 @pytest.mark.asyncio

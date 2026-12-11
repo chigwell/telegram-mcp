@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -121,3 +122,35 @@ async def test_export_summary_and_records_are_the_same_for_both_tools(monkeypatc
     record = exported["chats"][str(chat_id)]["messages"][0]
     assert record["id"] == chat_id
     assert record["media"] == "photo"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["export_chat_history", "export_unread_messages"])
+async def test_export_resume_skips_an_alias_for_a_chat_exported_in_the_same_run(
+    monkeypatch, tmp_path, tool
+):
+    chat_id = 4242
+    client = FakeExportClient(chat_id)
+    _patch_export(monkeypatch, client, tmp_path)
+    read_messages = AsyncMock(wraps=client.get_messages)
+    monkeypatch.setattr(client, "get_messages", read_messages)
+
+    async def resolve(identifier, cl):
+        assert identifier in (chat_id, "@alias")
+        assert cl is client
+        return SimpleNamespace(id=chat_id, title="Shared chat")
+
+    monkeypatch.setattr(messages, "resolve_entity", resolve)
+    out = tmp_path / "export.json"
+    identifiers = [str(chat_id), "@alias"]
+    chat_parameter = "chat_id" if tool == "export_chat_history" else "chat_ids"
+
+    summary = json.loads(
+        await getattr(messages, tool)(output_path=str(out), **{chat_parameter: identifiers})
+    )
+
+    assert summary["chats_processed"] == 1
+    assert summary["chats_skipped"] == 1
+    assert summary["messages_exported"] == 1
+    assert list(json.loads(out.read_text(encoding="utf-8"))["chats"]) == [str(chat_id)]
+    read_messages.assert_awaited_once()

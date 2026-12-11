@@ -145,18 +145,16 @@ async def invite_to_group(
 
                 missing = _missing_invitee_ids(result)
                 updates = getattr(getattr(result, "updates", None), "updates", None) or []
-                added = [
-                    user_id
-                    for update in updates
-                    for user_id in getattr(
-                        getattr(getattr(update, "message", None), "action", None), "users", []
-                    )
-                    if isinstance(update.message.action, types.MessageActionChatAddUser)
-                ]
+                added_count = 0
+                for update in updates:
+                    message = getattr(update, "message", None)
+                    action = getattr(message, "action", None)
+                    if isinstance(action, types.MessageActionChatAddUser):
+                        added_count += len(action.users)
                 # A supergroup posts "X added Y" for each real add and nothing for an
                 # existing member; a broadcast channel posts no service message at all.
-                if added or not updates:
-                    invited_count = len(added)
+                if added_count or not updates:
+                    invited_count = added_count
                 else:
                     invited_count = len(users_to_add) - len(missing)
                 already = len(users_to_add) - invited_count - len(missing)
@@ -211,6 +209,13 @@ async def invite_to_group(
         return log_and_format_error("invite_to_group", e, group_id=group_id, user_ids=user_ids)
 
 
+async def _leave_basic_group_as(cl, group, chat_id, user_id) -> str:
+    """Leave a basic group with the caller's chosen representation of the current user."""
+    await cl(functions.messages.DeleteChatUserRequest(chat_id=group.id, user_id=user_id))
+    chat_name = sanitize_name(getattr(group, "title", str(chat_id)))
+    return f"Left basic group {chat_name} (ID: {chat_id})."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Leave Chat", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -241,32 +246,14 @@ async def leave_chat(chat_id: Union[int, str], account: Optional[str] = None) ->
                 return log_and_format_error("leave_chat", chan_err, chat_id=chat_id)
 
         elif isinstance(entity, Chat):
-            # Traditional basic groups (not supergroups)
             try:
-                # First try with InputPeerUser
                 me = await cl.get_me(input_peer=True)
-                await cl(
-                    functions.messages.DeleteChatUserRequest(
-                        chat_id=entity.id,
-                        user_id=me,  # Use the entity ID directly
-                    )
-                )
-                chat_name = sanitize_name(getattr(entity, "title", str(chat_id)))
-                return f"Left basic group {chat_name} (ID: {chat_id})."
+                return await _leave_basic_group_as(cl, entity, chat_id, me)
             except Exception:
-                # If the above fails, try the second approach
                 logger.warning("First leave attempt failed; trying alternative method")
-
                 try:
-                    # Alternative approach - sometimes this works better
-                    me_full = await cl.get_me()
-                    await cl(
-                        functions.messages.DeleteChatUserRequest(
-                            chat_id=entity.id, user_id=me_full.id
-                        )
-                    )
-                    chat_name = sanitize_name(getattr(entity, "title", str(chat_id)))
-                    return f"Left basic group {chat_name} (ID: {chat_id})."
+                    me = await cl.get_me()
+                    return await _leave_basic_group_as(cl, entity, chat_id, me.id)
                 except Exception as alt_err:
                     return log_and_format_error("leave_chat", alt_err, chat_id=chat_id)
         else:
@@ -478,6 +465,15 @@ async def upgrade_group_to_supergroup(
         return log_and_format_error("upgrade_group_to_supergroup", e, chat_id=chat_id)
 
 
+def _chat_edit_request(entity, *, channel_request, group_request, **fields):
+    """Use the resolved channel or the positive ID of a basic group."""
+    if isinstance(entity, Channel):
+        return channel_request(channel=entity, **fields)
+    if isinstance(entity, Chat):
+        return group_request(chat_id=entity.id, **fields)
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Edit Chat Title", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -498,26 +494,27 @@ async def edit_chat_title(
     try:
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
-        if isinstance(entity, Channel):
-            await cl(functions.channels.EditTitleRequest(channel=entity, title=title))
-        elif isinstance(entity, Chat):
-            # messages.* requests take the positive Chat.id; the raw argument may be a
-            # negative Bot-API-style id or a username, which Telegram rejects.
-            await cl(functions.messages.EditChatTitleRequest(chat_id=entity.id, title=title))
-        else:
+        request = _chat_edit_request(
+            entity,
+            channel_request=functions.channels.EditTitleRequest,
+            group_request=functions.messages.EditChatTitleRequest,
+            title=title,
+        )
+        if request is None:
             return f"Cannot edit title for this entity type ({type(entity)})."
+        await cl(request)
         return f"Chat {chat_id} title updated to '{sanitize_name(title)}'."
     except Exception as e:
         return log_and_format_error("edit_chat_title", e, chat_id=chat_id, title=title)
 
 
 def _chat_photo_request(entity, photo):
-    """Use the resolved channel or the positive ID of a basic group."""
-    if isinstance(entity, Channel):
-        return functions.channels.EditPhotoRequest(channel=entity, photo=photo)
-    if isinstance(entity, Chat):
-        return functions.messages.EditChatPhotoRequest(chat_id=entity.id, photo=photo)
-    return None
+    return _chat_edit_request(
+        entity,
+        channel_request=functions.channels.EditPhotoRequest,
+        group_request=functions.messages.EditChatPhotoRequest,
+        photo=photo,
+    )
 
 
 @mcp.tool(
@@ -662,23 +659,7 @@ async def promote_admin(
                 "(a basic group has one admin level, so rights were not applied)."
             )
 
-        # Set default admin rights if not provided
-        if not rights:
-            rights = {
-                "change_info": True,
-                "post_messages": True,
-                "edit_messages": True,
-                "delete_messages": True,
-                "ban_users": True,
-                "invite_users": True,
-                "pin_messages": True,
-                "add_admins": False,
-                "anonymous": False,
-                "manage_call": True,
-                "manage_topics": True,
-                "other": True,
-            }
-
+        rights = rights or {}
         admin_rights = ChatAdminRights(
             change_info=rights.get("change_info", True),
             post_messages=rights.get("post_messages", True),
@@ -1172,9 +1153,13 @@ AdminRightsMode = Literal["replace", "patch"]
 CREATOR_SELF_EDITABLE_RIGHTS = ("anonymous",)
 
 
-def _admin_right_names() -> List[str]:
-    """Every right of the installed ChatAdminRights schema, in constructor order."""
-    return [key for key in ChatAdminRights().to_dict() if key != "_"]
+def _format_admin_rights(admin_rights) -> Dict[str, bool]:
+    """Every right in the installed ChatAdminRights schema as an explicit bool."""
+    return {
+        name: bool(getattr(admin_rights, name, False))
+        for name in ChatAdminRights().to_dict()
+        if name != "_"
+    }
 
 
 def _rank_text(rank: str) -> str:
@@ -1268,9 +1253,7 @@ async def _patch_admin_rights(
     if error:
         return error
 
-    before = {
-        name: bool(getattr(participant.admin_rights, name, False)) for name in _admin_right_names()
-    }
+    before = _format_admin_rights(participant.admin_rights)
     after = {**before, **changes}
     if not any(after.values()):
         return (
@@ -1461,12 +1444,6 @@ async def _basic_group_admins(cl, chat) -> list:
     ]
 
 
-def _format_admin_rights(admin_rights) -> dict:
-    """Every right in the installed ChatAdminRights schema as an explicit bool."""
-    right_names = [key for key in ChatAdminRights().to_dict() if key != "_"]
-    return {name: bool(getattr(admin_rights, name, False)) for name in right_names}
-
-
 def _participant_role(participant) -> str:
     if isinstance(participant, types.ChannelParticipantCreator):
         return "creator"
@@ -1642,6 +1619,16 @@ async def _join_invited_chat(cl, invite_hash) -> str:
     return "Joined chat via invite hash."
 
 
+def _common_invite_error_message(error_text: str) -> Optional[str]:
+    if "expired" in error_text:
+        return "The invite hash has expired and is no longer valid."
+    if "invalid" in error_text:
+        return "The invite hash is invalid or malformed."
+    if "already" in error_text and "participant" in error_text:
+        return "You are already a member of this chat."
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Join Chat By Link", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -1670,13 +1657,9 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
 
         return await _join_invited_chat(cl, hash_part)
     except Exception as e:
-        err_str = str(e).lower()
-        if "expired" in err_str:
-            return "The invite hash has expired and is no longer valid."
-        elif "invalid" in err_str:
-            return "The invite hash is invalid or malformed."
-        elif "already" in err_str and "participant" in err_str:
-            return "You are already a member of this chat."
+        message = _common_invite_error_message(str(e).lower())
+        if message:
+            return message
         return log_and_format_error("join_chat_by_link", e, link=link)
 
 
@@ -1725,18 +1708,14 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
             return await _join_invited_chat(cl, hash)
         except Exception as join_err:
             err_str = str(join_err).lower()
-            if "expired" in err_str:
-                return "The invite hash has expired and is no longer valid."
-            elif "invalid" in err_str:
-                return "The invite hash is invalid or malformed."
-            elif "already" in err_str and "participant" in err_str:
-                return "You are already a member of this chat."
-            elif "admin" in err_str:
+            message = _common_invite_error_message(err_str)
+            if message:
+                return message
+            if "admin" in err_str:
                 return "Cannot join this chat - requires admin approval."
-            elif "too much" in err_str or "too many" in err_str:
+            if "too much" in err_str or "too many" in err_str:
                 return "Cannot join this chat - it has reached maximum number of participants."
-            else:
-                raise  # Re-raise to be caught by the outer exception handler
+            raise
 
     except Exception as e:
         return log_and_format_error("import_chat_invite", e, hash=hash)

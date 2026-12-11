@@ -176,7 +176,8 @@ async def test_already_added_folder_separates_joined_and_missing_chats(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_peer_without_entity_is_listed_as_unknown(monkeypatch):
+@pytest.mark.parametrize("policy", ["none", "allowlist", "blocklist"])
+async def test_peer_without_entity_is_listed_only_when_visible(monkeypatch, policy):
     result = types.chatlists.ChatlistInvite(
         title=types.TextWithEntities("Work", []),
         peers=[types.PeerChannel(CHANNEL_ID)],
@@ -184,10 +185,20 @@ async def test_peer_without_entity_is_listed_as_unknown(monkeypatch):
         users=[],
     )
     _patch(monkeypatch, FakeClient(result=result))
+    peer_id = -1000000000000 - CHANNEL_ID
+    monkeypatch.setattr(folders, "is_chat_allowlist_enabled", lambda: policy == "allowlist")
+    monkeypatch.setattr(
+        folders, "is_chat_blocked", lambda chat_id: policy == "blocklist" and chat_id == peer_id
+    )
 
     message = await folders.get_chatlist_invite(link=SLUG, account=None)
 
-    assert message.splitlines()[-1] == f"- unknown | - | - | {-1000000000000 - CHANNEL_ID}"
+    expected = (
+        ["Chats (1):", f"- unknown | - | - | {peer_id}"]
+        if policy == "none"
+        else ["Chats (0):", "(1 more hidden by the chat allowlist)"]
+    )
+    assert message.splitlines() == ["Shared folder 'Work' (not added yet)", *expected]
 
 
 @pytest.mark.asyncio
@@ -210,7 +221,18 @@ async def test_chats_outside_allowlist_are_hidden(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("link", ["", "   ", "https://t.me/addlist/", "bad slug!", "tg://addlist"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        "",
+        "   ",
+        "https://t.me/addlist/",
+        "bad slug!",
+        "tg://addlist",
+        "https://t.me/addlist/AbC+123",
+        "tg://addlist?slug=AbC%2B123",
+    ],
+)
 async def test_malformed_link_is_rejected_without_a_request(monkeypatch, link):
     client = FakeClient(result=_invite())
     _patch(monkeypatch, client)

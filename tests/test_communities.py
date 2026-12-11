@@ -108,6 +108,70 @@ async def test_list_communities_marks_and_sanitizes(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("photo", "has_photo"),
+    [
+        (types.ChatPhoto(photo_id=123, dc_id=2), True),
+        (types.ChatPhotoEmpty(), False),
+        (None, False),
+    ],
+)
+async def test_community_tools_report_photo_presence(client, photo, has_photo):
+    target = client.joined[0]
+    target.photo = photo
+    client.participant.chats[0].photo = photo
+
+    _, listing = await communities.mcp.call_tool("list_communities", {"account": "default"})
+    _, details = await communities.mcp.call_tool(
+        "get_community_chats", {"community": target.id, "account": "default"}
+    )
+
+    assert parsed(listing["result"])["communities"][0]["has_photo"] is has_photo
+    result = parsed(details["result"])
+    assert result["has_photo"] is has_photo
+    assert [chat["has_photo"] for chat in result["chats"]] == [has_photo, False]
+
+
+@pytest.mark.asyncio
+async def test_tools_handle_empty_joined_communities_response(client):
+    client.joined = None
+
+    _, listing = await communities.mcp.call_tool("list_communities", {"account": "default"})
+    _, lookup = await communities.mcp.call_tool(
+        "get_community_chats", {"community": 1095183913239, "account": "default"}
+    )
+
+    assert parsed(listing["result"]) == {"count": 0, "privacy_skipped": 0, "communities": []}
+    assert lookup["result"].startswith("An error occurred (code: CHAT-ERR-")
+    assert client.participant_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_listed_community_id_opens_same_community_with_allowlist(client, monkeypatch):
+    target = client.joined[0]
+    hidden = community(id=target.id + 1, title="Hidden community")
+    client.joined.insert(0, hidden)
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", {target.id, -1004400960484})
+
+    _, listing = await communities.mcp.call_tool("list_communities", {"account": "default"})
+
+    result = parsed(listing["result"])
+    assert result["count"] == result["privacy_skipped"] == 1
+    (listed,) = result["communities"]
+    assert listed["id"] == target.id
+
+    _, details = await communities.mcp.call_tool(
+        "get_community_chats", {"community": listed["id"], "account": "default"}
+    )
+
+    opened = parsed(details["result"])
+    assert {key: opened[key] for key in listed} == listed
+    assert [chat["id"] for chat in opened["chats"]] == [-1004400960484]
+    assert client.participant_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_lists_member_chats_without_umbrella(client):
     result = parsed(await communities.get_community_chats("Нейросельди", account="default"))
     assert result["title"] == "Нейросельди и все-все-все"
@@ -124,6 +188,25 @@ async def test_get_community_chats_lists_member_chats_without_umbrella(client):
 
 
 @pytest.mark.asyncio
+async def test_get_community_chats_reports_roles_in_chat_order(client):
+    chats = client.participant.chats
+    first, second = chats[:2]
+    third = channel(1234567890, "Role unknown")
+    chats.insert(2, third)
+    client.participant.creator_chat_ids = [second.id, second.id]
+    client.participant.joined_chat_ids = [first.id, second.id]
+
+    result = parsed(await communities.get_community_chats(1095183913239, account="default"))
+
+    assert [(chat["raw_id"], chat["role_in_community"]) for chat in result["chats"]] == [
+        (first.id, "member"),
+        (second.id, "creator"),
+        (third.id, "unknown"),
+    ]
+    assert client.participant_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_skips_tagged_umbrella_without_counting_it(client):
     client.participant.chats.insert(0, SimpleNamespace(id=123, _="Community"))
 
@@ -135,10 +218,14 @@ async def test_get_community_chats_skips_tagged_umbrella_without_counting_it(cli
 
 
 @pytest.mark.asyncio
-async def test_get_community_chats_accepts_marked_and_bare_ids(client):
-    for ident in (1095183913239, -1001095183913239, "Нейросельди"):
-        result = parsed(await communities.get_community_chats(ident, account="default"))
-        assert result["title"] == "Нейросельди и все-все-все"
+@pytest.mark.parametrize(
+    "identifier",
+    [1095183913239, -2095183913239, "  -1001095183913239  ", "  нЕЙРОСЕЛЬДИ  "],
+)
+async def test_get_community_chats_accepts_marked_and_bare_ids_and_titles(client, identifier):
+    result = parsed(await communities.get_community_chats(identifier, account="default"))
+    assert result["title"] == "Нейросельди и все-все-все"
+    assert client.participant_calls == 1
 
 
 @pytest.mark.asyncio
@@ -149,20 +236,24 @@ async def test_get_community_chats_reports_unknown_community(client):
 
 
 @pytest.mark.asyncio
-async def test_get_community_chats_generic_refusal_for_empty_input(client, monkeypatch):
+@pytest.mark.parametrize("identifier", ["", "  нЕЙРОСЕЛЬДИ  "])
+async def test_get_community_chats_generic_refusal_for_title_lookup(
+    client, monkeypatch, identifier
+):
     monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
     monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", {9999})
 
-    # An empty string matches the first joined community; if it is restricted,
-    # the refusal must stay generic and never reveal its id.
-    refused = await communities.get_community_chats("", account="default")
+    # Title queries, including the empty prefix, must never reveal a restricted community's id.
+    refused = await communities.get_community_chats(identifier, account="default")
     assert "restricted by privacy policy" in refused
     assert "TELEGRAM_ALLOWED_CHAT_IDS" in refused
     assert "1095183913239" not in refused
     assert client.participant_calls == 0
 
     # The numeric form may name the id: the caller already supplied it.
-    refused_by_id = await communities.get_community_chats(1095183913239, account="default")
+    refused_by_id = await communities.get_community_chats(
+        "  -1001095183913239  ", account="default"
+    )
     assert "restricted by privacy policy" in refused_by_id
     assert "1095183913239" in refused_by_id
     assert client.participant_calls == 0
@@ -187,18 +278,3 @@ async def test_get_community_chats_respects_privacy_filters(client, monkeypatch)
     assert result["privacy_skipped"] == 1
     assert [chat["id"] for chat in result["chats"]] == [-1004400960484]
     assert client.participant_calls == 1
-
-
-def test_find_community_matches_bare_marked_and_title():
-    comms = [community()]
-    assert communities._find_community(comms, 1095183913239) is comms[0]
-    assert communities._find_community(comms, -1001095183913239) is comms[0]
-    assert communities._find_community(comms, "Нейросельди") is comms[0]
-    assert communities._find_community(comms, "нет такого") is None
-
-
-def test_chat_roles_cover_creator_member_and_unknown():
-    p = participant([], creator_ids=[1], joined_ids=[2])
-    assert communities._chat_role(1, p) == "creator"
-    assert communities._chat_role(2, p) == "member"
-    assert communities._chat_role(3, p) == "unknown"

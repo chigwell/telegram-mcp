@@ -238,6 +238,35 @@ async def test_restart_expiration_and_refresh(manager, receiver):
 
 
 @pytest.mark.asyncio
+async def test_restored_webhook_reports_gap_and_delivers_retained_events(
+    manager, receiver, monkeypatch
+):
+    await manager.subscribe(params(), "owner")
+    monkeypatch.setattr(events, "_event_log", deque(maxlen=2))
+    for message_id in (1, 2, 3):
+        events._append_event(record(message_id))
+
+    post_webhook = hooks.post_webhook
+    gaps = []
+
+    async def post(url, sub_id, delivery_id, body, secrets):
+        data = json.loads(body)
+        if data.get("type") == "gap":
+            gaps.append(data["cursor"])
+        return await post_webhook(url, sub_id, delivery_id, body, secrets)
+
+    monkeypatch.setattr(hooks, "post_webhook", post)
+    restored = hooks.MessageSubscriptions(manager.store.path)
+    await restored.start()
+    try:
+        await eventually(lambda: len(receiver) == 2)
+        assert gaps == [hooks.cursor(1)]
+        assert sorted(data["data"]["message_id"] for _, data, _ in receiver) == [2, 3]
+    finally:
+        await restored.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status,attempts", [(500, 4), (429, 4), (425, 4), (410, 1), (413, 1), (302, 1), (400, 1)]
 )

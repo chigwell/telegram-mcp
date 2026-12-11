@@ -143,8 +143,8 @@ async def test_private_folder_display_flags_match_and_preserve_values(client):
     assert detail["filters"] == expected
 
 
-def test_folder_display_flags_default_only_missing_values():
-    flags = folders._folder_display_flags(SimpleNamespace(contacts=None, groups=True))
+def test_folder_rule_flags_default_only_missing_values():
+    flags = folders._folder_rule_flags(SimpleNamespace(contacts=None, groups=True))
     assert flags["contacts"] is None
     assert flags["groups"] is True
     assert flags["bots"] is False
@@ -244,6 +244,36 @@ def test_find_folder_accepts_private_and_shared_filters_in_order():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "folder_ids, expected, writes_order",
+    [
+        ([3, 2, 3], "Folders reordered: [3, 2, 3]", True),
+        ([3], "All folder IDs must be included. Missing: {2}", False),
+        ([3, 0, 2], "Folder ID 0 not found. Use list_folders to see available folders.", False),
+        ([3, 9, 0], "Folder ID 9 not found. Use list_folders to see available folders.", False),
+    ],
+)
+async def test_reorder_folders_uses_private_and_shared_filters(
+    monkeypatch, folder_ids, expected, writes_order
+):
+    filters = [
+        types.DialogFilterDefault(),
+        private_folder(),
+        types.DialogFilterChatlist(3, types.TextWithEntities("Shared", []), [], []),
+    ]
+    cl = AsyncMock(return_value=SimpleNamespace(filters=filters))
+    monkeypatch.setattr(folders, "get_client", lambda account=None: cl)
+    monkeypatch.setattr(folders, "ensure_connected", AsyncMock())
+
+    _, response = await folders.mcp.call_tool("reorder_folders", {"folder_ids": folder_ids})
+    assert response["result"] == expected
+    requests = [functions.messages.GetDialogFiltersRequest()]
+    if writes_order:
+        requests.append(functions.messages.UpdateDialogFiltersOrderRequest(order=folder_ids))
+    assert [call.args[0] for call in cl.await_args_list] == requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "folder",
     [
         private_folder(title="Work\nChat"),
@@ -293,13 +323,86 @@ async def test_folder_operations_report_missing_folder(client, operation):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("premium,folder_limit,chat_limit", [(False, 7, 3), (True, 23, 5)])
-async def test_limits_exposes_effective_tier(client, premium, folder_limit, chat_limit):
+@pytest.mark.parametrize(
+    "chat_id, removed_from",
+    [(2, "include_peers"), (1, "pinned_peers"), (3, None)],
+    ids=["included-only", "pinned-only", "absent"],
+)
+async def test_remove_chat_from_folder_writes_only_when_membership_changes(
+    client, chat_id, removed_from
+):
+    _, response = await folders.mcp.call_tool(
+        "remove_chat_from_folder", {"folder_id": 2, "chat_id": chat_id}
+    )
+
+    read = functions.messages.GetDialogFiltersRequest()
+    if removed_from is None:
+        assert response["result"] == "Chat 3 was not in folder 2."
+        assert client.requests == [read]
+    else:
+        assert response["result"] == f"Chat {chat_id} removed from folder 2."
+        expected = private_folder(**{removed_from: []})
+        assert client.requests == [
+            read,
+            functions.messages.UpdateDialogFilterRequest(id=2, filter=expected),
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_ids", [[], [5, 6, 7, 8, 8]])
+async def test_create_folder_uses_first_free_id_and_counts_all_custom_entries(client, other_ids):
+    client.filters.append(
+        types.DialogFilterChatlist(
+            id=4,
+            title=types.TextWithEntities("Shared", []),
+            pinned_peers=[],
+            include_peers=[],
+        )
+    )
+    client.filters.extend(private_folder(id=folder_id) for folder_id in other_ids)
+
+    result = await folders.create_folder("New")
+
+    reads = [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+    ]
+    if other_ids:
+        assert result == (
+            "Cannot create folder: you've reached Telegram's folder limit "
+            "of 7 for your regular account (7 folders). Delete a folder first."
+        )
+        assert [type(request) for request in client.requests] == reads
+    else:
+        assert parsed(result)["folder_id"] == 3
+        assert [type(request) for request in client.requests] == [
+            *reads,
+            functions.messages.UpdateDialogFilterRequest,
+        ]
+        assert client.updates[0].id == client.updates[0].filter.id == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "premium,tier,folder_limit,chat_limit,pin_limit",
+    [(False, "default", 7, 3, 2), (True, "premium", 23, 5, 4)],
+)
+async def test_limits_exposes_effective_tier(
+    client, premium, tier, folder_limit, chat_limit, pin_limit
+):
     client.premium = premium
     result = parsed(await folders.get_folder_limits())
     assert result["premium"] is premium
-    assert result["limits"]["folders"] == folder_limit
-    assert result["limits"]["chats_per_folder"] == chat_limit
+    assert result["limits"] == {
+        "folders": folder_limit,
+        "chats_per_folder": chat_limit,
+        "pinned_per_folder": pin_limit,
+    }
+    assert result["config_keys"] == {
+        "folders": f"dialog_filters_limit_{tier}",
+        "chats_per_folder": f"dialog_filters_chats_limit_{tier}",
+        "pinned_per_folder": f"dialogs_folder_pinned_limit_{tier}",
+    }
     assert result["title_limit_utf16"] == 12
     assert not client.updates
 
@@ -316,8 +419,16 @@ async def test_limits_reports_unknown_without_invented_defaults(client, failure)
     else:
         client.config = types.help.AppConfig(1, types.JsonObject([]))
     result = parsed(await folders.get_folder_limits())
-    assert result["limits"]["folders"] is None
-    assert result["limits"]["chats_per_folder"] is None
+    default_keys = {
+        "folders": "dialog_filters_limit_default",
+        "chats_per_folder": "dialog_filters_chats_limit_default",
+        "pinned_per_folder": "dialogs_folder_pinned_limit_default",
+    }
+    assert result["limits"] == dict.fromkeys(default_keys)
+    assert result["config_keys"] == (
+        dict.fromkeys(default_keys) if failure == "account" else default_keys
+    )
+    assert result["config_available"] is (failure in {"account", "missing"})
     assert not client.updates
 
 
@@ -347,7 +458,17 @@ async def test_snapshot_contains_complete_definitions_and_order_without_access_h
     assert patch["color"] == 3 and patch["title_noanimate"] is True
     assert patch["pinned_chat_ids"] == [1] and patch["exclude_chat_ids"] == [-1000000000003]
     assert all(flag in patch for flag in folders._FOLDER_FLAGS)
-    assert result["folders"][2]["has_my_invites"] is True
+    shared = result["folders"][2]
+    assert shared["has_my_invites"] is True
+    assert shared["definition"] == {
+        "title": "Shared",
+        "title_entities": [],
+        "emoticon": None,
+        "color": 4,
+        "title_noanimate": True,
+        "include_chat_ids": [],
+        "pinned_chat_ids": [],
+    }
     assert "access_hash" not in json.dumps(result)
     assert not client.updates
 
@@ -361,13 +482,39 @@ async def test_snapshot_resolves_self_to_stable_id(client):
 
 @pytest.mark.asyncio
 async def test_partial_patch_preserves_unspecified_fields_and_target_id(client):
+    client.filters[1].title.entities = [types.MessageEntityBold(offset=0, length=8)]
     before = client.filters[1].to_dict()
     result = parsed(await folders.update_folder(2, {"title": "New"}))
-    assert result["success"] is True
+    assert [type(request) for request in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+        functions.messages.GetDialogFiltersRequest,
+        functions.messages.UpdateDialogFilterRequest,
+    ]
+    snapshot = parsed(await folders.get_folder_snapshot())["folders"][1]
+    assert result == {
+        "success": True,
+        "folder_id": 2,
+        "changed": True,
+        "revision": snapshot["revision"],
+    }
     after = client.updates[0].filter.to_dict()
     before["title"] = types.TextWithEntities("New", []).to_dict()
     assert after == before
     assert client.updates[0].id == 2
+
+
+@pytest.mark.asyncio
+async def test_title_entities_patch_uses_existing_title_text(client):
+    client.filters[1].title = types.TextWithEntities(
+        "🙂", [types.MessageEntityBold(offset=0, length=2)]
+    )
+    entity = types.MessageEntityCustomEmoji(offset=0, length=2, document_id=123)
+
+    result = parsed(await folders.update_folder(2, {"title_entities": [entity.to_dict()]}))
+
+    assert result["changed"] is True
+    assert client.updates[0].filter.title == types.TextWithEntities("🙂", [entity])
 
 
 @pytest.mark.asyncio
@@ -430,7 +577,15 @@ async def test_snapshot_definition_restores_private_folder_state(client):
     original = client.filters[1].to_dict()
     snapshot = parsed(await folders.get_folder_snapshot())["folders"][1]
     await folders.update_folder(
-        2, {"title": "Changed", "include_chat_ids": [9], "exclude_archived": False}
+        2,
+        {
+            "title": "Changed",
+            "include_chat_ids": [9],
+            "exclude_archived": False,
+            "emoticon": None,
+            "color": None,
+            "title_noanimate": False,
+        },
     )
     result = parsed(await folders.update_folder(2, snapshot["definition"]))
     assert result["success"] is True
@@ -462,13 +617,27 @@ async def test_missing_and_shared_folders_refused(client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("title", ["", " " * 3, "x" * 13, "😀" * 7])
 async def test_title_validation_before_rpc(client, title):
-    assert "Error" in await folders.update_folder(2, {"title": title})
+    assert (
+        await folders.update_folder(2, {"title": title})
+        == "Error: title must be nonempty and at most 12 UTF-16 units."
+    )
     assert not client.requests
 
 
 @pytest.mark.asyncio
 async def test_title_utf16_boundary(client):
-    assert parsed(await folders.update_folder(2, {"title": "😀" * 6}))["success"] is True
+    title = "😀" * 6
+    entity = types.MessageEntityBold(offset=10, length=2)
+    _, response = await folders.mcp.call_tool(
+        "update_folder",
+        {
+            "folder_id": 2,
+            "patch": {"title": title, "title_entities": [entity.to_dict()]},
+        },
+    )
+
+    assert parsed(response["result"])["success"] is True
+    assert client.updates[0].filter.title == types.TextWithEntities(title, [entity])
 
 
 @pytest.mark.asyncio
@@ -488,6 +657,20 @@ async def test_title_utf16_boundary(client):
 async def test_invalid_patch_never_writes(client, patch):
     assert "Error" in await folders.update_folder(2, patch)
     assert not client.updates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer_ids, expected",
+    [
+        ([9], "Error: title_entities must be a list."),
+        ([0], "Error: peer lists require unique, nonzero marked integer chat IDs."),
+    ],
+)
+async def test_title_entity_list_validation_follows_other_patch_fields(client, peer_ids, expected):
+    patch = {"title_entities": None, "include_chat_ids": peer_ids}
+    assert await folders.update_folder(2, patch) == expected
+    assert not client.requests
 
 
 @pytest.mark.asyncio
@@ -534,8 +717,15 @@ async def test_expected_revision_refuses_stale_plan(client):
 @pytest.mark.asyncio
 async def test_refetch_detects_changes_during_resolution(client):
     client.on_resolve = lambda: setattr(client.filters[1], "exclude_archived", False)
-    assert "changed" in await folders.update_folder(2, {"include_chat_ids": [9]})
-    assert not client.updates
+    result = await folders.update_folder(2, {"include_chat_ids": [9]})
+    assert (
+        result == "Error: folder changed while preparing the update; read a fresh snapshot first."
+    )
+    assert [type(request) for request in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+        functions.messages.GetDialogFiltersRequest,
+    ]
 
 
 @pytest.mark.asyncio
@@ -558,9 +748,18 @@ async def test_tools_registered_with_correct_readonly_annotations():
 @pytest.mark.asyncio
 async def test_noop_patch_does_not_write(client):
     snapshot = parsed(await folders.get_folder_snapshot())["folders"][1]
+    client.requests.clear()
     result = parsed(await folders.update_folder(2, snapshot["definition"], snapshot["revision"]))
-    assert result["changed"] is False
-    assert not client.updates
+    assert result == {
+        "success": True,
+        "folder_id": 2,
+        "changed": False,
+        "revision": snapshot["revision"],
+    }
+    assert [type(request) for request in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+    ]
 
 
 @pytest.mark.asyncio
@@ -598,15 +797,35 @@ async def test_overlap_reported_before_peer_limit(client):
 
 
 @pytest.mark.asyncio
-async def test_empty_inclusion_rejected_without_deleting(client):
+@pytest.mark.parametrize(
+    "rule", [None, "contacts", "non_contacts", "groups", "broadcasts", "bots"]
+)
+async def test_update_without_explicit_peers_requires_an_inclusion_rule(client, rule):
     patch = {flag: False for flag in ("contacts", "non_contacts", "groups", "broadcasts", "bots")}
     patch.update(include_chat_ids=[], pinned_chat_ids=[])
-    assert "inclusion rule" in await folders.update_folder(2, patch)
-    assert [type(r) for r in client.requests] == [functions.messages.GetDialogFiltersRequest]
+    if rule is not None:
+        patch[rule] = True
+
+    result = await folders.update_folder(2, patch)
+    if rule is None:
+        assert result == "Error: folder needs at least one included peer or inclusion rule."
+        assert [type(r) for r in client.requests] == [functions.messages.GetDialogFiltersRequest]
+        return
+
+    assert parsed(result)["changed"] is True
+    assert [type(r) for r in client.requests] == [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+        functions.messages.GetDialogFiltersRequest,
+        functions.messages.UpdateDialogFilterRequest,
+    ]
+    assert getattr(client.updates[0].filter, rule) is True
 
 
 @pytest.mark.asyncio
-async def test_invalid_title_entity_bounds(client):
+async def test_invalid_title_entity_bounds(client, monkeypatch):
+    resolve = AsyncMock()
+    monkeypatch.setattr(folders, "resolve_input_entity", resolve)
     result = await folders.update_folder(
         2,
         {
@@ -614,10 +833,12 @@ async def test_invalid_title_entity_bounds(client):
             "title_entities": [
                 {"_": "MessageEntityCustomEmoji", "offset": 1, "length": 2, "document_id": 123}
             ],
+            "include_chat_ids": [9],
         },
     )
-    assert "UTF-16" in result
-    assert not client.updates
+    assert result == "Error: title entity is outside the UTF-16 text range."
+    assert client.requests == [functions.messages.GetDialogFiltersRequest()]
+    resolve.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -692,6 +913,7 @@ async def test_saved_messages_can_be_added_by_stable_account_id(client, monkeypa
 @pytest.mark.parametrize("action", ["add", "remove"])
 async def test_chat_updates_preserve_folder_metadata(client, shared, action):
     original = private_folder(
+        groups=None,
         pinned_peers=[types.InputPeerUser(1, 101)],
         include_peers=[types.InputPeerUser(1, 101), types.InputPeerUser(2, 202)],
     )

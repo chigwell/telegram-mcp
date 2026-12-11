@@ -95,13 +95,9 @@ def _percent_value(value: Any) -> Optional[Dict[str, Any]]:
     return {"part": part, "total": total, "percent": percent}
 
 
-def _graph_names(stats: Any) -> List[str]:
-    """Graph names a stats object carries, in Telegram's order, without "_graph"."""
-    return [
-        key[: -len(_GRAPH_SUFFIX)]
-        for key, value in vars(stats).items()
-        if key.endswith(_GRAPH_SUFFIX) and value is not None
-    ]
+def _graph_names(fields: Iterable[str]) -> List[str]:
+    """Convert Telegram's graph field names to tool graph names in field order."""
+    return [name.removesuffix(_GRAPH_SUFFIX) for name in fields if name.endswith(_GRAPH_SUFFIX)]
 
 
 def _format_x(values: List[Any]) -> List[Any]:
@@ -167,25 +163,22 @@ async def _graph(conn: _StatsConnection, graph: Any, function_name: str) -> Dict
         return {"error": message}
 
 
-def _graph_fields(stats_class: Any) -> List[str]:
-    """Graph names a stats constructor can carry, in Telegram's order."""
-    return [
-        name[: -len(_GRAPH_SUFFIX)]
-        for name in inspect.signature(stats_class.__init__).parameters
-        if name.endswith(_GRAPH_SUFFIX)
-    ]
+async def _load_graphs(
+    conn: _StatsConnection, stats: Any, names: Iterable[str], function_name: str
+) -> Dict[str, Any]:
+    """Load named graphs in response order using the same statistics connection."""
+    return {
+        name: await _graph(conn, getattr(stats, name + _GRAPH_SUFFIX), function_name)
+        for name in names
+    }
 
 
-def _unknown_graphs_error(entity: Any, graphs: Optional[List[str]]) -> Optional[str]:
+def _unknown_graphs_error(stats_class: type, kind: str, graphs: List[str]) -> Optional[str]:
     """An error for requested graph names this kind of chat never has, else None."""
-    if graphs is None:
-        return None
-    stats_class = stats_types.BroadcastStats if entity.broadcast else stats_types.MegagroupStats
-    known = _graph_fields(stats_class)
+    known = _graph_names(inspect.signature(stats_class.__init__).parameters)
     unknown = [name for name in graphs if name not in known]
     if not unknown:
         return None
-    kind = "channels" if entity.broadcast else "supergroups"
     return (
         f"Error: no graph(s) {', '.join(map(str, unknown))} for {kind}. "
         f"Available: {', '.join(known)}."
@@ -199,9 +192,8 @@ def _wanted_graphs(available: List[str], graphs: Optional[List[str]]) -> List[st
     return list(dict.fromkeys(graphs))
 
 
-def _summary(stats: Any, entity: Any) -> Dict[str, Any]:
+def _summary(stats: Any, entity: Any, *, is_channel: bool) -> Dict[str, Any]:
     """Type, period, current/previous values and, for channels, notifications."""
-    is_channel = isinstance(stats, stats_types.BroadcastStats)
     period = stats.period
     result: Dict[str, Any] = {
         "chat_id": get_marked_id(entity),
@@ -232,19 +224,14 @@ def _interaction_counters(counter: Any, id_field: str, identifier: int) -> Dict[
 
 def _channel_details(stats: Any) -> Dict[str, Any]:
     """Recent post and story counters of a broadcast channel."""
-    counters = stats.recent_posts_interactions or []
-    return {
-        "recent_posts": [
-            _interaction_counters(c, "message_id", c.msg_id)
-            for c in counters
-            if isinstance(c, types.PostInteractionCountersMessage)
-        ],
-        "recent_stories": [
-            _interaction_counters(c, "story_id", c.story_id)
-            for c in counters
-            if isinstance(c, types.PostInteractionCountersStory)
-        ],
-    }
+    recent_posts = []
+    recent_stories = []
+    for counter in stats.recent_posts_interactions or []:
+        if isinstance(counter, types.PostInteractionCountersMessage):
+            recent_posts.append(_interaction_counters(counter, "message_id", counter.msg_id))
+        elif isinstance(counter, types.PostInteractionCountersStory):
+            recent_stories.append(_interaction_counters(counter, "story_id", counter.story_id))
+    return {"recent_posts": recent_posts, "recent_stories": recent_stories}
 
 
 def _display_name(user: Any) -> Optional[str]:
@@ -300,41 +287,47 @@ async def _checked_channel(chat_id: Any, cl: Any) -> Any:
     return entity
 
 
-def _unsupported_chat_error(entity: Any, for_message: bool) -> Optional[str]:
-    """An error when the chat cannot have the statistics asked for, else None."""
-    if not isinstance(entity, types.Channel):
-        is_supported = False
-    elif for_message:
-        is_supported = bool(entity.broadcast)
-    else:
-        is_supported = bool(entity.broadcast or entity.megagroup)
-    if is_supported:
-        return None
-    if for_message:
+async def _prepare_stats_request(
+    cl: Any,
+    chat_id: Union[int, str],
+    *,
+    message_id: Optional[int] = None,
+    graphs: Optional[List[str]] = None,
+) -> Union[tuple[Any, Any, Optional[int]], str]:
+    """Check chat access and return the entity, statistics request and serving DC."""
+    await ensure_connected(cl)
+    entity = await _checked_channel(chat_id, cl)
+    is_channel = isinstance(entity, types.Channel)
+    if is_channel and entity.broadcast:
+        request_type = (
+            functions.stats.GetBroadcastStatsRequest
+            if message_id is None
+            else functions.stats.GetMessageStatsRequest
+        )
+        stats_class, kind = stats_types.BroadcastStats, "channels"
+    elif is_channel and message_id is None and entity.megagroup:
+        request_type = functions.stats.GetMegagroupStatsRequest
+        stats_class, kind = stats_types.MegagroupStats, "supergroups"
+    elif message_id is not None:
         return "Error: message statistics are only available for channel posts."
-    return "Error: statistics are only available for channels and supergroups."
+    else:
+        return "Error: statistics are only available for channels and supergroups."
 
+    if graphs is not None:
+        error = _unknown_graphs_error(stats_class, kind, graphs)
+        if error is not None:
+            return error
 
-async def _stats_request(
-    cl: Any, entity: Any, chat_id: Any, message_id: Optional[int] = None
-) -> Union[tuple, str]:
-    """(stats request, statistics DC) for a chat or one of its posts, or an error message.
-
-    channels.getFullChannel says whether this account may view the chat's
-    statistics and which DC serves them; the chat type picks the request.
-    """
     full = (await cl(functions.channels.GetFullChannelRequest(channel=entity))).full_chat
     if not getattr(full, "can_view_stats", False):
         return _stats_access_error(chat_id)
 
     channel = utils.get_input_channel(await cl.get_input_entity(entity))
-    if message_id is not None:
-        request = functions.stats.GetMessageStatsRequest(channel=channel, msg_id=message_id)
-    elif entity.broadcast:
-        request = functions.stats.GetBroadcastStatsRequest(channel=channel)
+    if message_id is None:
+        request = request_type(channel=channel)
     else:
-        request = functions.stats.GetMegagroupStatsRequest(channel=channel)
-    return request, getattr(full, "stats_dc", None)
+        request = request_type(channel=channel, msg_id=message_id)
+    return entity, request, getattr(full, "stats_dc", None)
 
 
 async def _load_primary_stats(
@@ -378,33 +371,25 @@ async def get_channel_stats(
     """
     try:
         cl = get_client(account)
-        await ensure_connected(cl)
-        entity = await _checked_channel(chat_id, cl)
-        error = _unsupported_chat_error(entity, for_message=False) or _unknown_graphs_error(
-            entity, graphs
-        )
-        if error:
-            return error
-        prepared = await _stats_request(cl, entity, chat_id)
+        prepared = await _prepare_stats_request(cl, chat_id, graphs=graphs)
         if isinstance(prepared, str):
             return prepared
-        request, stats_dc = prepared
+        entity, request, stats_dc = prepared
 
         async with _StatsConnection(cl, stats_dc) as conn:
             stats, error = await _load_primary_stats(conn, request, chat_id)
             if error is not None:
                 return error
 
-            available = _graph_names(stats)
+            available = _graph_names(
+                name for name, value in vars(stats).items() if value is not None
+            )
             wanted = _wanted_graphs(available, graphs)
 
-            result = _summary(stats, entity)
-            is_channel = result["type"] == "channel"
+            is_channel = isinstance(stats, stats_types.BroadcastStats)
+            result = _summary(stats, entity, is_channel=is_channel)
 
-            result["graphs"] = {}
-            for name in wanted:
-                graph = getattr(stats, name + _GRAPH_SUFFIX)
-                result["graphs"][name] = await _graph(conn, graph, "get_channel_stats")
+            result["graphs"] = await _load_graphs(conn, stats, wanted, "get_channel_stats")
             result["available_graphs"] = available
 
         result.update(_channel_details(stats) if is_channel else _supergroup_details(stats))
@@ -458,26 +443,18 @@ async def get_message_stats(
             return "Error: message_id must be a positive integer."
 
         cl = get_client(account)
-        await ensure_connected(cl)
-        entity = await _checked_channel(chat_id, cl)
-        error = _unsupported_chat_error(entity, for_message=True)
-        if error:
-            return error
-        prepared = await _stats_request(cl, entity, chat_id, message_id)
+        prepared = await _prepare_stats_request(cl, chat_id, message_id=message_id)
         if isinstance(prepared, str):
             return prepared
-        request, stats_dc = prepared
+        entity, request, stats_dc = prepared
 
         async with _StatsConnection(cl, stats_dc) as conn:
             stats, error = await _load_primary_stats(conn, request, chat_id)
             if error is not None:
                 return error
-            graphs = {
-                "views": await _graph(conn, stats.views_graph, "get_message_stats"),
-                "reactions_by_emotion": await _graph(
-                    conn, stats.reactions_by_emotion_graph, "get_message_stats"
-                ),
-            }
+            graphs = await _load_graphs(
+                conn, stats, ("views", "reactions_by_emotion"), "get_message_stats"
+            )
 
         result = {"chat_id": get_marked_id(entity), "message_id": message_id, "graphs": graphs}
         return json.dumps(result, ensure_ascii=False)

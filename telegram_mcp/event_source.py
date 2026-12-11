@@ -9,6 +9,9 @@ from datetime import datetime, timezone
 
 EVENT_NAME = "telegram.message.created"
 
+_CURSOR_PREFIX = "v1."
+_CURSOR_PATTERN = re.compile(re.escape(_CURSOR_PREFIX) + r"([0-9a-f]{16})\.([0-9]{1,20})")
+
 
 class EventError(Exception):
     def __init__(self, message, code=-32602, reason=None, data=None):
@@ -178,7 +181,12 @@ def message_event(record, position=None):
 def cursor(seq):
     from telegram_mcp.tools import events
 
-    return f"v1.{events._event_boot}.{seq}"
+    return f"{_CURSOR_PREFIX}{events._event_boot}.{seq}"
+
+
+def earliest_replay_position(event_log, head):
+    """Return the position before the first supplied event, or head for an empty window."""
+    return event_log[0]["seq"] - 1 if event_log else head
 
 
 def position(value):
@@ -187,13 +195,15 @@ def position(value):
 
     if value is None:
         return events._event_seq, False
-    if not isinstance(value, str) or not re.fullmatch(r"v1\.[0-9a-f]{16}\.[0-9]{1,20}", value):
+    match = _CURSOR_PATTERN.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
         raise EventError("Invalid event cursor.")
-    _, boot, number = value.split(".")
+    boot, number = match.groups()
     seq = int(number)
-    oldest = events._event_log[0]["seq"] if events._event_log else events._event_seq + 1
-    if boot != events._event_boot or seq < oldest - 1 or seq > events._event_seq:
-        return oldest - 1, True
+    head = events._event_seq
+    earliest = earliest_replay_position(events._event_log, head)
+    if boot != events._event_boot or not earliest <= seq <= head:
+        return earliest, True
     return seq, False
 
 
@@ -204,6 +214,17 @@ def replay_options(params):
     return age
 
 
+def capture_replay_window(cursor_value=None, max_age=None):
+    """Freeze the age filter for history only, leaving later events eligible."""
+    from telegram_mcp.tools import events
+
+    return {
+        "max_age": max_age if cursor_value is not None else None,
+        "replay_head": events._event_seq,
+        "replay_time": time.time(),
+    }
+
+
 def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_time=None):
     """Count matching occurrences, and never advance over an unread matching event."""
     from telegram_mcp.tools import events
@@ -212,9 +233,9 @@ def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_
         raise EventError("maxEvents must be a positive integer.")
     limit = min(limit, 100)
     head = events._event_seq
-    oldest = events._event_log[0]["seq"] if events._event_log else head + 1
-    gap = after < oldest - 1
-    after = max(after, oldest - 1)
+    earliest = earliest_replay_position(events._event_log, head)
+    gap = after < earliest
+    after = max(after, earliest)
     selected = []
     cutoff = (
         (time.time() if replay_time is None else replay_time) - max_age / 1000
@@ -222,20 +243,21 @@ def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_
         else None
     )
     for record in events._event_log:
-        if record["seq"] <= after or record["seq"] > head:
+        seq = record["seq"]
+        if seq <= after or seq > head:
             continue
-        matches = event_allowed(args, record)
-        if matches and cutoff is not None and record["seq"] <= replay_head:
-            stamp = datetime.fromisoformat(record["date"].replace("Z", "+00:00")).timestamp()
-            if stamp < cutoff:
-                after = record["seq"]
+        if event_allowed(args, record):
+            expired = False
+            if cutoff is not None and seq <= replay_head:
+                stamp = datetime.fromisoformat(record["date"].replace("Z", "+00:00")).timestamp()
+                expired = stamp < cutoff
+            if expired:
                 gap = True
-                continue
-        if matches:
-            if len(selected) == limit:
+            elif len(selected) == limit:
                 return selected, after, gap, True
-            selected.append(record)
-        after = record["seq"]
+            else:
+                selected.append(record)
+        after = seq
     return selected, head, gap, False
 
 
@@ -243,7 +265,7 @@ def replay_start(args, after, **options):
     """Choose a safe replay boundary without advancing past an unread occurrence."""
     records, scanned, clipped, _ = read_page(args, after, **options)
     if clipped:
-        return (records[0]["seq"] - 1 if records else scanned), True
+        return earliest_replay_position(records, scanned), True
     return after, False
 
 
