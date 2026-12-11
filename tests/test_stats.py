@@ -278,6 +278,27 @@ async def test_channel_stats_summary_and_default_graphs(use_client):
 
 
 @pytest.mark.asyncio
+async def test_channel_stats_keeps_recent_interactions_in_order_by_type(use_client):
+    telegram_stats = broadcast_stats()
+    post, story = telegram_stats.recent_posts_interactions
+    telegram_stats.recent_posts_interactions = [
+        story,
+        post,
+        object(),
+        types.PostInteractionCountersStory(story_id=1, views=50, forwards=0, reactions=0),
+        types.PostInteractionCountersMessage(msg_id=2, views=75, forwards=0, reactions=1),
+    ]
+    client = use_client(FakeStatsClient(telegram_stats))
+
+    _, response = await mcp.call_tool("get_channel_stats", {"chat_id": CHANNEL_ID, "graphs": []})
+    result = json.loads(response["result"])
+
+    assert [entry["message_id"] for entry in result["recent_posts"]] == [42, 2]
+    assert [entry["story_id"] for entry in result["recent_stories"]] == [3, 1]
+    assert client.stats_requests() == ["GetBroadcastStatsRequest"]
+
+
+@pytest.mark.asyncio
 async def test_supergroup_stats_use_megagroup_request(use_client):
     client = use_client(FakeStatsClient(megagroup_stats()), entity=SUPERGROUP)
 
