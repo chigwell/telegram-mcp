@@ -295,21 +295,6 @@ async def _checked_channel(chat_id: Any, cl: Any) -> Any:
     return entity
 
 
-def _unsupported_chat_error(entity: Any, for_message: bool) -> Optional[str]:
-    """An error when the chat cannot have the statistics asked for, else None."""
-    if not isinstance(entity, types.Channel):
-        is_supported = False
-    elif for_message:
-        is_supported = bool(entity.broadcast)
-    else:
-        is_supported = bool(entity.broadcast or entity.megagroup)
-    if is_supported:
-        return None
-    if for_message:
-        return "Error: message statistics are only available for channel posts."
-    return "Error: statistics are only available for channels and supergroups."
-
-
 async def _prepare_stats_request(
     cl: Any,
     chat_id: Union[int, str],
@@ -320,23 +305,34 @@ async def _prepare_stats_request(
     """Check chat access and return the entity, statistics request and serving DC."""
     await ensure_connected(cl)
     entity = await _checked_channel(chat_id, cl)
-    error = _unsupported_chat_error(entity, for_message=message_id is not None)
-    if error is None and graphs is not None:
+    is_channel = isinstance(entity, types.Channel)
+    if is_channel and entity.broadcast:
+        request_type = (
+            functions.stats.GetBroadcastStatsRequest
+            if message_id is None
+            else functions.stats.GetMessageStatsRequest
+        )
+    elif is_channel and message_id is None and entity.megagroup:
+        request_type = functions.stats.GetMegagroupStatsRequest
+    elif message_id is not None:
+        return "Error: message statistics are only available for channel posts."
+    else:
+        return "Error: statistics are only available for channels and supergroups."
+
+    if graphs is not None:
         error = _unknown_graphs_error(entity, graphs)
-    if error is not None:
-        return error
+        if error is not None:
+            return error
 
     full = (await cl(functions.channels.GetFullChannelRequest(channel=entity))).full_chat
     if not getattr(full, "can_view_stats", False):
         return _stats_access_error(chat_id)
 
     channel = utils.get_input_channel(await cl.get_input_entity(entity))
-    if message_id is not None:
-        request = functions.stats.GetMessageStatsRequest(channel=channel, msg_id=message_id)
-    elif entity.broadcast:
-        request = functions.stats.GetBroadcastStatsRequest(channel=channel)
+    if message_id is None:
+        request = request_type(channel=channel)
     else:
-        request = functions.stats.GetMegagroupStatsRequest(channel=channel)
+        request = request_type(channel=channel, msg_id=message_id)
     return entity, request, getattr(full, "stats_dc", None)
 
 
