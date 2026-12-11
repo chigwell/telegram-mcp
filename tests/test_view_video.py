@@ -569,6 +569,19 @@ def test_packet_span_includes_the_last_frame():
 
 
 @pytest.mark.asyncio
+async def test_run_keeps_both_byte_streams_and_the_exit_code():
+    import sys
+
+    code = (
+        "import sys; sys.stdout.buffer.write(b'frame\\x00'); "
+        "sys.stderr.buffer.write(b'\\xffdiagnostic\\n'); sys.exit(3)"
+    )
+    assert await video_tools._run(
+        [sys.executable, "-c", code], 5, max_stdout=6, max_stderr=12
+    ) == (3, b"frame\x00", b"\xffdiagnostic\n")
+
+
+@pytest.mark.asyncio
 async def test_run_deadline_covers_process_exit():
     """A child that closes its pipes and lingers is still killed at the deadline."""
     import sys
