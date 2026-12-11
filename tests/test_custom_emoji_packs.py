@@ -9,6 +9,7 @@ import pytest
 from mcp.server.fastmcp import Image
 from telethon import types
 from telethon.errors.rpcerrorlist import StickersetInvalidError
+from telethon.tl import functions
 
 from telegram_mcp.runtime import mcp
 from telegram_mcp.tools import custom_emoji, stickers
@@ -186,6 +187,30 @@ async def test_get_custom_emoji_packs_search(monkeypatch):
     assert len(packs) == 1
     assert packs[0]["id"] == "20"
     assert packs[0]["title"] == "Found Ducks"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "featured", "expected_request"),
+    [
+        ("  ducks  ", True, functions.messages.SearchEmojiStickerSetsRequest(q="ducks", hash=0)),
+        ("  ", True, functions.messages.GetFeaturedEmojiStickersRequest(hash=0)),
+        ("  ", False, functions.messages.GetEmojiStickersRequest(hash=0)),
+    ],
+)
+async def test_get_custom_emoji_packs_request_and_empty_response(
+    monkeypatch, query, featured, expected_request
+):
+    client = AsyncMock(return_value=object())
+    monkeypatch.setattr(custom_emoji, "get_client", lambda account=None: client)
+    monkeypatch.setattr(custom_emoji, "ensure_connected", AsyncMock())
+
+    content, response = await mcp.call_tool(
+        "get_custom_emoji_packs", {"query": query, "featured": featured, "account": "test"}
+    )
+
+    client.assert_awaited_once_with(expected_request)
+    assert content[0].text == response["result"] == "[]"
 
 
 @pytest.mark.asyncio
