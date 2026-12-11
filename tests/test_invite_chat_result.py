@@ -133,6 +133,8 @@ async def test_import_chat_invite_continues_after_check_flood_wait(invite_call):
         ("expired", "The invite hash has expired and is no longer valid."),
         ("invalid", "The invite hash is invalid or malformed."),
         ("already participant", "You are already a member of this chat."),
+        ("INVALID and EXPIRED", "The invite hash has expired and is no longer valid."),
+        ("already a participant, but invalid", "The invite hash is invalid or malformed."),
     ],
 )
 async def test_invite_errors_are_preserved(invite_call, tool_name, error, expected):
@@ -143,3 +145,21 @@ async def test_invite_errors_are_preserved(invite_call, tool_name, error, expect
         functions.messages.CheckChatInviteRequest,
         functions.messages.ImportChatInviteRequest,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "import_reply"),
+    [
+        ("admin approval needed", "Cannot join this chat - requires admin approval."),
+        (
+            "too many participants",
+            "Cannot join this chat - it has reached maximum number of participants.",
+        ),
+    ],
+)
+async def test_invite_import_keeps_its_additional_error_replies(invite_call, error, import_reply):
+    client = InviteClient(SimpleNamespace(chat=None), RuntimeError(error))
+
+    assert await invite_call("import_chat_invite", client) == import_reply
+    assert (await invite_call("join_chat_by_link", client)).startswith("An error occurred (code: ")
