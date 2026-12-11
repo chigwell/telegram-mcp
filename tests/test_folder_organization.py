@@ -321,6 +321,40 @@ async def test_folder_operations_report_missing_folder(client, operation):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_ids", [[], [5, 6, 7, 8, 8]])
+async def test_create_folder_uses_first_free_id_and_counts_all_custom_entries(client, other_ids):
+    client.filters.append(
+        types.DialogFilterChatlist(
+            id=4,
+            title=types.TextWithEntities("Shared", []),
+            pinned_peers=[],
+            include_peers=[],
+        )
+    )
+    client.filters.extend(private_folder(id=folder_id) for folder_id in other_ids)
+
+    result = await folders.create_folder("New")
+
+    reads = [
+        functions.messages.GetDialogFiltersRequest,
+        functions.help.GetAppConfigRequest,
+    ]
+    if other_ids:
+        assert result == (
+            "Cannot create folder: you've reached Telegram's folder limit "
+            "of 7 for your regular account (7 folders). Delete a folder first."
+        )
+        assert [type(request) for request in client.requests] == reads
+    else:
+        assert parsed(result)["folder_id"] == 3
+        assert [type(request) for request in client.requests] == [
+            *reads,
+            functions.messages.UpdateDialogFilterRequest,
+        ]
+        assert client.updates[0].id == client.updates[0].filter.id == 3
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "premium,tier,folder_limit,chat_limit,pin_limit",
     [(False, "default", 7, 3, 2), (True, "premium", 23, 5, 4)],
