@@ -505,7 +505,7 @@ class MessageSubscriptions:
             if gap or reader["gap"]:
                 reader["gap"] = False
                 # No earlier delivery is pending between batches.
-                reader["after"] = records[0]["seq"] - 1 if records else after
+                reader["after"] = earliest_replay_position(records, after)
                 await self._control(sub_id, {"type": "gap", "cursor": self.safe_cursor(sub_id)})
             reader["after"] = after
             if records:
