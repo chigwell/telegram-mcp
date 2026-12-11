@@ -627,6 +627,12 @@ async def test_every_ffmpeg_call_limits_its_input(monkeypatch):
     for args in (seen[2], seen[4]):
         start = args.index("-ss")
         assert args[start : start + 4] == ["-ss", "1.235", "-t", "3.333"]
+    frame_args = seen[3]
+    assert frame_args[frame_args.index("-ss") : frame_args.index("-i")] == [
+        "-ss",
+        "1.000",
+        *limits,
+    ]
     for args in seen:
         before = args[: args.index("v.mp4")]
         if args[0] == "ffmpeg":

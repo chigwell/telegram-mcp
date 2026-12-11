@@ -231,9 +231,12 @@ def parse_scene_times(stderr: str, offset: float) -> List[float]:
     return sorted({round(float(m) + offset, 2) for m in _PTS_TIME.findall(stderr)})
 
 
-def _window_args(start: float, end: float) -> List[str]:
-    """FFmpeg takes a seek time and a duration, both in seconds."""
-    return ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}"]
+def _ffmpeg_input_args(path: str, start: float, end: Optional[float] = None) -> List[str]:
+    """Put the seek, optional duration and input limits before the input file."""
+    args = ["-ss", f"{start:.3f}"]
+    if end is not None:
+        args.extend(["-t", f"{end - start:.3f}"])
+    return [*args, *INPUT_LIMITS, "-i", path]
 
 
 async def scene_times(path: str, start: float, end: float, timeout: float) -> List[float]:
@@ -245,10 +248,7 @@ async def scene_times(path: str, start: float, end: float, timeout: float) -> Li
             ffmpeg,
             "-nostdin",
             "-hide_banner",
-            *_window_args(start, end),
-            *INPUT_LIMITS,
-            "-i",
-            path,
+            *_ffmpeg_input_args(path, start, end),
             "-an",
             "-sn",
             "-vf",
@@ -311,11 +311,7 @@ async def grab_frame(
                 "-nostdin",
                 "-loglevel",
                 "error",
-                "-ss",
-                f"{seek:.3f}",
-                *INPUT_LIMITS,
-                "-i",
-                path,
+                *_ffmpeg_input_args(path, seek),
                 "-an",
                 "-frames:v",
                 "1",
@@ -375,10 +371,7 @@ async def extract_audio(
             "-nostdin",
             "-loglevel",
             "error",
-            *_window_args(start, end),
-            *INPUT_LIMITS,
-            "-i",
-            path,
+            *_ffmpeg_input_args(path, start, end),
             "-vn",
             "-ac",
             "1",
