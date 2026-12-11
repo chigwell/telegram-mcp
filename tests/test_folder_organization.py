@@ -458,7 +458,17 @@ async def test_snapshot_contains_complete_definitions_and_order_without_access_h
     assert patch["color"] == 3 and patch["title_noanimate"] is True
     assert patch["pinned_chat_ids"] == [1] and patch["exclude_chat_ids"] == [-1000000000003]
     assert all(flag in patch for flag in folders._FOLDER_FLAGS)
-    assert result["folders"][2]["has_my_invites"] is True
+    shared = result["folders"][2]
+    assert shared["has_my_invites"] is True
+    assert shared["definition"] == {
+        "title": "Shared",
+        "title_entities": [],
+        "emoticon": None,
+        "color": 4,
+        "title_noanimate": True,
+        "include_chat_ids": [],
+        "pinned_chat_ids": [],
+    }
     assert "access_hash" not in json.dumps(result)
     assert not client.updates
 
@@ -567,7 +577,15 @@ async def test_snapshot_definition_restores_private_folder_state(client):
     original = client.filters[1].to_dict()
     snapshot = parsed(await folders.get_folder_snapshot())["folders"][1]
     await folders.update_folder(
-        2, {"title": "Changed", "include_chat_ids": [9], "exclude_archived": False}
+        2,
+        {
+            "title": "Changed",
+            "include_chat_ids": [9],
+            "exclude_archived": False,
+            "emoticon": None,
+            "color": None,
+            "title_noanimate": False,
+        },
     )
     result = parsed(await folders.update_folder(2, snapshot["definition"]))
     assert result["success"] is True
