@@ -173,10 +173,8 @@ async def _load_graphs(
     }
 
 
-def _unknown_graphs_error(entity: Any, graphs: Optional[List[str]]) -> Optional[str]:
+def _unknown_graphs_error(entity: Any, graphs: List[str]) -> Optional[str]:
     """An error for requested graph names this kind of chat never has, else None."""
-    if graphs is None:
-        return None
     stats_class = stats_types.BroadcastStats if entity.broadcast else stats_types.MegagroupStats
     known = _graph_names(inspect.signature(stats_class.__init__).parameters)
     unknown = [name for name in graphs if name not in known]
@@ -312,14 +310,22 @@ def _unsupported_chat_error(entity: Any, for_message: bool) -> Optional[str]:
     return "Error: statistics are only available for channels and supergroups."
 
 
-async def _stats_request(
-    cl: Any, entity: Any, chat_id: Any, message_id: Optional[int] = None
-) -> Union[tuple, str]:
-    """(stats request, statistics DC) for a chat or one of its posts, or an error message.
+async def _prepare_stats_request(
+    cl: Any,
+    chat_id: Union[int, str],
+    *,
+    message_id: Optional[int] = None,
+    graphs: Optional[List[str]] = None,
+) -> Union[tuple[Any, Any, Optional[int]], str]:
+    """Check chat access and return the entity, statistics request and serving DC."""
+    await ensure_connected(cl)
+    entity = await _checked_channel(chat_id, cl)
+    error = _unsupported_chat_error(entity, for_message=message_id is not None)
+    if error is None and graphs is not None:
+        error = _unknown_graphs_error(entity, graphs)
+    if error is not None:
+        return error
 
-    channels.getFullChannel says whether this account may view the chat's
-    statistics and which DC serves them; the chat type picks the request.
-    """
     full = (await cl(functions.channels.GetFullChannelRequest(channel=entity))).full_chat
     if not getattr(full, "can_view_stats", False):
         return _stats_access_error(chat_id)
@@ -331,7 +337,7 @@ async def _stats_request(
         request = functions.stats.GetBroadcastStatsRequest(channel=channel)
     else:
         request = functions.stats.GetMegagroupStatsRequest(channel=channel)
-    return request, getattr(full, "stats_dc", None)
+    return entity, request, getattr(full, "stats_dc", None)
 
 
 async def _load_primary_stats(
@@ -375,17 +381,10 @@ async def get_channel_stats(
     """
     try:
         cl = get_client(account)
-        await ensure_connected(cl)
-        entity = await _checked_channel(chat_id, cl)
-        error = _unsupported_chat_error(entity, for_message=False) or _unknown_graphs_error(
-            entity, graphs
-        )
-        if error:
-            return error
-        prepared = await _stats_request(cl, entity, chat_id)
+        prepared = await _prepare_stats_request(cl, chat_id, graphs=graphs)
         if isinstance(prepared, str):
             return prepared
-        request, stats_dc = prepared
+        entity, request, stats_dc = prepared
 
         async with _StatsConnection(cl, stats_dc) as conn:
             stats, error = await _load_primary_stats(conn, request, chat_id)
@@ -454,15 +453,10 @@ async def get_message_stats(
             return "Error: message_id must be a positive integer."
 
         cl = get_client(account)
-        await ensure_connected(cl)
-        entity = await _checked_channel(chat_id, cl)
-        error = _unsupported_chat_error(entity, for_message=True)
-        if error:
-            return error
-        prepared = await _stats_request(cl, entity, chat_id, message_id)
+        prepared = await _prepare_stats_request(cl, chat_id, message_id=message_id)
         if isinstance(prepared, str):
             return prepared
-        request, stats_dc = prepared
+        entity, request, stats_dc = prepared
 
         async with _StatsConnection(cl, stats_dc) as conn:
             stats, error = await _load_primary_stats(conn, request, chat_id)
