@@ -4666,6 +4666,19 @@ def _export_records(batch, numeric_id, include_media_metadata):
     return records
 
 
+def _record_export_chat(chats, stats, numeric_id, records, **metadata):
+    """Store a completed chat and count only the messages actually exported."""
+    count = len(records)
+    chats[numeric_id] = {
+        "chat_id": int(numeric_id),
+        **metadata,
+        "messages_exported": count,
+        "messages": records,
+    }
+    stats["chats_processed"] += 1
+    stats["messages_exported"] += count
+
+
 def _write_export(out, result, stats):
     """Write the export file and build the summary both history exports return."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -4775,14 +4788,13 @@ async def export_unread_messages(
                 if len(batch) < 100 or collected >= unread_count:
                     break
 
-            result["chats"][numeric_id] = {
-                "chat_id": int(numeric_id),
-                "unread_count_at_export": unread_count,
-                "messages_exported": len(exported_msgs),
-                "messages": exported_msgs,
-            }
-            stats["chats_processed"] += 1
-            stats["messages_exported"] += len(exported_msgs)
+            _record_export_chat(
+                result["chats"],
+                stats,
+                numeric_id,
+                exported_msgs,
+                unread_count_at_export=unread_count,
+            )
 
         # Persist to output file and report the summary
         return _write_export(out, result, stats)
@@ -4901,14 +4913,9 @@ async def export_chat_history(
                 or str(numeric_id)
             )
 
-            result["chats"][numeric_id] = {
-                "chat_id": int(numeric_id),
-                "chat_title": chat_title,
-                "messages_exported": len(exported_msgs),
-                "messages": exported_msgs,
-            }
-            stats["chats_processed"] += 1
-            stats["messages_exported"] += len(exported_msgs)
+            _record_export_chat(
+                result["chats"], stats, numeric_id, exported_msgs, chat_title=chat_title
+            )
 
         # Persist to output file and report the summary
         return _write_export(out, result, stats)

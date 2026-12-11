@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -15,7 +16,7 @@ from telegram_mcp.tools import messages
 async def test_export_checks_access_before_resume(monkeypatch, tmp_path, tool, case):
     calls = []
     entity = SimpleNamespace(id=42)
-    client = SimpleNamespace()
+    client = SimpleNamespace(get_dialogs=AsyncMock(), get_messages=AsyncMock())
     monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [tmp_path.resolve()])
     monkeypatch.setattr(runtime, "clients", {"default": client})
     monkeypatch.setattr(messages, "get_client", lambda account=None: client)
@@ -47,15 +48,22 @@ async def test_export_checks_access_before_resume(monkeypatch, tmp_path, tool, c
     kwargs.update({"chat_id": "42"} if tool == "export_chat_history" else {"chat_ids": ["42"]})
 
     result = json.loads(await getattr(messages, tool)(**kwargs))
-    exported = json.loads(out.read_text(encoding="utf-8"))["chats"]["42"]
+    client.get_dialogs.assert_not_awaited()
+    client.get_messages.assert_not_awaited()
     assert calls == [("resolve", 42), ("allowed", 42)] + (
         [] if case == "denied" else [("topics", 42)]
     )
     if case == "allowed":
-        assert exported == {"previous": True}
-        assert result["chats_skipped"] == 1
+        expected = {"previous": True}
     elif case == "denied":
-        assert exported == {"error": "access denied"}
+        expected = {"error": "access denied"}
     else:
-        assert exported == {"error": messages.topic_limited_tool_message(42, {7}, tool)}
-    assert result["messages_exported"] == 0
+        expected = {"error": messages.topic_limited_tool_message(42, {7}, tool)}
+    assert json.loads(out.read_text(encoding="utf-8")) == {"chats": {"42": expected}}
+    assert result == {
+        "status": "ok",
+        "output_path": str(out.resolve()),
+        "chats_processed": 0,
+        "chats_skipped": 1 if case == "allowed" else 0,
+        "messages_exported": 0,
+    }
