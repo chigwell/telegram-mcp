@@ -229,6 +229,10 @@ async def get_folder_snapshot(account: Optional[str] = None) -> str:
         return log_and_format_error("get_folder_snapshot", e, ErrorCategory.FOLDER)
 
 
+def _title_utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _validate_folder_patch(folder_id, patch):
     if isinstance(folder_id, bool) or not isinstance(folder_id, int) or not 2 <= folder_id < 2**31:
         raise _FolderValidationError(
@@ -244,10 +248,10 @@ def _validate_folder_patch(folder_id, patch):
         if (
             not isinstance(title, str)
             or not title.strip()
-            or len(title.encode("utf-16-le")) // 2 > _TITLE_LIMIT_UTF16
+            or _title_utf16_units(title) > _TITLE_LIMIT_UTF16
         ):
             raise _FolderValidationError(
-                "Error: title must be nonempty and at most 12 UTF-16 units."
+                f"Error: title must be nonempty and at most {_TITLE_LIMIT_UTF16} UTF-16 units."
             )
     for name in _FOLDER_FLAGS:
         if name in patch and patch[name] is not None and not isinstance(patch[name], bool):
@@ -287,7 +291,7 @@ def _validate_folder_patch(folder_id, patch):
 def _title_entities(data, text):
     """Build entities from a validated list and check their offsets against the title."""
     result = []
-    units = len(text.encode("utf-16-le")) // 2
+    units = _title_utf16_units(text)
     for item in data:
         if not isinstance(item, dict):
             raise _FolderValidationError("Error: invalid title entity.")

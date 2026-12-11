@@ -571,13 +571,27 @@ async def test_missing_and_shared_folders_refused(client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("title", ["", " " * 3, "x" * 13, "😀" * 7])
 async def test_title_validation_before_rpc(client, title):
-    assert "Error" in await folders.update_folder(2, {"title": title})
+    assert (
+        await folders.update_folder(2, {"title": title})
+        == "Error: title must be nonempty and at most 12 UTF-16 units."
+    )
     assert not client.requests
 
 
 @pytest.mark.asyncio
 async def test_title_utf16_boundary(client):
-    assert parsed(await folders.update_folder(2, {"title": "😀" * 6}))["success"] is True
+    title = "😀" * 6
+    entity = types.MessageEntityBold(offset=10, length=2)
+    _, response = await folders.mcp.call_tool(
+        "update_folder",
+        {
+            "folder_id": 2,
+            "patch": {"title": title, "title_entities": [entity.to_dict()]},
+        },
+    )
+
+    assert parsed(response["result"])["success"] is True
+    assert client.updates[0].filter.title == types.TextWithEntities(title, [entity])
 
 
 @pytest.mark.asyncio
