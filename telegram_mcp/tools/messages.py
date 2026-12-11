@@ -1479,14 +1479,18 @@ async def _keyboard_message(cl, entity, message_id, limit):
     if msg is None:
         return None, None
     keyboard = keyboard_of(msg)
-    if keyboard is None:
-        # Telethon sometimes drops reply_markup from a fetch by id (bot DMs); the
-        # same message in recent history still carries it.
-        recent = await cl.get_messages(entity, limit=_KEYBOARD_HISTORY_LIMIT)
-        same = next((m for m in recent if m.id == msg.id and keyboard_of(m)), None)
-        if same:
-            return same, keyboard_of(same)
-    return msg, keyboard
+    if keyboard is not None:
+        return msg, keyboard
+
+    # Telethon sometimes drops reply_markup from a fetch by id (bot DMs); the
+    # same message in recent history still carries it.
+    for candidate in await cl.get_messages(entity, limit=_KEYBOARD_HISTORY_LIMIT):
+        if candidate.id != msg.id:
+            continue
+        keyboard = keyboard_of(candidate)
+        if keyboard is not None:
+            return candidate, keyboard
+    return msg, None
 
 
 def _int_or_error(value, name):

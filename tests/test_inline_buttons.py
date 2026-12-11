@@ -212,7 +212,7 @@ async def test_list_reports_a_reply_keyboard(client):
 @pytest.mark.asyncio
 async def test_list_by_id_falls_back_to_history_when_markup_is_missing(client):
     client.by_id = {8: _message(8, None)}
-    client.history = [_message(8, VOTE)]
+    client.history = [_message(9, VOTE), _message(8, VOTE)]
     result = await _list(message_id="8")
     assert result["message_id"] == 8
     assert len(result["results"]) == 3
@@ -249,7 +249,18 @@ async def test_press_by_id_uses_the_history_copy_with_markup(client):
     client.by_id = {8: _message(8, None)}
     client.history = [_message(8, VOTE)]
     await _press(message_id=8, button_index=0)
-    assert _sent_request(client).data == b"yes"
+    request = _sent_request(client)
+    assert (request.msg_id, request.data) == (8, b"yes")
+
+
+@pytest.mark.asyncio
+async def test_press_by_id_does_not_use_buttons_from_a_different_message(client):
+    client.by_id = {8: _message(8, None)}
+    client.history = [_message(9, VOTE)]
+    assert await _press(message_id=8, button_index=0) == (
+        "Message 8 does not contain inline buttons."
+    )
+    client.assert_not_awaited()
 
 
 @pytest.mark.asyncio
