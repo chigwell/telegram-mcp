@@ -11,6 +11,7 @@ Supports MCP protocol versions:
 from __future__ import annotations
 
 import logging
+from importlib import import_module
 from typing import Final, Sequence
 
 logger = logging.getLogger(__name__)
@@ -101,50 +102,20 @@ def install_protocol_compatibility() -> None:
     except (ImportError, AttributeError) as exc:
         logger.debug("Could not patch mcp.types: %s", exc)
 
-    try:
-        import mcp.server.streamable_http
-
-        if hasattr(mcp.server.streamable_http, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.server.streamable_http.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.server.streamable_http.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.server.streamable_http: %s", exc)
-
-    try:
-        import mcp.server.session
-
-        if hasattr(mcp.server.session, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.server.session: %s", exc)
-
-    try:
-        import mcp.client.session
-
-        if hasattr(mcp.client.session, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.client.session: %s", exc)
+    for module_name in ("mcp.server.streamable_http", "mcp.server.session", "mcp.client.session"):
+        try:
+            module = import_module(module_name)
+            if not hasattr(module, "SUPPORTED_PROTOCOL_VERSIONS"):
+                continue
+            current = module.SUPPORTED_PROTOCOL_VERSIONS
+            if LATEST_PROTOCOL_VERSION in current:
+                continue
+            if isinstance(current, list):
+                current.append(LATEST_PROTOCOL_VERSION)
+            else:
+                module.SUPPORTED_PROTOCOL_VERSIONS = list(SUPPORTED_PROTOCOL_VERSIONS)
+        except (ImportError, AttributeError) as exc:
+            logger.debug("Could not patch %s: %s", module_name, exc)
 
     try:
         from telegram_mcp.transport.http import patch_fastmcp_streamable_http
