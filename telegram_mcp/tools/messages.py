@@ -4638,6 +4638,24 @@ def _export_access_error(chat_id, entity, tool_name):
     return None
 
 
+async def _iter_export_chats(cl, chat_ids, chats, stats, *, resume, tool_name):
+    """Yield chats to read, recording access refusals and resume skips in order."""
+    for raw_id in chat_ids:
+        chat_id = _numeric_chat_id(raw_id)
+        entity = await resolve_entity(chat_id, cl)
+        refusal = _export_access_error(chat_id, entity, tool_name)
+        if refusal is not None:
+            chats[str(chat_id)] = refusal
+            continue
+
+        numeric_id = str(get_marked_id(entity))
+        if resume and numeric_id in chats:
+            stats["chats_skipped"] += 1
+            continue
+
+        yield entity, numeric_id
+
+
 def _export_records(batch, numeric_id, include_media_metadata):
     """Turn one page of messages into export records, with media labels."""
     records = []
@@ -4725,21 +4743,9 @@ async def export_unread_messages(
 
         stats = {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0}
 
-        for raw_id in chat_ids:
-            raw_id = _numeric_chat_id(raw_id)
-            entity = await resolve_entity(raw_id, cl)
-            refusal = _export_access_error(raw_id, entity, "export_unread_messages")
-            if refusal is not None:
-                result["chats"][str(raw_id)] = refusal
-                continue
-
-            numeric_id = str(get_marked_id(entity))
-
-            # Resume: skip already-exported chats
-            if resume and numeric_id in result["chats"]:
-                stats["chats_skipped"] += 1
-                continue
-
+        async for entity, numeric_id in _iter_export_chats(
+            cl, chat_ids, result["chats"], stats, resume=resume, tool_name="export_unread_messages"
+        ):
             # Fetch dialog state to get unread_count for this chat
             try:
                 unread_count = 0
@@ -4863,21 +4869,9 @@ async def export_chat_history(
 
         chat_list = chat_id if isinstance(chat_id, list) else [chat_id]
 
-        for raw_id in chat_list:
-            raw_id = _numeric_chat_id(raw_id)
-            entity = await resolve_entity(raw_id, cl)
-            refusal = _export_access_error(raw_id, entity, "export_chat_history")
-            if refusal is not None:
-                result["chats"][str(raw_id)] = refusal
-                continue
-
-            numeric_id = str(get_marked_id(entity))
-
-            # Resume: skip already-exported chats
-            if resume and numeric_id in result["chats"]:
-                stats["chats_skipped"] += 1
-                continue
-
+        async for entity, numeric_id in _iter_export_chats(
+            cl, chat_list, result["chats"], stats, resume=resume, tool_name="export_chat_history"
+        ):
             exported_msgs: list = []
             collected = 0
             offset_id = 0
