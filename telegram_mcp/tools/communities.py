@@ -40,11 +40,11 @@ def _has_chat_photo(photo) -> bool:
     return photo is not None and not isinstance(photo, types.ChatPhotoEmpty)
 
 
-def _community_record(entity) -> dict:
+def _community_record(entity, marked_id: int) -> dict:
     """Build a sanitized summary record for a Community chat object."""
     photo = getattr(entity, "photo", None)
     return {
-        "id": get_marked_id(entity),
+        "id": marked_id,
         "title": sanitize_name(getattr(entity, "title", "")),
         "creator": bool(getattr(entity, "creator", False)),
         "created": (
@@ -167,11 +167,11 @@ async def list_communities(account: Optional[str] = None) -> str:
         items = []
         skipped = 0
         for entity in communities:
-            marked = get_marked_id(entity)
-            if filters_active and not is_chat_allowed(marked, entity):
+            marked_id = get_marked_id(entity)
+            if filters_active and not is_chat_allowed(marked_id, entity):
                 skipped += 1
                 continue
-            items.append(_community_record(entity))
+            items.append(_community_record(entity, marked_id))
 
         return json.dumps(
             {
@@ -251,7 +251,7 @@ async def get_community_chats(
         )
 
         chats, skipped = _collect_community_chats(participant, target)
-        payload = _community_record(target)
+        payload = _community_record(target, marked_community_id)
         payload["chats"] = chats
         payload["privacy_skipped"] = skipped
 
