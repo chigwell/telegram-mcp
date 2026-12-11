@@ -1178,18 +1178,13 @@ async def list_photos(
             "type": get_entity_type(entity),
             "source": resolved_source,
             "count": len(references),
-            "photos": [
-                (
-                    {
-                        **reference.describe(),
-                        "caption": sanitize_user_content(reference.caption, max_length=256),
-                    }
-                    if reference.caption
-                    else reference.describe()
-                )
-                for reference in references
-            ],
+            "photos": [],
         }
+        for reference in references:
+            photo = reference.describe()
+            if "caption" in photo:
+                photo["caption"] = sanitize_user_content(photo["caption"], max_length=256)
+            indexed["photos"].append(photo)
         return json.dumps(indexed, indent=2, default=json_serializer, ensure_ascii=False)
     except Exception as e:
         return log_and_format_error("list_photos", e, chat_id=chat_id, source=source, limit=limit)

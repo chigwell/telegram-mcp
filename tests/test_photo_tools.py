@@ -2,7 +2,7 @@ import io
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp.server.fastmcp import Image
@@ -168,24 +168,40 @@ async def test_list_channel_avatars_uses_service_message_dates_and_skips_removal
 
 
 @pytest.mark.asyncio
-async def test_list_photos_sanitizes_captions(patched_media):
-    async def _list(cl, entity, source, limit):
-        return [_reference(5, caption="hello")]
+@pytest.mark.parametrize("sanitized_caption", ["SANITIZED", ""])
+async def test_list_photos_sanitizes_captions(patched_media, sanitized_caption):
+    list_references = AsyncMock(return_value=[_reference(5, caption="hello"), _reference(4)])
+    patched_media.setattr(media, "list_photo_references", list_references)
+    sanitizer = Mock(return_value=sanitized_caption)
+    patched_media.setattr(media, "sanitize_user_content", sanitizer)
+    patched_media.setattr(runtime, "clients", media.clients)
 
-    patched_media.setattr(media, "list_photo_references", _list)
-    patched_media.setattr(media, "sanitize_user_content", lambda text, max_length: "SANITIZED")
+    _, result = await media.mcp.call_tool(
+        "list_photos", {"chat_id": 7, "source": "messages", "account": "default"}
+    )
 
-    indexed = json.loads(await media.list_photos("chat", source="messages"))
-
-    assert indexed["photos"][0]["caption"] == "SANITIZED"
+    indexed = json.loads(result["result"])
+    assert indexed["photos"] == [
+        {"id": 5, "date": None, "is_current": False, "caption": sanitized_caption},
+        {"id": 4, "date": None, "is_current": False},
+    ]
+    assert list_references.await_count == 1
+    sanitizer.assert_called_once_with("hello", max_length=256)
 
 
 @pytest.mark.asyncio
 async def test_list_photos_rejects_an_unknown_source_without_calling_telegram(patched_media):
-    result = await media.list_photos("chat", source="stories")
+    get_client = Mock()
+    patched_media.setattr(media, "get_client", get_client)
+    patched_media.setattr(runtime, "clients", media.clients)
 
-    assert "Unknown photo source" in result
-    assert "avatars" in result
+    _, result = await media.mcp.call_tool(
+        "list_photos", {"chat_id": 7, "source": "stories", "account": "default"}
+    )
+
+    assert "Unknown photo source" in result["result"]
+    assert "avatars" in result["result"]
+    get_client.assert_not_called()
 
 
 @pytest.mark.asyncio
