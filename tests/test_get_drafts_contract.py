@@ -34,12 +34,15 @@ async def test_get_drafts_returns_complete_records_in_order(drafts_client):
     drafts_client.return_value = SimpleNamespace(
         updates=[
             SimpleNamespace(peer=types.PeerUser(42), draft=first),
+            types.UpdateUserStatus(user_id=42, status=types.UserStatusEmpty()),
             SimpleNamespace(peer=types.PeerChannel(77), draft=second),
             SimpleNamespace(peer=types.PeerUser(99), draft=None),
         ]
     )
 
-    result = json.loads(await messages.get_drafts(account="test"))
+    content, response = await messages.mcp.call_tool("get_drafts", {"account": "test"})
+    assert content[0].text == response["result"]
+    result = json.loads(response["result"])
 
     assert result == {
         "drafts": [

@@ -4534,39 +4534,37 @@ async def get_drafts(account: Optional[str] = None) -> str:
             }
         has_blocked_usernames = any(isinstance(x, str) for x in get_blocked_chat_ids())
 
-        # GetAllDraftsRequest returns Updates object with updates array
-        if hasattr(result, "updates"):
-            for update in result.updates:
-                if hasattr(update, "draft") and update.draft:
-                    draft = update.draft
-                    peer_id = None
+        for update in getattr(result, "updates", ()):
+            draft = getattr(update, "draft", None)
+            if not draft:
+                continue
 
-                    # Extract peer ID based on type
-                    if hasattr(update, "peer"):
-                        peer = update.peer
-                        if hasattr(peer, "user_id"):
-                            peer_id = peer.user_id
-                        elif hasattr(peer, "chat_id"):
-                            peer_id = -peer.chat_id
-                        elif hasattr(peer, "channel_id"):
-                            peer_id = -1000000000000 - peer.channel_id
+            peer = getattr(update, "peer", None)
+            if hasattr(peer, "user_id"):
+                peer_id = peer.user_id
+            elif hasattr(peer, "chat_id"):
+                peer_id = -peer.chat_id
+            elif hasattr(peer, "channel_id"):
+                peer_id = -1000000000000 - peer.channel_id
+            else:
+                peer_id = None
 
-                    if policy_enabled and peer_id is not None:
-                        chat = entities_by_id.get(peer_id)
-                        if chat is None and has_blocked_usernames:
-                            try:
-                                chat = await resolve_entity(peer_id, cl)
-                            except Exception:
-                                pass
-                        if not is_chat_allowed(peer_id, chat):
-                            continue
-                        allowed_topics = get_allowed_topics(peer_id, chat)
-                        # A forum draft names its topic in top_msg_id; General has none.
-                        draft_topic = getattr(update, "top_msg_id", None) or GENERAL_TOPIC_ID
-                        if allowed_topics is not None and draft_topic not in allowed_topics:
-                            continue
+            if policy_enabled and peer_id is not None:
+                chat = entities_by_id.get(peer_id)
+                if chat is None and has_blocked_usernames:
+                    try:
+                        chat = await resolve_entity(peer_id, cl)
+                    except Exception:
+                        pass
+                if not is_chat_allowed(peer_id, chat):
+                    continue
+                allowed_topics = get_allowed_topics(peer_id, chat)
+                # A forum draft names its topic in top_msg_id; General has none.
+                draft_topic = getattr(update, "top_msg_id", None) or GENERAL_TOPIC_ID
+                if allowed_topics is not None and draft_topic not in allowed_topics:
+                    continue
 
-                    drafts_info.append(_draft_record(draft, peer_id))
+            drafts_info.append(_draft_record(draft, peer_id))
 
         if not drafts_info:
             return "No drafts found."
