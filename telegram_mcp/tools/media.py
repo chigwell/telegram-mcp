@@ -25,6 +25,7 @@ from telegram_mcp.runtime import *
 from telegram_mcp.contact_sheet import ContactSheetUnavailable, build_contact_sheet
 from telegram_mcp.photo_source import (
     AVATAR_SOURCE,
+    PHOTO_SOURCES,
     UnknownPhotoSource,
     download_photo_bytes,
     find_photo_reference,
@@ -40,6 +41,9 @@ from telegram_mcp.tools.messages import (
 
 PHOTO_IDENTIFIER_SEARCH_DEPTH = 100
 PHOTO_SHEET_MAXIMUM_TILES = 12
+_UNKNOWN_PHOTO_SOURCE_MESSAGE = (
+    f"Unknown photo source. Expected one of: {', '.join(PHOTO_SOURCES)}."
+)
 
 
 def _known_media_size(message) -> Optional[int]:
@@ -1162,7 +1166,7 @@ async def list_photos(
     try:
         resolved_source = validate_source(source)
     except UnknownPhotoSource:
-        return "Unknown photo source. Expected one of: avatars, messages."
+        return _UNKNOWN_PHOTO_SOURCE_MESSAGE
 
     try:
         cl = get_client(account)
@@ -1290,7 +1294,7 @@ async def get_photo_sheet(
     try:
         resolved_source = validate_source(source)
     except UnknownPhotoSource:
-        return "Unknown photo source. Expected one of: avatars, messages."
+        return _UNKNOWN_PHOTO_SOURCE_MESSAGE
 
     try:
         cl = get_client(account)
