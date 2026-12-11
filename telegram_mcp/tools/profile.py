@@ -137,6 +137,13 @@ async def delete_profile_photo(
         return log_and_format_error("delete_profile_photo", e, photo_id=photo_id)
 
 
+_PRIVACY_KEY_TYPES = {
+    "status": types.InputPrivacyKeyStatusTimestamp,
+    "phone": types.InputPrivacyKeyPhoneNumber,
+    "profile_photo": types.InputPrivacyKeyProfilePhoto,
+}
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Privacy Settings", openWorldHint=True, readOnlyHint=True
@@ -150,12 +157,10 @@ async def get_privacy_settings(account: Optional[str] = None) -> str:
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        # Import needed types directly
-        from telethon.tl.types import InputPrivacyKeyStatusTimestamp
 
         try:
             settings = await cl(
-                functions.account.GetPrivacyRequest(key=InputPrivacyKeyStatusTimestamp())
+                functions.account.GetPrivacyRequest(key=_PRIVACY_KEY_TYPES["status"]())
             )
             return str(settings)
         except TypeError as e:
@@ -263,22 +268,17 @@ async def set_privacy_settings(
     """
     try:
         cl = get_client(account)
-        key_mapping = {
-            "status": types.InputPrivacyKeyStatusTimestamp,
-            "phone": types.InputPrivacyKeyPhoneNumber,
-            "profile_photo": types.InputPrivacyKeyProfilePhoto,
-        }
-        if key not in key_mapping:
+        if key not in _PRIVACY_KEY_TYPES:
             return (
                 f"Error: Unsupported privacy key '{key}'. "
-                f"Supported keys: {', '.join(key_mapping.keys())}"
+                f"Supported keys: {', '.join(_PRIVACY_KEY_TYPES)}"
             )
         if not allow_users and not disallow_users:
             return (
                 "Error: Pass allow_users and/or disallow_users. This tool only adds "
                 "exceptions; the main choice is changed in the Telegram app."
             )
-        privacy_key = key_mapping[key]()
+        privacy_key = _PRIVACY_KEY_TYPES[key]()
 
         allow = await _resolve_privacy_users(allow_users, cl)
         disallow = await _resolve_privacy_users(disallow_users, cl)
