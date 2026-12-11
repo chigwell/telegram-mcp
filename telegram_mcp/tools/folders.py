@@ -11,12 +11,15 @@ class _FolderValidationError(ValidationError):
     """Validation messages authored here contain no caller or provider payload."""
 
 
-_FOLDER_RULE_FLAGS = (
+_FOLDER_INCLUSION_FLAGS = (
     "contacts",
     "non_contacts",
     "groups",
     "broadcasts",
     "bots",
+)
+_FOLDER_RULE_FLAGS = (
+    *_FOLDER_INCLUSION_FLAGS,
     "exclude_muted",
     "exclude_read",
     "exclude_archived",
@@ -317,10 +320,7 @@ async def _folder_membership_error(folder, self_id, cl) -> Optional[str]:
     if not (
         folder.include_peers
         or folder.pinned_peers
-        or any(
-            getattr(folder, name)
-            for name in ("contacts", "non_contacts", "groups", "broadcasts", "bots")
-        )
+        or any(getattr(folder, name) for name in _FOLDER_INCLUSION_FLAGS)
     ):
         return "Error: folder needs at least one included peer or inclusion rule."
 
