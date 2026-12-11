@@ -662,6 +662,30 @@ async def test_every_ffmpeg_call_limits_its_input(monkeypatch):
     await video_tools.extract_audio("v.mp4", 1.23456, 4.56789, 60)
     limits = list(video_tools.INPUT_LIMITS)
     assert len(seen) == 5
+    assert seen[0] == [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height,duration",
+        "-of",
+        "json",
+        *limits,
+        "v.mp4",
+    ]
+    assert seen[1] == [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=pts_time,duration_time",
+        "-of",
+        "csv=p=0",
+        *limits,
+        "v.mp4",
+    ]
     for args in (seen[2], seen[4]):
         start = args.index("-ss")
         assert args[start : start + 4] == ["-ss", "1.235", "-t", "3.333"]
@@ -671,12 +695,9 @@ async def test_every_ffmpeg_call_limits_its_input(monkeypatch):
         "1.000",
         *limits,
     ]
-    for args in seen:
+    for args in seen[2:]:
         before = args[: args.index("v.mp4")]
-        if args[0] == "ffmpeg":
-            assert before[-1] == "-i"
-            before = before[:-1]
-        assert before[-len(limits) :] == limits, args
+        assert before[-(len(limits) + 1) :] == [*limits, "-i"], args
 
 
 HLS_PLAYLIST = "#EXTM3U\n#EXT-X-TARGETDURATION:12\n#EXTINF:12,\nother.mp4\n#EXT-X-ENDLIST\n"

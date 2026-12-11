@@ -154,20 +154,30 @@ def parse_probe(payload: dict) -> VideoInfo:
     )
 
 
+def _ffprobe_args(
+    ffprobe: str,
+    path: str,
+    *,
+    entries: str,
+    output_format: str,
+    stream: Optional[str] = None,
+) -> List[str]:
+    """Build a probe command with the input limits before the file path."""
+    args = [ffprobe, "-v", "error"]
+    if stream is not None:
+        args.extend(["-select_streams", stream])
+    return [*args, "-show_entries", entries, "-of", output_format, *INPUT_LIMITS, path]
+
+
 async def probe(path: str, timeout: float = STEP_TIMEOUT_SECONDS) -> VideoInfo:
     _, ffprobe = binaries()
     code, out, err = await _run(
-        [
+        _ffprobe_args(
             ffprobe,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:stream=codec_type,width,height,duration",
-            "-of",
-            "json",
-            *INPUT_LIMITS,
             path,
-        ],
+            entries="format=duration:stream=codec_type,width,height,duration",
+            output_format="json",
+        ),
         timeout,
     )
     if code != 0:
@@ -187,19 +197,13 @@ async def _probe_packet_duration(ffprobe: str, path: str, timeout: float) -> Opt
     """
     try:
         code, out, _ = await _run(
-            [
+            _ffprobe_args(
                 ffprobe,
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "packet=pts_time,duration_time",
-                "-of",
-                "csv=p=0",
-                *INPUT_LIMITS,
                 path,
-            ],
+                entries="packet=pts_time,duration_time",
+                output_format="csv=p=0",
+                stream="v:0",
+            ),
             min(timeout * 0.5, PACKET_SCAN_SECONDS),
             max_stdout=16 * 1048576,
         )
