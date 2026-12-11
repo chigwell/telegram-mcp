@@ -194,9 +194,8 @@ def _wanted_graphs(available: List[str], graphs: Optional[List[str]]) -> List[st
     return list(dict.fromkeys(graphs))
 
 
-def _summary(stats: Any, entity: Any) -> Dict[str, Any]:
+def _summary(stats: Any, entity: Any, *, is_channel: bool) -> Dict[str, Any]:
     """Type, period, current/previous values and, for channels, notifications."""
-    is_channel = isinstance(stats, stats_types.BroadcastStats)
     period = stats.period
     result: Dict[str, Any] = {
         "chat_id": get_marked_id(entity),
@@ -392,8 +391,8 @@ async def get_channel_stats(
             )
             wanted = _wanted_graphs(available, graphs)
 
-            result = _summary(stats, entity)
-            is_channel = result["type"] == "channel"
+            is_channel = isinstance(stats, stats_types.BroadcastStats)
+            result = _summary(stats, entity, is_channel=is_channel)
 
             result["graphs"] = await _load_graphs(conn, stats, wanted, "get_channel_stats")
             result["available_graphs"] = available
