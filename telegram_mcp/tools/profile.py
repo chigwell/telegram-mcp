@@ -367,6 +367,22 @@ def _business_profile(full_user) -> dict:
     return profile
 
 
+async def _resolve_personal_channel(cl, full_user) -> Optional[str]:
+    """Return the public link, or the channel ID when the link is unavailable."""
+    channel_id = getattr(full_user, "personal_channel_id", None)
+    if not channel_id:
+        return None
+
+    try:
+        channel = await cl.get_entity(channel_id)
+        username = getattr(channel, "username", None)
+        if username:
+            return f"https://t.me/{username}"
+    except Exception:
+        pass
+    return str(channel_id)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Get Full User", openWorldHint=True, readOnlyHint=True)
 )
@@ -395,18 +411,7 @@ async def get_full_user(username: Union[int, str], account: Optional[str] = None
         user = full.users[0] if full.users else None
         full_user = full.full_user
 
-        personal_channel_id = getattr(full_user, "personal_channel_id", None)
-        personal_channel = None
-        if personal_channel_id:
-            try:
-                ch = await cl.get_entity(personal_channel_id)
-                ch_username = getattr(ch, "username", None)
-                personal_channel = (
-                    f"https://t.me/{ch_username}" if ch_username else str(personal_channel_id)
-                )
-            except Exception:
-                personal_channel = str(personal_channel_id)
-
+        personal_channel = await _resolve_personal_channel(cl, full_user)
         birthday_str = _birthday_string(full_user)
 
         result = {
