@@ -57,18 +57,35 @@ def secret_key(secret):
         raise EventError("Expected a whsec_ secret encoding 24–64 bytes.") from None
 
 
+def allow_private_webhooks():
+    """Opt-in for trusted private networks (homelab deployments).
+
+    ``TELEGRAM_ALLOW_PRIVATE_WEBHOOKS=1`` lets webhook callbacks target LAN
+    hosts (plain http or https on any port). Off by default: the public-address
+    checks stay in force unless the operator explicitly opts out.
+    """
+    return os.getenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def callback_url(url):
     try:
         if not isinstance(url, str) or len(url) > 4096:
             raise ValueError
         target = urlsplit(url)
+        private_ok = allow_private_webhooks()
+        scheme_ok = target.scheme in ("https", "http") if private_ok else target.scheme == "https"
         if (
-            target.scheme != "https"
+            not scheme_ok
             or not target.hostname
             or target.username is not None
             or target.password is not None
             or target.fragment
-            or target.port not in (None, 443)
+            or (not private_ok and target.port not in (None, 443))
             or any(ord(c) <= 32 or ord(c) == 127 for c in url)
         ):
             raise ValueError
@@ -82,18 +99,23 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
     with anyio.fail_after(15):
         target = callback_url(url)
         host = target.hostname.encode("idna").decode("ascii")
+        port = target.port or (443 if target.scheme == "https" else 80)
         addresses = await asyncio.get_running_loop().getaddrinfo(
-            host, 443, type=socket.SOCK_STREAM
+            host, port, type=socket.SOCK_STREAM
         )
         if not addresses:
             raise OSError("Callback has no addresses")
-        for _, _, _, _, address in addresses:
-            ip = ipaddress.ip_address(address[0])
-            if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
-                raise EventError("Callback address is not public.", -32027, "connection_refused")
+        if not allow_private_webhooks():
+            for _, _, _, _, address in addresses:
+                ip = ipaddress.ip_address(address[0])
+                if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
+                    raise EventError("Callback address is not public.", -32027, "connection_refused")
         ip = addresses[0][4][0]
         authority = "[" + ip + "]" if ":" in ip else ip
-        pinned_url = "https://" + authority + (target.path or "/")
+        default_port = 443 if target.scheme == "https" else 80
+        if port != default_port:
+            authority += f":{port}"
+        pinned_url = target.scheme + "://" + authority + (target.path or "/")
         if target.query:
             pinned_url += "?" + target.query
         stamp = str(int(time.time()))
