@@ -4,6 +4,7 @@ import base64
 import math
 
 from telegram_mcp.runtime import *
+from telegram_mcp.runtime import _floodgate_rate_limited_message
 from telegram_mcp import transcription
 from sanitize import MESSAGE_BODY_MAX_LENGTH
 from telegram_mcp.keyboards import CALLBACK_KINDS, keyboard_of
@@ -4284,6 +4285,10 @@ async def remove_reaction(
         return log_and_format_error("remove_reaction", e, chat_id=chat_id, message_id=message_id)
 
 
+# messages.getMessageReactionsList accepts at most 100 entries per request.
+_REACTION_PAGE_LIMIT = 100
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Message Reactions", openWorldHint=True, readOnlyHint=True, idempotentHint=True
@@ -4304,7 +4309,11 @@ async def get_message_reactions(
     Args:
         chat_id: The chat ID or username
         message_id: The message ID to get reactions from
-        limit: Maximum number of users to return per reaction (default: 50)
+        limit: Maximum number of reaction entries to return (default: 50). Telegram
+            serves at most 100 per request, so a larger limit is read page by page.
+
+    "count" is the message's total reaction count, which can exceed the entries
+    returned when limit is smaller.
     """
     try:
         cl = get_client(account)
@@ -4322,39 +4331,62 @@ async def get_message_reactions(
                 ensure_ascii=False,
             )
 
-        result = await cl(
-            functions.messages.GetMessageReactionsListRequest(
-                peer=peer,
-                id=message_id,
-                limit=limit,
-            )
-        )
-
         reactions_data = []
-        for reaction in result.reactions:
-            user_id = reaction.peer_id.user_id if hasattr(reaction.peer_id, "user_id") else None
-            emoji = None
-            if isinstance(reaction.reaction, ReactionEmoji):
-                emoji = sanitize_user_content(
-                    reaction.reaction.emoticon, max_length=64, preserve_emoji=True
+        total = None
+        offset = None
+        # The wrapper already charged the logical call to the history bucket;
+        # every extra page is a second RPC and must take its own slot.
+        budget_label = (
+            canonical_account_label(account)
+            if account is not None
+            else (next(iter(clients)) if clients else None)
+        )
+        while True:
+            if offset is not None:
+                wait = try_floodgate_budget_admission(budget_label, "history")
+                if wait:
+                    return _floodgate_rate_limited_message("get_message_reactions", wait)
+            page = await cl(
+                functions.messages.GetMessageReactionsListRequest(
+                    peer=peer,
+                    id=message_id,
+                    limit=min(limit - len(reactions_data), _REACTION_PAGE_LIMIT),
+                    offset=offset,
                 )
-            elif isinstance(reaction.reaction, ReactionCustomEmoji):
-                emoji = f"custom:{reaction.reaction.document_id}"
-
-            reactions_data.append(
-                {
-                    "user_id": user_id,
-                    "emoji": emoji,
-                    "date": reaction.date.isoformat() if reaction.date else None,
-                }
             )
+            if getattr(page, "count", None) is not None:
+                total = page.count
+            for reaction in page.reactions:
+                user_id = (
+                    reaction.peer_id.user_id if hasattr(reaction.peer_id, "user_id") else None
+                )
+                emoji = None
+                if isinstance(reaction.reaction, ReactionEmoji):
+                    emoji = sanitize_user_content(
+                        reaction.reaction.emoticon, max_length=64, preserve_emoji=True
+                    )
+                elif isinstance(reaction.reaction, ReactionCustomEmoji):
+                    emoji = f"custom:{reaction.reaction.document_id}"
+
+                reactions_data.append(
+                    {
+                        "user_id": user_id,
+                        "emoji": emoji,
+                        "date": reaction.date.isoformat() if reaction.date else None,
+                    }
+                )
+            offset = getattr(page, "next_offset", None)
+            if not offset or len(reactions_data) >= limit or not page.reactions:
+                break
+        if total is None:
+            total = len(reactions_data)
 
         return json.dumps(
             {
                 "message_id": message_id,
                 "chat_id": str(chat_id),
                 "reactions": reactions_data,
-                "count": len(reactions_data),
+                "count": total,
             },
             indent=2,
             default=json_serializer,
