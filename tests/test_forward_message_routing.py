@@ -1,7 +1,7 @@
 """Offline forwarding contracts using Telethon's generated request types."""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from telethon import errors
@@ -417,3 +417,267 @@ async def test_batch_api_rejection_never_changes_sender_or_attribution(client, e
     assert client.requests[0].send_as is client.peers["sender"]
     assert client.requests[0].drop_author is True
     assert client.legacy == []
+
+
+# --- drop_media_captions and schedule_date ------------------------------------------
+
+FUTURE = "2099-05-01T14:30:00Z"
+FUTURE_DT = datetime(2099, 5, 1, 14, 30, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_forward_drops_media_captions_natively(client):
+    result = await messages.forward_message(
+        "source", [10, 12], "destination", drop_author=True, drop_media_captions=True
+    )
+    assert "2 messages forwarded from source to destination." in result
+    assert client.legacy == []
+    request = client.requests[0]
+    assert isinstance(request, functions.messages.ForwardMessagesRequest)
+    assert request.drop_media_captions is True
+    assert request.drop_author is True
+    assert request.schedule_date is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", [FUTURE, int(FUTURE_DT.timestamp()), "2099-05-01T14:30:00"])
+async def test_forward_schedules_natively(client, when):
+    result = await messages.forward_message("source", 10, "destination", schedule_date=when)
+    assert result == (
+        "Message 10 scheduled to be forwarded from source to destination at "
+        "2099-05-01T14:30:00+00:00. Destination message IDs: not returned by Telegram."
+    )
+    assert client.legacy == []
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert isinstance(request, functions.messages.ForwardMessagesRequest)
+    assert request.schedule_date == FUTURE_DT
+    assert not request.drop_author
+    assert not request.drop_media_captions
+
+
+@pytest.mark.asyncio
+async def test_forward_combines_schedule_with_hidden_author_and_captions(client):
+    def updates(request):
+        return [types.UpdateMessageID(id=900, random_id=request.random_id[0])]
+
+    client.build_updates = updates
+    result = await messages.forward_message(
+        "source",
+        10,
+        "destination",
+        drop_author=True,
+        drop_media_captions=True,
+        silent=True,
+        schedule_date=FUTURE,
+    )
+    assert result.endswith("at 2099-05-01T14:30:00+00:00. Destination message IDs: [900].")
+    request = client.requests[0]
+    assert request.schedule_date == FUTURE_DT
+    assert request.drop_author is True
+    assert request.drop_media_captions is True
+    assert request.silent is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "when,error",
+    [("2000-01-01T00:00:00Z", "must be in the future"), ("tomorrow", "could not be parsed")],
+)
+async def test_invalid_schedule_fails_before_any_send(client, when, error):
+    result = await messages.forward_message("source", [10], "destination", schedule_date=when)
+    assert error in result
+    assert client.requests == client.legacy == client.resolve_calls == []
+
+    result = await messages.forward_messages("source", [10], "destination", schedule_date=when)
+    assert error in result
+    assert client.requests == client.legacy == client.resolve_calls == []
+
+
+@pytest.mark.asyncio
+async def test_batch_forward_schedules_and_drops_captions_natively(client):
+    result = await messages.forward_messages(
+        "source",
+        [10, 12],
+        "destination",
+        drop_author=True,
+        drop_media_captions=True,
+        schedule_date=FUTURE,
+    )
+    assert result == (
+        "Telegram acknowledged scheduled forward requests for 2 IDs from source to "
+        "destination at 2099-05-01T14:30:00+00:00. "
+        "Destination message IDs: not returned by Telegram."
+    )
+    assert client.legacy == []
+    request = client.requests[0]
+    assert isinstance(request, functions.messages.ForwardMessagesRequest)
+    assert request.id == [10, 12]
+    assert request.drop_media_captions is True
+    assert request.schedule_date == FUTURE_DT
+
+
+@pytest.mark.asyncio
+async def test_batch_forward_reports_scheduled_ids(client):
+    def updates(request):
+        first, second = request.random_id
+        return [
+            types.UpdateMessageID(id=801, random_id=second),
+            types.UpdateMessageID(id=800, random_id=first),
+        ]
+
+    client.build_updates = updates
+    result = await messages.forward_messages(
+        "source", [10, 12], "destination", schedule_date=FUTURE
+    )
+    assert result == (
+        "2 messages scheduled to be forwarded from source to destination at "
+        "2099-05-01T14:30:00+00:00. Destination message IDs: [800, 801]."
+    )
+
+
+@pytest.mark.asyncio
+async def test_schemas_expose_optional_captions_and_schedule():
+    tools = {tool.name: tool for tool in await runtime.mcp.list_tools()}
+    for name in ["forward_message", "forward_messages"]:
+        schema = tools[name].inputSchema
+        assert schema["properties"]["drop_media_captions"]["default"] is False
+        assert schema["properties"]["schedule_date"]["default"] is None
+        assert {"type": "null"} in schema["properties"]["schedule_date"]["anyOf"]
+        assert "schedule_date" not in schema["required"]
+
+
+def _clock(monkeypatch, *times):
+    """Make messages._utcnow return times in order, then keep the last one."""
+    queue = list(times)
+    monkeypatch.setattr(messages, "_utcnow", lambda: queue.pop(0) if len(queue) > 1 else queue[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["forward_message", "forward_messages"])
+async def test_captions_without_author_are_rejected_before_any_send(client, tool):
+    result = await getattr(messages, tool)("source", [10], "destination", drop_media_captions=True)
+    assert result == "Error: drop_media_captions requires drop_author=True."
+    assert client.requests == client.legacy == client.resolve_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["forward_message", "forward_messages"])
+@pytest.mark.parametrize("lead", [0.5, 5, 9.9])
+async def test_near_deadline_schedule_is_rejected_before_any_send(client, monkeypatch, tool, lead):
+    _clock(monkeypatch, FUTURE_DT - timedelta(seconds=lead))
+    result = await getattr(messages, tool)("source", [10], "destination", schedule_date=FUTURE)
+    assert "at least 10 seconds in the future" in result
+    assert "sends sooner dates immediately" in result
+    assert client.requests == client.legacy == client.resolve_calls == []
+
+
+@pytest.mark.asyncio
+async def test_ten_seconds_ahead_is_still_scheduled(client, monkeypatch):
+    _clock(monkeypatch, FUTURE_DT - timedelta(seconds=10))
+    result = await messages.forward_message("source", 10, "destination", schedule_date=FUTURE)
+    assert result.startswith("Message 10 scheduled to be forwarded")
+    assert client.requests[0].schedule_date == FUTURE_DT
+
+
+@pytest.mark.asyncio
+async def test_lead_is_checked_again_just_before_the_request(client, monkeypatch):
+    # Fine when the call starts, too close once the peers are resolved.
+    _clock(monkeypatch, FUTURE_DT - timedelta(minutes=5), FUTURE_DT - timedelta(seconds=3))
+    result = await messages.forward_message("source", 10, "destination", schedule_date=FUTURE)
+    assert "at least 10 seconds in the future" in result
+    assert result.endswith("Nothing was forwarded.")
+    assert client.requests == client.legacy == []
+
+
+@pytest.mark.asyncio
+async def test_later_batch_too_close_to_the_schedule_is_not_sent(client, monkeypatch):
+    ids = list(range(1, 151))
+    client.album = [types.Message(id=i, peer_id=types.PeerChannel(11)) for i in ids]
+    # Entry check, first batch, then the second batch finds the date too close.
+    _clock(
+        monkeypatch,
+        FUTURE_DT - timedelta(minutes=5),
+        FUTURE_DT - timedelta(minutes=5),
+        FUTURE_DT - timedelta(seconds=4),
+    )
+    result = await messages.forward_messages("source", ids, "destination", schedule_date=FUTURE)
+    assert len(client.requests) == 1
+    assert client.requests[0].id == ids[:100]
+    assert client.requests[0].schedule_date == FUTURE_DT
+    assert result.startswith(
+        "Telegram acknowledged scheduled forward requests for 100 IDs from source to "
+        "destination at 2099-05-01T14:30:00+00:00."
+    )
+    assert f"Source message IDs not forwarded: {ids[100:]}" in result
+    assert "less than 10 seconds away" in result
+
+
+@pytest.mark.asyncio
+async def test_first_batch_too_close_forwards_nothing(client, monkeypatch):
+    ids = list(range(1, 151))
+    client.album = [types.Message(id=i, peer_id=types.PeerChannel(11)) for i in ids]
+    _clock(monkeypatch, FUTURE_DT - timedelta(minutes=5), FUTURE_DT - timedelta(seconds=4))
+    result = await messages.forward_messages("source", ids, "destination", schedule_date=FUTURE)
+    assert client.requests == []
+    assert "at least 10 seconds in the future" in result
+    assert result.endswith("Nothing was forwarded.")
+
+
+def _sent_now_updates(*sent_ids):
+    """Updates echoing each random_id; the given positions come back as normal messages."""
+
+    def updates(request):
+        result = []
+        for position, random_id in enumerate(request.random_id):
+            message_id = 900 + position
+            result.append(types.UpdateMessageID(id=message_id, random_id=random_id))
+            message = types.Message(id=message_id, peer_id=types.PeerUser(22), message="")
+            if position in sent_ids:
+                result.append(types.UpdateNewMessage(message=message, pts=1, pts_count=1))
+            else:
+                result.append(types.UpdateNewScheduledMessage(message=message))
+        return result
+
+    return updates
+
+
+@pytest.mark.asyncio
+async def test_forward_reports_an_immediate_send_as_not_scheduled(client):
+    client.build_updates = _sent_now_updates(0)
+    result = await messages.forward_message("source", 10, "destination", schedule_date=FUTURE)
+    assert result == (
+        "Message 10 forwarded from source to destination. Destination message IDs: [900]. "
+        "Telegram sent destination message IDs [900] immediately instead of scheduling them."
+    )
+
+
+@pytest.mark.asyncio
+async def test_scheduled_updates_are_not_reported_as_immediate(client):
+    client.build_updates = _sent_now_updates()
+    result = await messages.forward_message(
+        "source", [10, 12], "destination", schedule_date=FUTURE
+    )
+    assert result == (
+        "2 messages scheduled to be forwarded from source to destination at "
+        "2099-05-01T14:30:00+00:00. Destination message IDs: [900, 901]."
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_reports_which_messages_were_sent_immediately(client):
+    client.build_updates = _sent_now_updates(1)
+    result = await messages.forward_messages(
+        "source", [10, 12], "destination", schedule_date=FUTURE
+    )
+    assert result.endswith(
+        "Destination message IDs: [900, 901]. "
+        "Telegram sent destination message IDs [901] immediately instead of scheduling them."
+    )
+
+
+@pytest.mark.asyncio
+async def test_immediate_forward_ignores_normal_message_updates(client):
+    client.build_updates = _sent_now_updates(0)
+    result = await messages.forward_message("source", 10, "destination", silent=True)
+    assert "immediately" not in result
