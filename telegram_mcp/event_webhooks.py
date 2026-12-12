@@ -98,7 +98,16 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
     """Resolve once, connect to a public IP, and verify TLS against the original host."""
     with anyio.fail_after(15):
         target = callback_url(url)
-        host = target.hostname.encode("idna").decode("ascii")
+        host = target.hostname
+        if ":" in host:
+            # IPv6 literal: urlsplit strips the brackets, but the Host header
+            # (and the authority) need them back. SNI gets the bare address.
+            host_header = f"[{host}]"
+            sni_host = host
+        else:
+            host = host.encode("idna").decode("ascii")
+            host_header = host
+            sni_host = host
         port = target.port or (443 if target.scheme == "https" else 80)
         addresses = await asyncio.get_running_loop().getaddrinfo(
             host, port, type=socket.SOCK_STREAM
@@ -117,6 +126,7 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
         default_port = 443 if target.scheme == "https" else 80
         if port != default_port:
             authority += f":{port}"
+            host_header += f":{port}"
         pinned_url = target.scheme + "://" + authority + (target.path or "/")
         if target.query:
             pinned_url += "?" + target.query
@@ -133,7 +143,7 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
                 pinned_url,
                 content=body,
                 headers={
-                    "Host": host,
+                    "Host": host_header,
                     "Content-Type": "application/json",
                     "Accept-Encoding": "identity",
                     "webhook-id": event_id,
@@ -142,7 +152,7 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
                     "X-MCP-Subscription-Id": subscription_id,
                 },
                 extensions={
-                    "sni_hostname": host,
+                    "sni_hostname": sni_host,
                     "timeout": {"connect": 10, "read": 10, "write": 10, "pool": 10},
                 },
             )
