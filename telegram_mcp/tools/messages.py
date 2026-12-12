@@ -3052,6 +3052,34 @@ def _read_status_result(status, chat_id, message_ids, before, after):
     )
 
 
+_MAX_READ_MESSAGE_ID = 2**31 - 1
+
+
+async def _verify_unread_history(client, peer, before, pending, boundary):
+    """Verify the unread snapshot against approved IDs up to the boundary."""
+    # Telethon excludes max_id from history, but includes it when acknowledging reads.
+    upper_limit = before.top_message + 1 if before.top_message < _MAX_READ_MESSAGE_ID else 0
+    unread_seen = 0
+    seen = set()
+    async for message in client.iter_messages(
+        peer, min_id=before.read_inbox_max_id, max_id=upper_limit
+    ):
+        if message.out:
+            continue
+        unread_seen += 1
+        if message.id > boundary:
+            continue
+        if message.id not in pending:
+            raise ToolError(
+                f"Unread message {message.id} would also be marked read. No status changed."
+            )
+        seen.add(message.id)
+    if seen != pending or unread_seen != before.unread_count:
+        raise ToolError(
+            "Could not match the supplied IDs to the unread history. No status changed."
+        )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Mark Processed Messages As Read",
@@ -3077,11 +3105,10 @@ async def mark_messages_read(
     unread marks are preserved. Use dry_run to check the range without writing.
     Forum chats use topic-specific read status and are unsupported by this tool.
     """
-    max_message_id = 2**31 - 1
     approved = set(message_ids)
     if not approved or len(approved) != len(message_ids):
         raise ToolError("Provide at least one message ID with no duplicates.")
-    if any(not 0 < mid <= max_message_id for mid in approved):
+    if any(not 0 < mid <= _MAX_READ_MESSAGE_ID for mid in approved):
         raise ToolError("Message IDs must be positive Telegram message IDs.")
     boundary = max(approved)
     write_requested = False
@@ -3106,28 +3133,7 @@ async def mark_messages_read(
         if before.unread_count < len(pending):
             raise ToolError("Some supplied IDs are not unread incoming messages.")
 
-        # Freeze the history at the dialog snapshot, and verify its unread count.
-        # Telethon excludes max_id from history, but includes it when acknowledging reads.
-        upper_limit = before.top_message + 1 if before.top_message < max_message_id else 0
-        unread_seen = 0
-        seen = set()
-        async for message in client.iter_messages(
-            peer, min_id=before.read_inbox_max_id, max_id=upper_limit
-        ):
-            if message.out:
-                continue
-            unread_seen += 1
-            if message.id > boundary:
-                continue
-            if message.id not in pending:
-                raise ToolError(
-                    f"Unread message {message.id} would also be marked read. No status changed."
-                )
-            seen.add(message.id)
-        if seen != pending or unread_seen != before.unread_count:
-            raise ToolError(
-                "Could not match the supplied IDs to the unread history. No status changed."
-            )
+        await _verify_unread_history(client, peer, before, pending, boundary)
         if dry_run:
             return _read_status_result("ready", chat_id, approved, before, before)
 

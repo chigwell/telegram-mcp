@@ -219,3 +219,16 @@ async def test_legacy_method_still_marks_the_whole_chat(client):
 
     assert client.unread_count == 0
     assert [request.max_id for request in client.read_requests] == [0]
+
+
+@pytest.mark.asyncio
+async def test_accepts_maximum_telegram_message_id(client):
+    max_id = 2**31 - 1
+    client.cursor = max_id - 1
+    client.history = {max_id: False}
+
+    result = await mark(client, max_id)
+
+    assert result["status"] == "marked_read"
+    assert result["read_through"] == max_id
+    assert [request.max_id for request in client.read_requests] == [max_id]
