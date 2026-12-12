@@ -17,5 +17,6 @@ See the [transport configuration](https://github.com/chigwell/telegram-mcp#trans
 | `TELEGRAM_EXPOSED_TOOLS` | The set of tools available to the MCP client. Use `read-only` for a read-only tool set or specify an explicit allowlist. |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | Which chats tools may read or modify. |
 | `TELEGRAM_ALLOWED_ROOTS` | Which directories file tools may access. |
+| `TELEGRAM_ALLOW_PRIVATE_WEBHOOKS` | Set to `1` to let MCP Events webhook callbacks target LAN/private hosts (plain `http` or `https` on any port). Off by default: callbacks must be public HTTPS on port 443. Only enable on trusted networks. |
 
 The [tool reference](reference/index.md) lists the tools registered by the server. Your client sees the subset permitted by the server configuration.

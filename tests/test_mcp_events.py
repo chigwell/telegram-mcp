@@ -348,6 +348,102 @@ async def test_non_public_destinations_are_blocked(monkeypatch, ip):
         await hooks.post_webhook("https://example.com/", "sub", "evt", b"{}", [SECRET])
 
 
+def test_private_callback_requires_opt_in(monkeypatch):
+    with pytest.raises(hooks.EventError):
+        hooks.callback_url("http://mymessages.home.arpa/v1/webhook/telegram")
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "1")
+    target = hooks.callback_url("http://mymessages.home.arpa/v1/webhook/telegram")
+    assert target.scheme == "http"
+    assert target.hostname == "mymessages.home.arpa"
+
+
+@pytest.mark.asyncio
+async def test_private_webhook_delivery_when_allowed(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "true")
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop,
+        "getaddrinfo",
+        AsyncMock(
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.15.18", 80))]
+        ),
+    )
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        assert request.url.host == "192.168.15.18"
+        assert request.headers["host"] == "mymessages.home.arpa"
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(
+        hooks.httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handler)
+    )
+    assert await hooks.post_webhook(
+        "http://mymessages.home.arpa/v1/webhook/telegram", "sub", "evt", b"{}", [SECRET]
+    ) == (200, b"")
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_private_webhook_keeps_non_default_port_in_host(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "1")
+    loop = asyncio.get_running_loop()
+    resolved = []
+
+    async def fake_getaddrinfo(host, port, **kwargs):
+        resolved.append((host, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.15.18", port))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        assert request.headers["host"] == "mymessages.home.arpa:8080"
+        assert request.url.host == "192.168.15.18"
+        assert request.url.port == 8080
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(
+        hooks.httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handler)
+    )
+    assert await hooks.post_webhook(
+        "http://mymessages.home.arpa:8080/v1/webhook/telegram",
+        "sub",
+        "evt",
+        b"{}",
+        [SECRET],
+    ) == (200, b"")
+    assert resolved == [("mymessages.home.arpa", 8080)]
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_private_webhook_brackets_ipv6_host(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "1")
+    loop = asyncio.get_running_loop()
+
+    async def fake_getaddrinfo(host, port, **kwargs):
+        assert host == "fd00::1"
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("fd00::1", port, 0, 0))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+
+    def handler(request):
+        assert request.headers["host"] == "[fd00::1]:8080"
+        assert request.url.host == "fd00::1"
+        assert request.url.port == 8080
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(
+        hooks.httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handler)
+    )
+    assert await hooks.post_webhook(
+        "http://[fd00::1]:8080/hook", "sub", "evt", b"{}", [SECRET]
+    ) == (200, b"")
+
+
 @pytest.mark.asyncio
 async def test_pinned_tls_and_standard_webhooks_signature(monkeypatch):
     loop = asyncio.get_running_loop()
