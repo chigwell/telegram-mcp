@@ -2195,6 +2195,8 @@ async def forward_message(
     send_as: Optional[Union[int, str]] = None,
     drop_author: bool = False,
     silent: bool = False,
+    drop_media_captions: bool = False,
+    schedule_date: Optional[Union[str, int]] = None,
 ) -> str:
     """
     Forward a message (or several) from a source chat to a destination chat.
@@ -2228,17 +2230,28 @@ async def forward_message(
         drop_author: Hide forward attribution (default False), retaining media
             and captions. Does not bypass Telegram's forwarding restrictions.
         silent: Send without a notification sound (default False).
+        drop_media_captions: Strip captions from forwarded media (default False).
+        schedule_date: Schedule the forward instead of sending it now. Either an
+            ISO-8601 string (e.g. "2026-05-01T14:30:00" or "2026-05-01T14:30:00Z")
+            or a Unix timestamp (int); naive datetimes are treated as UTC. The
+            forwarded messages appear in the destination's scheduled messages.
 
     Telegram validates sender and topic permissions; errors never fall back to
     another sender or topic. Discovery is opt-in and does not change defaults.
 
-    When topic_id, send_as, drop_author or silent is used, the result also lists
-    the destination message IDs Telegram returned for this request, or says
-    that none were returned.
+    When topic_id, send_as, drop_author, silent, drop_media_captions or
+    schedule_date is used, the result also lists the destination message IDs
+    Telegram returned for this request, or says that none were returned. For a
+    scheduled forward these are scheduled message IDs.
     """
     try:
         if topic_id is not None and (type(topic_id) is not int or topic_id <= 0):
             return "Error: topic_id must be a positive integer."
+        scheduled_at = None
+        if schedule_date is not None:
+            scheduled_at, schedule_error = parse_schedule_date(schedule_date)
+            if schedule_error:
+                return schedule_error
         cl = get_client(account)
         if is_chat_blocked(from_chat_id):
             raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
@@ -2269,7 +2282,15 @@ async def forward_message(
                     expanded_from_album = True
 
         destination_note = ""
-        if topic_id is not None or send_as is not None or drop_author or silent:
+        routed = (
+            topic_id is not None
+            or send_as is not None
+            or drop_author
+            or silent
+            or drop_media_captions
+            or scheduled_at is not None
+        )
+        if routed:
             sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
             destination_ids = await _forward_with_options(
                 cl,
@@ -2280,6 +2301,8 @@ async def forward_message(
                 send_as=sender,
                 drop_author=drop_author,
                 silent=silent,
+                drop_media_captions=drop_media_captions,
+                schedule_date=scheduled_at,
             )
             destination_note = (
                 f" Destination message IDs: {destination_ids or 'not returned by Telegram'}."
@@ -2287,16 +2310,19 @@ async def forward_message(
         else:
             await cl.forward_messages(to_entity, ids_to_forward, from_entity)
         count = len(ids_to_forward) if isinstance(ids_to_forward, list) else 1
+        verb = "scheduled to be forwarded" if scheduled_at is not None else "forwarded"
         if count == 1:
-            summary = f"Message {message_id} forwarded from {from_chat_id} to {to_chat_id}."
+            summary = f"Message {message_id} {verb} from {from_chat_id} to {to_chat_id}"
         elif expanded_from_album:
             summary = (
-                f"Album of {count} messages forwarded from {from_chat_id} "
-                f"to {to_chat_id} (auto-expanded from message {message_id})."
+                f"Album of {count} messages {verb} from {from_chat_id} "
+                f"to {to_chat_id} (auto-expanded from message {message_id})"
             )
         else:
-            summary = f"{count} messages forwarded from {from_chat_id} to {to_chat_id}."
-        return summary + destination_note
+            summary = f"{count} messages {verb} from {from_chat_id} to {to_chat_id}"
+        if scheduled_at is not None:
+            summary += f" at {scheduled_at.isoformat()}"
+        return summary + "." + destination_note
     except ToolError:
         raise
     except Exception as e:
@@ -2337,9 +2363,19 @@ async def _forward_batches(cl, source, ids: List[int]) -> List[List[int]]:
 
 
 async def _forward_with_options(
-    cl, from_entity, to_entity, batch, *, silent, topic_id, send_as, drop_author
+    cl,
+    from_entity,
+    to_entity,
+    batch,
+    *,
+    silent,
+    topic_id,
+    send_as,
+    drop_author,
+    drop_media_captions=False,
+    schedule_date=None,
 ):
-    """One ForwardMessagesRequest with topic/sender/author options; returns new IDs."""
+    """One ForwardMessagesRequest with topic/sender/author/schedule options; returns new IDs."""
     request = functions.messages.ForwardMessagesRequest(
         from_peer=from_entity,
         id=batch,
@@ -2347,7 +2383,9 @@ async def _forward_with_options(
         top_msg_id=topic_id,
         send_as=send_as,
         drop_author=drop_author,
+        drop_media_captions=drop_media_captions,
         silent=silent,
+        schedule_date=schedule_date,
     )
     result = await cl(request)
     # Correlate only this request's random IDs, in request order.
@@ -2378,6 +2416,8 @@ async def forward_messages(
     topic_id: Optional[int] = None,
     send_as: Optional[Union[int, str]] = None,
     drop_author: bool = False,
+    drop_media_captions: bool = False,
+    schedule_date: Optional[Union[str, int]] = None,
 ) -> str:
     """
     Forward messages from a source chat to a destination chat.
@@ -2405,13 +2445,19 @@ async def forward_messages(
             which is not necessarily your user identity.
         drop_author: Hide forward attribution (default False), retaining media
             and captions. Does not bypass Telegram's forwarding restrictions.
+        drop_media_captions: Strip captions from forwarded media (default False).
+        schedule_date: Schedule the forward instead of sending it now. Either an
+            ISO-8601 string (e.g. "2026-05-01T14:30:00" or "2026-05-01T14:30:00Z")
+            or a Unix timestamp (int); naive datetimes are treated as UTC. Every
+            batch is scheduled for the same time.
 
     Telegram validates sender and topic permissions; errors never fall back to
     another sender or topic.
 
-    When topic_id, send_as or drop_author is used, the result also lists the
-    destination message IDs Telegram returned for this request, or says that
-    none were returned.
+    When topic_id, send_as, drop_author, drop_media_captions or schedule_date is
+    used, the result also lists the destination message IDs Telegram returned for
+    this request, or says that none were returned. For a scheduled forward these
+    are scheduled message IDs.
     """
     acknowledged: list[int] = []
     destination_ids: list[int] = []
@@ -2421,6 +2467,11 @@ async def forward_messages(
             return "Error: message_ids must contain at least one id."
         if topic_id is not None and (type(topic_id) is not int or topic_id <= 0):
             return "Error: topic_id must be a positive integer."
+        scheduled_at = None
+        if schedule_date is not None:
+            scheduled_at, schedule_error = parse_schedule_date(schedule_date)
+            if schedule_error:
+                return schedule_error
         cl = get_client(account)
         if is_chat_blocked(from_chat_id):
             raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
@@ -2429,7 +2480,13 @@ async def forward_messages(
             raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
         to_entity = await resolve_entity(to_chat_id, cl)
 
-        routed = topic_id is not None or send_as is not None or drop_author
+        routed = (
+            topic_id is not None
+            or send_as is not None
+            or drop_author
+            or drop_media_captions
+            or scheduled_at is not None
+        )
         sender = await resolve_input_entity(send_as, cl) if send_as is not None else None
         batches = await _forward_batches(cl, from_entity, list(message_ids))
         for batch in batches:
@@ -2444,6 +2501,8 @@ async def forward_messages(
                         topic_id=topic_id,
                         send_as=sender,
                         drop_author=drop_author,
+                        drop_media_captions=drop_media_captions,
+                        schedule_date=scheduled_at,
                     )
                 )
             else:
@@ -2456,12 +2515,17 @@ async def forward_messages(
             acknowledged.extend(batch)
 
         topic_note = f" (topic {topic_id})" if topic_id is not None else ""
-        route = f"from {from_chat_id} to {to_chat_id}{topic_note}."
+        schedule_note = f" at {scheduled_at.isoformat()}" if scheduled_at is not None else ""
+        route = f"from {from_chat_id} to {to_chat_id}{topic_note}{schedule_note}."
         if routed and len(destination_ids) != len(message_ids):
-            summary = f"Telegram acknowledged forward requests for {len(message_ids)} IDs {route}"
+            request_kind = "scheduled forward" if scheduled_at is not None else "forward"
+            summary = (
+                f"Telegram acknowledged {request_kind} requests for {len(message_ids)} IDs {route}"
+            )
         else:
             count = len(message_ids) - len(unavailable)
-            summary = f"{count} messages forwarded {route}"
+            verb = "scheduled to be forwarded" if scheduled_at is not None else "forwarded"
+            summary = f"{count} messages {verb} {route}"
         if routed:
             return (
                 summary
@@ -2483,6 +2547,8 @@ async def forward_messages(
             topic_id=topic_id,
             send_as=send_as,
             drop_author=drop_author,
+            drop_media_captions=drop_media_captions,
+            schedule_date=None if schedule_date is None else str(schedule_date),
         )
         if acknowledged:
             reply += (
