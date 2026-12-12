@@ -113,6 +113,61 @@ async def get_custom_emoji_packs(
         )
 
 
+def _emoji_records(result):
+    # Build emoticon mapping from packs
+    doc_to_emoticon: Dict[int, str] = {}
+    for sp in getattr(result, "packs", []) or []:
+        emoticon = getattr(sp, "emoticon", "")
+        for doc_id in getattr(sp, "documents", []) or []:
+            if doc_id not in doc_to_emoticon:
+                doc_to_emoticon[doc_id] = emoticon
+
+    emojis = []
+    for doc in getattr(result, "documents", []) or []:
+        doc_id = getattr(doc, "id", None)
+        if doc_id is None:
+            continue
+
+        alt = doc_to_emoticon.get(doc_id, "")
+        free = False
+        for attr in getattr(doc, "attributes", []) or []:
+            if isinstance(attr, types.DocumentAttributeCustomEmoji):
+                alt = getattr(attr, "alt", alt) or alt
+                free = bool(getattr(attr, "free", False))
+            elif isinstance(attr, types.DocumentAttributeSticker):
+                alt = getattr(attr, "alt", alt) or alt
+
+        mime_type = getattr(doc, "mime_type", "")
+        is_animated = mime_type == "application/x-tgsticker" or any(
+            isinstance(a, types.DocumentAttributeAnimated)
+            for a in getattr(doc, "attributes", []) or []
+        )
+        is_video = mime_type == "video/webm" or any(
+            isinstance(a, types.DocumentAttributeVideo)
+            for a in getattr(doc, "attributes", []) or []
+        )
+        if is_animated:
+            fmt = "animated"
+        elif is_video:
+            fmt = "video"
+        else:
+            fmt = "static"
+
+        emojis.append(
+            {
+                "document_id": str(doc_id),
+                "id": str(doc_id),
+                "alt": sanitize_user_content(alt),
+                "emoji": sanitize_user_content(alt),
+                "free": free,
+                "format": fmt,
+                "mime_type": mime_type,
+            }
+        )
+
+    return emojis
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Custom Emoji Pack", openWorldHint=True, readOnlyHint=True
@@ -171,56 +226,7 @@ async def get_custom_emoji_pack(
             ),
         }
 
-        # Build emoticon mapping from packs
-        doc_to_emoticon: Dict[int, str] = {}
-        for sp in getattr(result, "packs", []) or []:
-            emoticon = getattr(sp, "emoticon", "")
-            for doc_id in getattr(sp, "documents", []) or []:
-                if doc_id not in doc_to_emoticon:
-                    doc_to_emoticon[doc_id] = emoticon
-
-        emojis = []
-        for doc in getattr(result, "documents", []) or []:
-            doc_id = getattr(doc, "id", None)
-            if doc_id is None:
-                continue
-
-            alt = doc_to_emoticon.get(doc_id, "")
-            free = False
-            for attr in getattr(doc, "attributes", []) or []:
-                if isinstance(attr, types.DocumentAttributeCustomEmoji):
-                    alt = getattr(attr, "alt", alt) or alt
-                    free = bool(getattr(attr, "free", False))
-                elif isinstance(attr, types.DocumentAttributeSticker):
-                    alt = getattr(attr, "alt", alt) or alt
-
-            mime_type = getattr(doc, "mime_type", "")
-            is_animated = mime_type == "application/x-tgsticker" or any(
-                isinstance(a, types.DocumentAttributeAnimated)
-                for a in getattr(doc, "attributes", []) or []
-            )
-            is_video = mime_type == "video/webm" or any(
-                isinstance(a, types.DocumentAttributeVideo)
-                for a in getattr(doc, "attributes", []) or []
-            )
-            if is_animated:
-                fmt = "animated"
-            elif is_video:
-                fmt = "video"
-            else:
-                fmt = "static"
-
-            emojis.append(
-                {
-                    "document_id": str(doc_id),
-                    "id": str(doc_id),
-                    "alt": sanitize_user_content(alt),
-                    "emoji": sanitize_user_content(alt),
-                    "free": free,
-                    "format": fmt,
-                    "mime_type": mime_type,
-                }
-            )
+        emojis = _emoji_records(result)
 
         return json.dumps(
             {"pack": pack_info, "emojis": emojis},
