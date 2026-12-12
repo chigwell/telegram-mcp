@@ -94,6 +94,7 @@ Set these options in `.env` or the server process environment. The [example envi
 | Read conversations and prepare replies | [Summarize unread messages](skills/examples/summarize-latest-unread.md) · [Draft a reply](skills/examples/draft-replies-without-sending.md) |
 | Find messages and recover context | [Search a chat](skills/examples/search-chat-and-summarize-context.md) · [Browse all workflows](skills/README.md) |
 | Work with media and channels | [Inspect a video](https://docs.telegram-mcp.com/reference/view_video/) · [Read channel statistics](https://docs.telegram-mcp.com/reference/get_channel_stats/) |
+| Report unwanted incoming chats | [Report spam](https://docs.telegram-mcp.com/reference/report_spam/) · [Delete chat history](https://docs.telegram-mcp.com/reference/delete_chat_history/) |
 | Follow new messages | [Wait for events](https://docs.telegram-mcp.com/reference/wait_for_events/) · [Enable the incoming feed](https://docs.telegram-mcp.com/reference/enable_incoming_feed/) |
 
 The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every registered tool with its parameters and input schema.
