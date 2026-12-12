@@ -257,3 +257,39 @@ async def test_unknown_invitee_stops_before_sending_requests(monkeypatch):
     assert result == "Error: A requested user could not be found."
     assert resolved == [555, 41, 42]
     assert client.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "expected"),
+    [
+        (
+            rpcerrorlist.UserNotMutualContactError,
+            "Error: Cannot invite users who are not mutual contacts. "
+            "Please ensure the users are in your contacts and have added you back.",
+        ),
+        (
+            rpcerrorlist.UserPrivacyRestrictedError,
+            "Error: One or more users have privacy settings that prevent you from adding them.",
+        ),
+    ],
+)
+async def test_channel_invite_error_is_reported_after_one_request(
+    monkeypatch, error_type, expected
+):
+    channel = types.Channel(id=777, title="Announcements", photo=None, date=None)
+    user = SimpleNamespace(id=41)
+    requests = []
+
+    async def fail(request):
+        requests.append(request)
+        raise error_type(request=request)
+
+    _patch(monkeypatch, fail, {777: channel, 41: user})
+    result = await groups.invite_to_group(group_id=777, user_ids=[41])
+
+    assert result == expected
+    assert len(requests) == 1
+    assert isinstance(requests[0], functions.channels.InviteToChannelRequest)
+    assert requests[0].channel is channel
+    assert requests[0].users == [user]

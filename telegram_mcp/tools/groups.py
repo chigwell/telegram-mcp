@@ -102,6 +102,25 @@ def _missing_invitee_ids(result) -> List[int]:
     return [m.user_id for m in getattr(result, "missing_invitees", None) or []]
 
 
+def _channel_invite_outcome(result, requested_count):
+    """Count channel invitations using service messages and Telegram's refusals."""
+    missing = _missing_invitee_ids(result)
+    updates = getattr(getattr(result, "updates", None), "updates", None) or []
+    added_count = 0
+    for update in updates:
+        message = getattr(update, "message", None)
+        action = getattr(message, "action", None)
+        if isinstance(action, types.MessageActionChatAddUser):
+            added_count += len(action.users)
+    # Supergroups report real additions; broadcasts can return other updates instead.
+    if added_count or not updates:
+        invited_count = added_count
+    else:
+        invited_count = requested_count - len(missing)
+    already = requested_count - invited_count - len(missing)
+    return invited_count, already, missing
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Invite To Group", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -143,21 +162,9 @@ async def invite_to_group(
                     functions.channels.InviteToChannelRequest(channel=entity, users=users_to_add)
                 )
 
-                missing = _missing_invitee_ids(result)
-                updates = getattr(getattr(result, "updates", None), "updates", None) or []
-                added_count = 0
-                for update in updates:
-                    message = getattr(update, "message", None)
-                    action = getattr(message, "action", None)
-                    if isinstance(action, types.MessageActionChatAddUser):
-                        added_count += len(action.users)
-                # A supergroup posts "X added Y" for each real add and nothing for an
-                # existing member; a broadcast channel posts no service message at all.
-                if added_count or not updates:
-                    invited_count = added_count
-                else:
-                    invited_count = len(users_to_add) - len(missing)
-                already = len(users_to_add) - invited_count - len(missing)
+                invited_count, already, missing = _channel_invite_outcome(
+                    result, len(users_to_add)
+                )
             else:
                 # Basic group (telethon Chat): channels.InviteToChannel cannot be used
                 # (it casts to InputChannel and fails). Add each user individually via
