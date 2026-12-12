@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telegram-mcp"
-version = "3.5.12"
+version = "3.5.13"
 description = "Telegram integration for Claude via the Model Context Protocol"
 readme = "README.md"
 authors = [
