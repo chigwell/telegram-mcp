@@ -3,6 +3,7 @@
 import inspect
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -287,6 +288,48 @@ async def test_get_custom_emoji_pack_success(monkeypatch):
     assert emojis[1]["free"] is False
     assert emojis[1]["format"] == "animated"
     assert emojis[1]["mime_type"] == "application/x-tgsticker"
+
+
+@pytest.mark.asyncio
+async def test_get_custom_emoji_pack_document_fallbacks_through_mcp(monkeypatch):
+    first = _mock_custom_emoji_doc(doc_id=101, alt="", is_video=True, is_animated=True)
+    second = _mock_custom_emoji_doc(doc_id=102, alt="override", mime_type="video/webm")
+    result = SimpleNamespace(
+        set=_mock_sticker_set(),
+        packs=[
+            SimpleNamespace(emoticon="first", documents=[101]),
+            SimpleNamespace(emoticon="later", documents=[101, 102]),
+        ],
+        documents=[first, second, SimpleNamespace(id=None)],
+    )
+    client = AsyncMock(return_value=result)
+    monkeypatch.setattr(custom_emoji, "get_client", lambda account=None: client)
+    monkeypatch.setattr(custom_emoji, "ensure_connected", AsyncMock())
+
+    content, response = await mcp.call_tool("get_custom_emoji_pack", {"pack": "CuteDucks"})
+
+    assert content[0].text == response["result"]
+    emojis = json.loads(response["result"])["emojis"]
+    assert emojis == [
+        {
+            "document_id": "101",
+            "id": "101",
+            "alt": "first",
+            "emoji": "first",
+            "free": False,
+            "format": "animated",
+            "mime_type": "image/webp",
+        },
+        {
+            "document_id": "102",
+            "id": "102",
+            "alt": "override",
+            "emoji": "override",
+            "free": False,
+            "format": "video",
+            "mime_type": "video/webm",
+        },
+    ]
 
 
 @pytest.mark.asyncio
