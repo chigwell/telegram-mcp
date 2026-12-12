@@ -2640,6 +2640,59 @@ async def delete_message(
 
 @mcp.tool(
     annotations=ToolAnnotations(
+        title="Report Chat as Spam",
+        openWorldHint=True,
+        destructiveHint=True,
+        idempotentHint=False,
+    )
+)
+@with_account(readonly=False)
+@validate_id("chat_id")
+@flood_category("admin_action")
+async def report_spam(chat_id: Union[int, str], account: Optional[str] = None) -> str:
+    """
+    Report a new incoming Telegram chat as spam when Telegram allows it.
+    The report does not itself delete the chat history or block the user.
+
+    Args:
+        chat_id: The ID or username of the chat to report.
+        account: The Telegram account to report from.
+    """
+    try:
+        cl = get_client(account)
+        await ensure_connected(cl)
+        peer = await resolve_input_entity(chat_id, cl)
+        peer_settings = await cl(functions.messages.GetPeerSettingsRequest(peer=peer))
+        if not getattr(peer_settings.settings, "report_spam", False):
+            record_audit_event(
+                tool="report_spam",
+                chat_id=chat_id,
+                outcome="refused: peer settings",
+                account=account,
+            )
+            return f"Telegram does not allow a spam report for chat {chat_id}."
+        accepted = await cl(functions.messages.ReportSpamRequest(peer=peer))
+        if accepted is True:
+            record_audit_event(
+                tool="report_spam", chat_id=chat_id, outcome="reported", account=account
+            )
+            return f"Chat {chat_id} reported as spam."
+        record_audit_event(
+            tool="report_spam", chat_id=chat_id, outcome="unconfirmed", account=account
+        )
+        return f"Telegram did not confirm the spam report for chat {chat_id}."
+    except Exception as e:
+        record_audit_event(
+            tool="report_spam",
+            chat_id=chat_id,
+            outcome=f"error: {type(e).__name__}",
+            account=account,
+        )
+        return log_and_format_error("report_spam", e, chat_id=chat_id)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
         title="Delete Chat History",
         openWorldHint=True,
         destructiveHint=True,
@@ -4948,6 +5001,7 @@ __all__ = [
     "set_default_send_as",
     "edit_message",
     "delete_message",
+    "report_spam",
     "delete_chat_history",
     "delete_messages_bulk",
     "pin_message",
