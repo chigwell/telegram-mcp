@@ -83,9 +83,11 @@ async def test_precheck_blocks_at_configured_limit(monkeypatch, premium, limit, 
 
     monkeypatch.setattr(folders, "resolve_input_entity", unexpected_resolution)
     result = await folders.create_folder(title="Too many", chat_ids=[123])
-    assert "Cannot create folder" in result
-    assert f"{limit}" in result
-    assert "Premium" in result if premium else "regular" in result
+    tier = "Premium" if premium else "regular"
+    assert result == (
+        "Cannot create folder: you've reached Telegram's folder limit "
+        f"of {limit} for your {tier} account ({limit + extra} folders). Delete a folder first."
+    )
     assert not client.updates
 
 

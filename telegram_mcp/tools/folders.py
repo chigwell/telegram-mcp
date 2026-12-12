@@ -92,10 +92,18 @@ def _folder_limit_settings(premium, available, values) -> dict:
     }
 
 
-async def _configured_folder_limit(cl) -> Optional[tuple[int, bool]]:
+async def _folder_creation_limit_error(cl, folder_count: int) -> Optional[str]:
     settings = await _read_folder_limits(cl)
     limit = settings["limits"]["folders"]
-    return (limit, settings["premium"]) if limit is not None else None
+    if limit is None or folder_count < limit:
+        return None
+
+    tier = "Premium" if settings["premium"] else "regular"
+    return (
+        "Cannot create folder: you've reached Telegram's folder limit "
+        f"of {limit} for your {tier} account ({folder_count} folders). "
+        "Delete a folder first."
+    )
 
 
 def _stable_peer_id(peer, self_id=None):
@@ -637,18 +645,9 @@ async def create_folder(
         # Read custom folders once for the quota check and ID allocation.
         result = await cl(functions.messages.GetDialogFiltersRequest())
         folder_ids = [folder.id for folder in _iter_custom_folders(result.filters)]
-        folder_count = len(folder_ids)
-
-        configured_limit = await _configured_folder_limit(cl)
-        if configured_limit is not None:
-            limit, premium = configured_limit
-            if folder_count >= limit:
-                tier = "Premium" if premium else "regular"
-                return (
-                    f"Cannot create folder: you've reached Telegram's folder limit "
-                    f"of {limit} for your {tier} account ({folder_count} folders). "
-                    "Delete a folder first."
-                )
+        limit_error = await _folder_creation_limit_error(cl, len(folder_ids))
+        if limit_error:
+            return limit_error
 
         # Find next available ID (IDs 0 and 1 are reserved for system)
         occupied_ids = set(folder_ids)
