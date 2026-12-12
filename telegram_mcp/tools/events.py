@@ -824,15 +824,13 @@ async def get_messages_after_batch(
     stopped = False
     for item in checkpoints:
         chat_id, after = item["chat_id"], item["after_id"]
-        row = {
-            "chat_id": chat_id,
-            "status": "deferred",
-            "messages": [],
-            "next_after_id": after,
-            "error": "Not attempted because an earlier peer was deferred.",
-            "retryable": True,
-        }
+        row = {"chat_id": chat_id, "messages": [], "next_after_id": after}
         if stopped:
+            row.update(
+                status="deferred",
+                error="Not attempted because an earlier peer was deferred.",
+                retryable=True,
+            )
             results.append(row)
             continue
         try:
@@ -843,8 +841,12 @@ async def get_messages_after_batch(
                 raise ChatAccessDeniedError(check_chat_access(chat_id, entity))
             wait = try_floodgate_budget_admission(label, "history")
             if wait:
-                row["error"] = "Local history budget exhausted; retry later."
-                row["retry_after_seconds"] = wait
+                row.update(
+                    status="deferred",
+                    error="Local history budget exhausted; retry later.",
+                    retryable=True,
+                    retry_after_seconds=wait,
+                )
                 stopped = True
                 results.append(row)
                 continue

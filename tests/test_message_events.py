@@ -548,6 +548,7 @@ async def test_messages_after_batch_advances_peer_checkpoint_without_text_leakin
     )
     peer = result["results"][0]
     assert peer["status"] == "ok"
+    assert "error" not in peer and "retryable" not in peer
     assert peer["next_after_id"] == 12 and peer["has_more"] is True
     assert [m["id"] for m in peer["messages"]] == [11, 12]
     assert client.get_messages.call_args.kwargs["min_id"] == 10
@@ -760,6 +761,11 @@ async def test_batch_local_gate_denial_defers_current_and_remaining_peers(client
     assert gate.categories == ["history", "history"]
     assert [x["status"] for x in result["results"]] == ["deferred", "deferred"]
     assert [x["next_after_id"] for x in result["results"]] == [8, 9]
+    current, skipped = result["results"]
+    assert current["error"] == "Local history budget exhausted; retry later."
+    assert current["retry_after_seconds"] == 3
+    assert skipped["error"] == "Not attempted because an earlier peer was deferred."
+    assert current["retryable"] is True and skipped["retryable"] is True
     assert all("has_more" not in x for x in result["results"])
     client.get_messages.assert_not_called()
 
@@ -797,6 +803,8 @@ async def test_batch_reserves_one_outer_and_one_history_slot_per_rpc(client, mon
         )
     )
     assert [row["status"] for row in result["results"]] == ["ok", "ok"]
+    for row in result["results"]:
+        assert "error" not in row and "retryable" not in row
     assert gate.categories == ["history", "history", "history"]
 
 
