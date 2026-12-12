@@ -364,7 +364,9 @@ async def test_private_webhook_delivery_when_allowed(monkeypatch):
     monkeypatch.setattr(
         loop,
         "getaddrinfo",
-        AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.15.18", 80))]),
+        AsyncMock(
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.15.18", 80))]
+        ),
     )
     seen = []
 

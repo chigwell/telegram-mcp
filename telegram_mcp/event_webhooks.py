@@ -109,7 +109,9 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
             for _, _, _, _, address in addresses:
                 ip = ipaddress.ip_address(address[0])
                 if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
-                    raise EventError("Callback address is not public.", -32027, "connection_refused")
+                    raise EventError(
+                        "Callback address is not public.", -32027, "connection_refused"
+                    )
         ip = addresses[0][4][0]
         authority = "[" + ip + "]" if ":" in ip else ip
         default_port = 443 if target.scheme == "https" else 80
