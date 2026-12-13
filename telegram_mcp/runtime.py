@@ -3178,7 +3178,23 @@ def get_engagement_dict(message) -> Optional[Dict[str, Any]]:
     if reactions is not None:
         results = getattr(reactions, "results", None)
         result["reactions"] = sum(getattr(r, "count", 0) or 0 for r in results) if results else 0
+        chosen = [r for r in results or [] if getattr(r, "chosen_order", None) is not None]
+        chosen.sort(key=lambda r: r.chosen_order)
+        mine = [_reaction_label(getattr(r, "reaction", None)) for r in chosen]
+        if mine:
+            result["my_reaction"] = " ".join(mine)
     return result if result else None
+
+
+def _reaction_label(reaction) -> str:
+    """Return a short label for a reaction: the emoji, custom:<document_id>, or paid."""
+    emoticon = getattr(reaction, "emoticon", None)
+    if emoticon:
+        return emoticon
+    document_id = getattr(reaction, "document_id", None)
+    if document_id is not None:
+        return f"custom:{document_id}"
+    return "paid"
 
 
 def _dedupe_paths(paths: List[Path]) -> List[Path]:
