@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from telethon.tl import functions, types
@@ -19,7 +20,11 @@ class _ReadClient:
 
     async def get_messages(self, entity, **kwargs):
         self.calls.append(kwargs)
-        return [SimpleNamespace(id=i) if i in self.existing else None for i in kwargs["ids"]]
+        if "ids" in kwargs:
+            return [SimpleNamespace(id=i) if i in self.existing else None for i in kwargs["ids"]]
+        offset = kwargs["add_offset"]
+        ids = sorted(self.existing, reverse=True)[offset : offset + kwargs["limit"]]
+        return [SimpleNamespace(id=i) for i in ids]
 
 
 @pytest.fixture
@@ -46,8 +51,9 @@ def read_client(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_messages_by_ids_returns_exact_messages_and_missing(read_client):
-    result = await messages.get_messages(-100, message_ids=[963, 999999, 964])
+@pytest.mark.parametrize("pagination", [{}, {"page": 0, "page_size": 0}])
+async def test_get_messages_by_ids_returns_exact_messages_and_missing(read_client, pagination):
+    result = await messages.get_messages(-100, message_ids=[963, 999999, 964], **pagination)
 
     assert read_client.calls == [{"ids": [963, 999999, 964]}]
     assert result.splitlines() == ["ID: 963", "ID: 964", "Not found: [999999]"]
@@ -58,6 +64,40 @@ async def test_get_messages_by_ids_all_missing(read_client):
     result = await messages.get_messages(-100, message_ids=[1, 2])
 
     assert result == "Not found: [1, 2]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page", "page_size", "message_ids", "message"),
+    [
+        (0, 2, None, "page must be at least 1."),
+        (-1, 2, None, "page must be at least 1."),
+        (1, 0, [], "page_size must be at least 1."),
+        (1, -2, None, "page_size must be at least 1."),
+    ],
+)
+async def test_get_messages_rejects_invalid_pagination(
+    read_client, monkeypatch, page, page_size, message_ids, message
+):
+    get_client = Mock(return_value=read_client)
+    monkeypatch.setattr(messages, "get_client", get_client)
+    result = await messages.get_messages(
+        chat_id=-100, page=page, page_size=page_size, message_ids=message_ids
+    )
+    assert message in result
+    get_client.assert_not_called()
+    assert read_client.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pagination", "limit", "offset", "lines"),
+    [({}, 20, 0, ["ID: 964", "ID: 963"]), ({"page": 2, "page_size": 1}, 1, 1, ["ID: 963"])],
+)
+async def test_get_messages_reads_requested_page(read_client, pagination, limit, offset, lines):
+    result = await messages.get_messages(chat_id=-100, **pagination)
+    assert result.splitlines() == lines
+    assert read_client.calls == [{"limit": limit, "add_offset": offset}]
 
 
 # --- forward_messages(topic_id=...) ------------------------------------------------
