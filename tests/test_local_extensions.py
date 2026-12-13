@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock
 import pytest
 from telethon import errors, functions, types
 
-from telegram_mcp.tools import messages
+from telegram_mcp import runtime
+from telegram_mcp.tools import messages, quick_replies
 
 
 @pytest.mark.asyncio
@@ -70,3 +71,79 @@ async def test_expired_web_view_closes_without_reopening_the_bot(monkeypatch):
     assert "close" in result.lower()
     assert client.await_count == 1
     assert isinstance(client.await_args.args[0], functions.messages.ProlongWebViewRequest)
+
+
+@pytest.mark.asyncio
+async def test_quick_reply_changes_respect_the_account_send_limit(monkeypatch):
+    gate, _ = runtime._floodgate()
+    assert not gate.try_acquire("sample", "send", slots=gate.SEND_SPEC.max_calls)
+    client = AsyncMock(return_value=SimpleNamespace(quick_replies=[]))
+    monkeypatch.setattr(quick_replies, "get_client", lambda account: client)
+    monkeypatch.setattr(quick_replies, "ensure_connected", AsyncMock())
+    reply = await quick_replies.set_quick_reply("hello", "Hi", account="sample")
+    assert "FloodGate" in reply
+    client.assert_not_awaited()
+    await quick_replies.get_quick_replies(account="sample")
+    client.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_quick_replies_list_and_preserve_multi_message_shortcuts(monkeypatch):
+    item = SimpleNamespace(shortcut="greeting", shortcut_id=3, count=2, top_message=5)
+    response = SimpleNamespace(
+        quick_replies=[item],
+        messages=[
+            types.Message(
+                id=5,
+                peer_id=types.PeerUser(10),
+                message="Hi",
+            )
+        ],
+    )
+    client = AsyncMock(return_value=response)
+    monkeypatch.setattr(quick_replies, "get_client", lambda account: client)
+    monkeypatch.setattr(quick_replies, "ensure_connected", AsyncMock())
+    data = json.loads(await quick_replies.get_quick_replies(account="sample"))
+    assert data["results"][0]["text"] == "Hi"
+    result = await quick_replies.set_quick_reply("greeting", "Example", account="sample")
+    assert "left unchanged" in result
+    assert all(
+        isinstance(c.args[0], functions.messages.GetQuickRepliesRequest)
+        for c in client.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list", "create", "edit"])
+async def test_quick_replies_reconnect_before_first_request(operation, monkeypatch):
+    online = False
+    calls = []
+
+    async def client(request):
+        if not online:
+            raise ConnectionError("Disconnected")
+        calls.append(request)
+        item = SimpleNamespace(shortcut="hello", shortcut_id=3, count=1, top_message=5)
+        return SimpleNamespace(quick_replies=[item] if operation == "edit" else [], messages=[])
+
+    async def connect(cl):
+        nonlocal online
+        assert cl is client
+        online = True
+
+    monkeypatch.setattr(quick_replies, "get_client", lambda account: client)
+    monkeypatch.setattr(quick_replies, "ensure_connected", connect)
+    if operation == "list":
+        result = await quick_replies.get_quick_replies(account="sample")
+        assert json.loads(result)["results"] == []
+        assert len(calls) == 1
+    else:
+        await quick_replies.set_quick_reply("hello", "Hi", account="sample")
+        assert len(calls) == 2
+        if operation == "edit":
+            assert isinstance(calls[1], functions.messages.EditMessageRequest)
+            assert (calls[1].id, calls[1].quick_reply_shortcut_id) == (5, 3)
+        else:
+            assert isinstance(calls[1], functions.messages.SendMessageRequest)
+            assert calls[1].quick_reply_shortcut.shortcut == "hello"
+    assert isinstance(calls[0], functions.messages.GetQuickRepliesRequest)
