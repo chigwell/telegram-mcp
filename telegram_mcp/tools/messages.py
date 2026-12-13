@@ -2179,6 +2179,16 @@ async def set_default_send_as(
         return log_and_format_error("set_default_send_as", e, chat_id=chat_id, send_as=send_as)
 
 
+async def _resolve_forward_source(chat_id, cl):
+    """Reject blocked sources before and after resolving their identity."""
+    if is_chat_blocked(chat_id):
+        raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
+    entity = await resolve_entity(chat_id, cl)
+    if is_chat_blocked(chat_id, entity):
+        raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
+    return entity
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Forward Message", openWorldHint=True, destructiveHint=True)
 )
@@ -2257,11 +2267,7 @@ async def forward_message(
         if options_error:
             return options_error
         cl = get_client(account)
-        if is_chat_blocked(from_chat_id):
-            raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
-        from_entity = await resolve_entity(from_chat_id, cl)
-        if is_chat_blocked(from_chat_id, from_entity):
-            raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
+        from_entity = await _resolve_forward_source(from_chat_id, cl)
         to_entity = await resolve_entity(to_chat_id, cl)
 
         ids_to_forward = message_id
@@ -2583,11 +2589,7 @@ async def forward_messages(
         if options_error:
             return options_error
         cl = get_client(account)
-        if is_chat_blocked(from_chat_id):
-            raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
-        from_entity = await resolve_entity(from_chat_id, cl)
-        if is_chat_blocked(from_chat_id, from_entity):
-            raise ToolError("Forwarding from this chat is blocked by TELEGRAM_BLOCKED_CHAT_IDS.")
+        from_entity = await _resolve_forward_source(from_chat_id, cl)
         to_entity = await resolve_entity(to_chat_id, cl)
 
         routed = (
