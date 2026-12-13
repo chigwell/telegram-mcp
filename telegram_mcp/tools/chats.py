@@ -1,5 +1,6 @@
 """Chats MCP tools."""
 
+import os
 import re
 import secrets
 import struct
@@ -864,6 +865,22 @@ async def _dialog_description(cl, entity):
     return about_text
 
 
+def _local_dialog_head(dialog) -> Optional[dict]:
+    """Keep the local change detector's shape without returning message contents."""
+    message = getattr(dialog, "message", None)
+    if message is None or getattr(message, "id", None) is None:
+        return None
+    date = getattr(message, "date", None)
+    edited = getattr(message, "edit_date", None)
+    return {
+        "id": message.id,
+        "date": date.isoformat() if date else None,
+        "edit_date": edited.isoformat() if edited else None,
+        "out": bool(getattr(message, "out", False)),
+        "sender_id": getattr(message, "sender_id", None),
+    }
+
+
 @mcp.tool(annotations=ToolAnnotations(title="List Chats", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def list_chats(
@@ -874,7 +891,7 @@ async def list_chats(
     archived: Optional[bool] = None,
     with_about: bool = False,
     account: Optional[str] = None,
-    include_last_message: bool = False,
+    include_last_message: Optional[bool] = None,
 ) -> str:
     """
     List available chats with metadata.
@@ -893,6 +910,9 @@ async def list_chats(
     **Performance:** when `with_about=True`, makes one extra API call per chat
     returned. Avoid large `limit` values.
 
+    With TELEGRAM_DIALOG_METADATA enabled, omitting include_last_message
+    returns text-free last_message details including sender_id and edit_date
+    for unrestricted dialogs. Set it to false to omit the snapshot.
     Set `include_last_message=true` to add the same text-free dialog snapshot
     `get_chats` returns: the last message's id, UTC date and, when the server
     reports it, whether it was outgoing. No message text is included.
@@ -989,6 +1009,10 @@ async def list_chats(
             record["muted"] = is_muted
             record["archived"] = bool(getattr(dialog, "archived", False))
 
+            record["pinned"] = bool(getattr(inner_dialog, "pinned", False))
+            if isinstance(entity, User):
+                record["is_bot"] = bool(getattr(entity, "bot", False))
+
             # Add unread mentions count if available
             unread_mentions = getattr(dialog, "unread_mentions_count", 0) or 0
             if unread_mentions > 0:
@@ -1001,7 +1025,10 @@ async def list_chats(
                 about_text = await _dialog_description(cl, entity)
                 record["about"] = sanitize_user_content(about_text, max_length=200)
 
-            if include_last_message:
+            if include_last_message is None and os.getenv("TELEGRAM_DIALOG_METADATA") == "1":
+                if get_allowed_topics(record["chat_id"], entity) is None:
+                    record["last_message"] = _local_dialog_head(dialog)
+            elif include_last_message:
                 snapshot = await _dialog_last_message(cl, entity, dialog, allowed_top_cache)
                 if snapshot is not None:
                     record["last_message"] = snapshot
