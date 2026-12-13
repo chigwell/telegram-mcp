@@ -101,6 +101,37 @@ def test_jitter_added_to_retry():
     assert retry == 65.0  # 60s window + 5s jitter
 
 
+@pytest.mark.parametrize(
+    ("burst_calls", "sustained_calls", "expected_retry"),
+    [(1, 2, 65.0), (2, 1, 3605.0), (1, 1, 3605.0)],
+)
+def test_tiered_retry_adds_jitter_once_without_consuming_slots(
+    burst_calls, sustained_calls, expected_retry
+):
+    clock = _FakeClock()
+    jitter_calls = []
+
+    def jitter(low, high):
+        jitter_calls.append((low, high))
+        return high
+
+    limiter = ResolveRateLimiter(
+        max_calls=burst_calls,
+        window_sec=60.0,
+        jitter_sec=5.0,
+        time_func=clock,
+        jitter_func=jitter,
+        sustained_max_calls=sustained_calls,
+        sustained_window_sec=3600.0,
+    )
+    assert limiter.try_acquire("+1") == 0.0
+    assert limiter.try_acquire("+1") == expected_retry
+    assert jitter_calls == [(0.0, 5.0)]
+    assert limiter.used("+1") == 1
+    clock.advance(expected_retry)
+    assert limiter.try_acquire("+1") == 0.0
+
+
 def test_reset_clears_history():
     clock = _FakeClock()
     limiter = _limiter(clock, max_calls=1, window=60.0)

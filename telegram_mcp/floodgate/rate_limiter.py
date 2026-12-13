@@ -215,14 +215,12 @@ class ResolveRateLimiter:
             retry_after = (window[calls_to_expire - 1] + self._window_sec) - now
             if sustained_retry is not None:
                 retry_after = max(retry_after, sustained_retry)
+        else:
+            retry_after = sustained_retry
+        if retry_after is not None:
             if self._jitter_sec:
                 retry_after += self._jitter(0.0, self._jitter_sec)
             return max(retry_after, 0.0)
-        if sustained_retry is not None:
-            retry = sustained_retry
-            if self._jitter_sec:
-                retry += self._jitter(0.0, self._jitter_sec)
-            return max(retry, 0.0)
 
         window.extend([now] * slots)
         if sustained_window is not None:
