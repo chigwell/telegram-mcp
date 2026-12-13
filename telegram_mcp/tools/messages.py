@@ -2328,10 +2328,14 @@ async def forward_message(
         else:
             await cl.forward_messages(to_entity, ids_to_forward, from_entity)
         count = len(ids_to_forward) if isinstance(ids_to_forward, list) else 1
-        # Telegram decides: a forward it sent at once is not reported as scheduled.
-        scheduled = scheduled_at is not None and not (
-            destination_ids and len(sent_now) == len(destination_ids)
+        # Telegram decides: what it sent at once is not reported as scheduled.
+        split = (
+            _schedule_split(scheduled_at, destination_ids, sent_now, count)
+            if scheduled_at is not None and sent_now
+            else None
         )
+        all_sent_now = split is not None and len(sent_now) == count
+        scheduled = scheduled_at is not None and split is None
         verb = "scheduled to be forwarded" if scheduled else "forwarded"
         if count == 1:
             summary = f"Message {message_id} {verb} from {from_chat_id} to {to_chat_id}"
@@ -2344,6 +2348,8 @@ async def forward_message(
             summary = f"{count} messages {verb} from {from_chat_id} to {to_chat_id}"
         if scheduled:
             summary += f" at {scheduled_at.isoformat()}"
+        elif split is not None and not all_sent_now:
+            summary += f": {split}"
         return summary + "." + destination_note
     except ToolError:
         raise
@@ -2365,6 +2371,24 @@ SCHEDULE_MIN_LEAD_SECONDS = 10
 def _utcnow() -> datetime:
     """The current UTC time; a seam so tests can move the clock."""
     return datetime.now(timezone.utc)
+
+
+def _schedule_split(
+    scheduled_at: datetime, destination_ids: List[int], sent_now: List[int], requested: int
+) -> str:
+    """How a scheduled forward came out: "N sent immediately, M scheduled at ...".
+
+    Counted over the destination IDs Telegram returned; when it returned fewer
+    than were requested, the text says the counts cover only those.
+    """
+    scheduled_count = len(destination_ids) - len(sent_now)
+    split = (
+        f"{len(sent_now)} sent immediately, {scheduled_count} scheduled at "
+        f"{scheduled_at.isoformat()}"
+    )
+    if len(destination_ids) < requested:
+        split = f"of the {len(destination_ids)} destination IDs Telegram returned, {split}"
+    return split
 
 
 def _schedule_lead_error(scheduled_at: datetime) -> Optional[str]:
@@ -2616,7 +2640,18 @@ async def forward_messages(
         topic_note = f" (topic {topic_id})" if topic_id is not None else ""
         schedule_note = f" at {scheduled_at.isoformat()}" if scheduled_at is not None else ""
         route = f"from {from_chat_id} to {to_chat_id}{topic_note}{schedule_note}."
-        if routed and len(destination_ids) != len(acknowledged):
+        if scheduled_at is not None and sent_now:
+            # Telegram sent some at once: say how many went now and how many wait.
+            split = _schedule_split(scheduled_at, destination_ids, sent_now, len(acknowledged))
+            plain_route = f"from {from_chat_id} to {to_chat_id}{topic_note}"
+            if len(destination_ids) == len(acknowledged):
+                summary = f"{len(acknowledged)} messages forwarded {plain_route}: {split}."
+            else:
+                summary = (
+                    f"Telegram acknowledged scheduled forward requests for "
+                    f"{len(acknowledged)} IDs {plain_route}; {split}."
+                )
+        elif routed and len(destination_ids) != len(acknowledged):
             request_kind = "scheduled forward" if scheduled_at is not None else "forward"
             summary = (
                 f"Telegram acknowledged {request_kind} requests for {len(acknowledged)} IDs "
@@ -2665,8 +2700,14 @@ async def forward_messages(
             reply += (
                 f" Telegram acknowledged requests for source message IDs {acknowledged}."
                 f" Destination message IDs: {destination_ids or 'not returned by Telegram'}."
-                " Check the destination before retrying an unconfirmed batch."
             )
+            if sent_now:
+                # The scheduled batches that went through may have been sent at once.
+                reply += (
+                    f" Telegram sent destination message IDs {sent_now} immediately"
+                    " instead of scheduling them."
+                )
+            reply += " Check the destination before retrying an unconfirmed batch."
             if unavailable:
                 reply += f" Source message IDs not forwarded: {unavailable}."
         return reply

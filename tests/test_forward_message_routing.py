@@ -681,3 +681,79 @@ async def test_immediate_forward_ignores_normal_message_updates(client):
     client.build_updates = _sent_now_updates(0)
     result = await messages.forward_message("source", 10, "destination", silent=True)
     assert "immediately" not in result
+
+
+@pytest.mark.asyncio
+async def test_forward_summary_splits_immediate_and_scheduled(client):
+    client.build_updates = _sent_now_updates(1)
+    result = await messages.forward_message(
+        "source", [10, 12], "destination", schedule_date=FUTURE
+    )
+    assert result == (
+        "2 messages forwarded from source to destination: 1 sent immediately, 1 scheduled "
+        "at 2099-05-01T14:30:00+00:00. Destination message IDs: [900, 901]. "
+        "Telegram sent destination message IDs [901] immediately instead of scheduling them."
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_summary_splits_immediate_and_scheduled(client):
+    client.build_updates = _sent_now_updates(1)
+    result = await messages.forward_messages(
+        "source", [10, 12], "destination", schedule_date=FUTURE
+    )
+    assert result == (
+        "2 messages forwarded from source to destination: 1 sent immediately, 1 scheduled "
+        "at 2099-05-01T14:30:00+00:00. Destination message IDs: [900, 901]. "
+        "Telegram sent destination message IDs [901] immediately instead of scheduling them."
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_split_counts_only_the_ids_telegram_returned(client):
+    def updates(request):
+        # Three requested, two echoed: one sent at once, one scheduled.
+        first, second, _ = request.random_id
+        sent = types.Message(id=900, peer_id=types.PeerUser(22), message="")
+        waiting = types.Message(id=901, peer_id=types.PeerUser(22), message="")
+        return [
+            types.UpdateMessageID(id=900, random_id=first),
+            types.UpdateNewMessage(message=sent, pts=1, pts_count=1),
+            types.UpdateMessageID(id=901, random_id=second),
+            types.UpdateNewScheduledMessage(message=waiting),
+        ]
+
+    client.build_updates = updates
+    result = await messages.forward_messages(
+        "source", [10, 11, 12], "destination", schedule_date=FUTURE
+    )
+    assert result.startswith(
+        "Telegram acknowledged scheduled forward requests for 3 IDs from source to "
+        "destination; of the 2 destination IDs Telegram returned, 1 sent immediately, "
+        "1 scheduled at 2099-05-01T14:30:00+00:00."
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_later_batch_still_reports_earlier_immediate_sends(client):
+    ids = list(range(1, 151))
+    client.album = [types.Message(id=i, peer_id=types.PeerChannel(11)) for i in ids]
+    first_batch = _sent_now_updates(0)
+    calls = []
+
+    def updates(request):
+        calls.append(request)
+        if len(calls) == 2:
+            raise errors.ChatWriteForbiddenError(None)
+        return first_batch(request)
+
+    client.build_updates = updates
+    result = await messages.forward_messages("source", ids, "destination", schedule_date=FUTURE)
+    assert len(calls) == 2
+    assert "error" in result.lower()
+    assert f"Telegram acknowledged requests for source message IDs {ids[:100]}." in result
+    assert (
+        "Telegram sent destination message IDs [900] immediately instead of scheduling them."
+        in result
+    )
+    assert result.endswith("Check the destination before retrying an unconfirmed batch.")
