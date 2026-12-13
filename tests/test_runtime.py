@@ -11,7 +11,17 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData, ToolAnnotations
 from telethon.sessions import MemorySession, SQLiteSession
-from telethon.tl.types import Channel, Chat, PeerUser, User
+from telethon.tl.types import (
+    Channel,
+    Chat,
+    MessageReactions,
+    PeerUser,
+    ReactionCount,
+    ReactionCustomEmoji,
+    ReactionEmoji,
+    ReactionPaid,
+    User,
+)
 
 import main
 from telegram_mcp import runtime
@@ -1308,6 +1318,47 @@ def test_message_formatting_sender_and_engagement_helpers():
 def test_engagement_formats_preserve_zero_and_missing_values(message, expected, text):
     assert runtime.get_engagement_dict(message) == expected
     assert runtime.get_engagement_info(message) == text
+
+
+def _reactions(*counts):
+    return MessageReactions(results=list(counts))
+
+
+@pytest.mark.parametrize(
+    ("reactions", "expected"),
+    [
+        (
+            _reactions(
+                ReactionCount(reaction=ReactionEmoji(emoticon="👍"), count=4),
+                ReactionCount(reaction=ReactionEmoji(emoticon="🔥"), count=2, chosen_order=0),
+            ),
+            {"reactions": 6, "my_reaction": "🔥"},
+        ),
+        (
+            _reactions(
+                ReactionCount(
+                    reaction=ReactionCustomEmoji(document_id=5368324170671202286),
+                    count=1,
+                    chosen_order=1,
+                ),
+                ReactionCount(reaction=ReactionEmoji(emoticon="❤"), count=3, chosen_order=0),
+                ReactionCount(reaction=ReactionPaid(), count=5, chosen_order=2),
+            ),
+            {"reactions": 9, "my_reaction": "❤ custom:5368324170671202286 paid"},
+        ),
+        (
+            _reactions(ReactionCount(reaction=ReactionEmoji(emoticon="👍"), count=4)),
+            {"reactions": 4},
+        ),
+    ],
+)
+def test_engagement_dict_reports_own_reactions(reactions, expected):
+    message = SimpleNamespace(reactions=reactions)
+    assert runtime.get_engagement_dict(message) == expected
+    if "my_reaction" in expected:
+        assert f"my_reaction:{expected['my_reaction']}" in runtime.get_engagement_info(message)
+    else:
+        assert "my_reaction" not in runtime.get_engagement_info(message)
 
 
 def test_log_and_format_error_returns_custom_and_generated_messages(caplog):
