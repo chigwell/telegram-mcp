@@ -96,6 +96,9 @@ Set these options in `.env` or the server process environment. The [example envi
 | Work with media and channels | [Inspect a video](https://docs.telegram-mcp.com/reference/view_video/) · [Read channel statistics](https://docs.telegram-mcp.com/reference/get_channel_stats/) |
 | Report unwanted incoming chats | [Report spam](https://docs.telegram-mcp.com/reference/report_spam/) · [Delete chat history](https://docs.telegram-mcp.com/reference/delete_chat_history/) |
 | Follow new messages | [Wait for events](https://docs.telegram-mcp.com/reference/wait_for_events/) · [Enable the incoming feed](https://docs.telegram-mcp.com/reference/enable_incoming_feed/) |
+| Manage Telegram Business shortcuts | [List quick replies](https://docs.telegram-mcp.com/reference/get_quick_replies/) · [Create or edit a single-message shortcut](https://docs.telegram-mcp.com/reference/set_quick_reply/) |
+| Open a Mini App | [Inspect buttons](https://docs.telegram-mcp.com/reference/list_inline_buttons/) · [Open the selected app](https://docs.telegram-mcp.com/reference/press_inline_button/) · [Keep the view active](https://docs.telegram-mcp.com/reference/prolong_web_view/) |
+| Transfer large media over loopback HTTP | [Configure local transfers](docs/configuration.md#local-media-transfers) · [Stream an attachment](https://docs.telegram-mcp.com/reference/prepare_media_stream/) · [Send an MP4 document](https://docs.telegram-mcp.com/reference/send_local_document/) |
 
 The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every registered tool with its parameters and input schema.
 
