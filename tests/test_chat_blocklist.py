@@ -254,17 +254,20 @@ async def test_blocklist_filters_reads_but_does_not_block_actions(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["forward_message", "forward_messages"])
-async def test_forward_from_blocked_chat_is_refused(monkeypatch, tool_name):
+@pytest.mark.parametrize(("blocked", "resolved"), [("42", []), ("@source", [42])])
+async def test_forward_from_blocked_chat_is_refused(monkeypatch, tool_name, blocked, resolved):
     from telegram_mcp.tools import messages
 
-    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@source")
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", blocked)
     calls = []
+    resolution_calls = []
 
     class Client:
         async def forward_messages(self, *args, **kwargs):
             calls.append(args)
 
     async def resolve(identifier, client):
+        resolution_calls.append(identifier)
         return User(id=42, username="source") if identifier == 42 else User(id=43)
 
     monkeypatch.setattr(messages, "get_client", lambda account=None: Client())
@@ -276,6 +279,7 @@ async def test_forward_from_blocked_chat_is_refused(monkeypatch, tool_name):
     with pytest.raises(runtime.ToolError, match="blocked"):
         await getattr(messages, tool_name)(**kwargs)
     assert not calls
+    assert resolution_calls == resolved
 
 
 @pytest.mark.asyncio
