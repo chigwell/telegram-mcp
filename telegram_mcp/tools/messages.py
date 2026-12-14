@@ -1783,64 +1783,39 @@ async def list_messages(
         # Searching ignores reply_to in Telethon, so a search is filtered, not threaded.
         thread = topic_thread_kwargs(entity, effective)
         if search_query:
-            # With search, Telethon sends offset_date as messages.search
-            # max_date ("sending date smaller than") on the first request only
-            # and pages by offset_id after that, so walking newest -> oldest
-            # starts at to_date instead of at the newest match. What must not
-            # be combined with search is reverse=True (max_date then cuts off
-            # the direction being walked). The client-side checks below stay
-            # as a safety net in case the server ignores max_date.
+            # Search walks newest to oldest; offset_date is an exclusive max_date.
             params["search"] = search_query
             if to_date_obj:
-                # Next midnight exactly: whole seconds, so to_date stays inclusive.
                 params["offset_date"] = to_date_obj + timedelta(microseconds=1)
+        elif from_date_obj:
+            # Walk oldest to newest from the start of the day.
+            params.update(offset_date=from_date_obj, reverse=True, **thread)
+        elif to_date_obj:
+            # Walk newest to oldest from the end of the day.
+            params.update(offset_date=to_date_obj + timedelta(microseconds=1), **thread)
+
+        if search_query or from_date_obj or to_date_obj:
             messages = []
-            async for msg in cl.iter_messages(entity, **params):  # newest -> oldest
-                if to_date_obj and msg.date > to_date_obj:
-                    continue
-                if from_date_obj and msg.date < from_date_obj:
-                    break
+            async for msg in cl.iter_messages(entity, **params):
+                if search_query:
+                    # Retain client-side checks if the server ignores max_date.
+                    if to_date_obj and msg.date > to_date_obj:
+                        continue
+                    if from_date_obj and msg.date < from_date_obj:
+                        break
+                elif from_date_obj:
+                    if to_date_obj and msg.date > to_date_obj:
+                        break
+                    if msg.date < from_date_obj:
+                        continue
                 if not in_allowed_topics(msg, effective):
                     continue
                 messages.append(msg)
                 if len(messages) >= limit:
                     break
-
         else:
-            # Use server-side iteration when only date bounds are present
-            # (no search) to avoid over-fetching.
-            if from_date_obj or to_date_obj:
-                messages = []
-                if from_date_obj:
-                    # Walk forward from start date (oldest -> newest)
-                    async for msg in cl.iter_messages(
-                        entity, offset_date=from_date_obj, reverse=True, **thread
-                    ):
-                        if to_date_obj and msg.date > to_date_obj:
-                            break
-                        if msg.date < from_date_obj:
-                            continue
-                        if not in_allowed_topics(msg, effective):
-                            continue
-                        messages.append(msg)
-                        if len(messages) >= limit:
-                            break
-                else:
-                    # Only upper bound: walk backward from end bound
-                    async for msg in cl.iter_messages(
-                        # offset_date is exclusive; +1µs makes to_date inclusive
-                        entity,
-                        offset_date=to_date_obj + timedelta(microseconds=1),
-                        **thread,
-                    ):
-                        if not in_allowed_topics(msg, effective):
-                            continue
-                        messages.append(msg)
-                        if len(messages) >= limit:
-                            break
-            else:
-                messages = await cl.get_messages(entity, limit=limit, **params, **thread)
-                messages = keep_allowed_topics(messages, effective)
+            messages = await cl.get_messages(entity, limit=limit, **params, **thread)
+            messages = keep_allowed_topics(messages, effective)
 
         if not messages:
             return "No messages found matching the criteria."
