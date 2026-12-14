@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import time
@@ -6,7 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from starlette.requests import Request
-from telethon import errors, functions, types
+from telethon import TelegramClient, errors, functions, types
+from telethon.sessions import MemorySession
 
 from telegram_mcp.tools import local_document as doc
 
@@ -52,6 +54,9 @@ def delivery(tmp_path, monkeypatch):
         document=Obj(id=77, size=8),
     )
     client = AsyncMock(return_value=True)
+    client._sender = Obj(send=client)
+    client._flood_waited_requests = {}
+    client._call = lambda sender, request: sender.send(request)
     client.send_file.return_value = message
     client.get_messages.return_value = message
     monkeypatch.setattr(doc.runtime, "get_client", lambda account: client)
@@ -294,16 +299,375 @@ async def test_untrusted_or_expired_grant_and_blocked_chat_cannot_send(delivery,
 
 
 @pytest.mark.asyncio
-async def test_big_parts_have_exact_offsets_and_count(delivery):
-    import io
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_small_part_and_logical_send_use_separate_budgets(delivery, monkeypatch, enabled):
+    monkeypatch.setenv("TELEGRAM_FLOODGATE", "1" if enabled else "0")
+    gate, _ = doc.runtime._floodgate()
 
+    async def save(request):
+        assert isinstance(request, functions.upload.SaveFilePartRequest)
+        usage = gate.snapshot("sample")["categories"]
+        assert usage["send"]["used"] == usage["default"]["used"] == int(enabled)
+        return True
+
+    delivery.client.side_effect = save
+    await send(delivery)
+    delivery.client.send_file.assert_awaited_once()
+
+
+def set_document(d, data):
+    d.file.write_bytes(data)
+    d.sha = hashlib.sha256(data).hexdigest()
+    grant = json.loads(d.grant.read_text())
+    grant.update(size=len(data), sha256=d.sha)
+    d.grant.write_text(json.dumps(grant))
+    d.client.send_file.return_value.document.size = len(data)
+
+
+@pytest.mark.asyncio
+async def test_big_parts_have_exact_offsets_and_count_across_budget_wait(delivery, monkeypatch):
     d = delivery
     data = b"x" * (10 * 1024**2) + b"tail"
-    sha = hashlib.sha256(data).hexdigest()
-    uploaded = await doc._upload(d.client, io.BytesIO(data), d.file.name, len(data), sha, d.ctx)
+    set_document(d, data)
+    now = 0
+    monkeypatch.setattr(doc, "time", Obj(time=time.time, monotonic=lambda: now))
+    gate = doc.runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    doc.runtime._floodgate()
+    monkeypatch.setattr(doc.runtime, "_floodgate_gate", gate)
+    assert gate.try_acquire("sample", "default", slots=992) == 0
+    chunks = []
+
+    async def save(request):
+        if isinstance(request, functions.help.GetAppConfigRequest):
+            return app_config()
+        assert isinstance(request, functions.upload.SaveBigFilePartRequest)
+        used = gate.snapshot("sample")["categories"]["default"]["used"]
+        assert used == (992 + len(chunks)) % 1000 + 1
+        chunks.append(request)
+        return True
+
+    async def advance(delay):
+        nonlocal now
+        assert delay == 60 and len(chunks) == 8
+        d.client.send_file.assert_not_awaited()
+        now += delay
+
+    d.client.side_effect = save
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    await send(d)
+    assert now == 60 and gate.snapshot("sample")["categories"]["default"]["used"] == 13
+    d.client.send_file.assert_awaited_once()
+    d.client.get_messages.assert_awaited_once()
+    uploaded = d.client.send_file.await_args.args[1]
     assert isinstance(uploaded, types.InputFileBig)
-    chunks = [c.args[0] for c in d.client.await_args_list]
     assert [r.file_part for r in chunks] == list(range(21))
     assert {r.file_total_parts for r in chunks} == {21}
     assert {r.file_id for r in chunks} == {uploaded.id}
     assert b"".join(r.bytes for r in chunks) == data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rpc_seconds, sleeps", [(3, [2]), (6, [])])
+async def test_budget_wait_includes_time_spent_draining_in_flight_parts(
+    delivery, monkeypatch, rpc_seconds, sleeps
+):
+    set_document(delivery, bytes(doc.BLOCK + 1))
+    now = 0
+    gate = doc.runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    doc.runtime._floodgate()
+    monkeypatch.setattr(doc.runtime, "_floodgate_gate", gate)
+    assert gate.try_acquire("sample", "default", slots=999) == 0
+    now = 55
+    expires = json.loads(delivery.grant.read_text())["expires"]
+    clock = Obj(time=lambda: expires - 65 + now, monotonic=lambda: now)
+    monkeypatch.setattr(doc, "time", clock)
+    dispatched = []
+    delays = []
+    yield_control = asyncio.sleep
+
+    async def save(request):
+        nonlocal now
+        dispatched.append((request.file_part, now))
+        if request.file_part == 0:
+            # The other part sees a five-second deferral while this RPC is pending.
+            await yield_control(0)
+            now += rpc_seconds
+        return True
+
+    async def advance(delay):
+        nonlocal now
+        delays.append(delay)
+        now += delay
+
+    delivery.client.side_effect = save
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    await send(delivery)
+    assert delays == sleeps
+    assert dispatched == [(0, 55), (1, max(60, 55 + rpc_seconds))]
+    delivery.client.send_file.assert_awaited_once()
+    delivery.client.get_messages.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires_early", [False, True])
+async def test_telethon_upload_retry_requires_a_slot_before_expiry(
+    delivery, monkeypatch, expires_early
+):
+    now = 0
+    gate = doc.runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    doc.runtime._floodgate()
+    monkeypatch.setattr(doc.runtime, "_floodgate_gate", gate)
+    assert gate.try_acquire("sample", "default", slots=999) == 0
+    attempts = []
+
+    async def save(request, **kwargs):
+        attempts.append((request.file_part, now))
+        if len(attempts) == 1:
+            raise errors.ServerError(request, "temporary", 500)
+        return True
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash", request_retries=1)
+    client._sender.send = save
+    client.send_file = delivery.client.send_file
+    client.get_messages = delivery.client.get_messages
+    monkeypatch.setattr(doc.runtime, "get_client", lambda account: client)
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    if expires_early:
+        grant = json.loads(delivery.grant.read_text())
+        grant["expires"] = time.time() + 30
+        delivery.grant.write_text(json.dumps(grant))
+        with pytest.raises(doc._NotSent, match="expires"):
+            await send(delivery)
+        assert attempts == [(0, 0)]
+        client.send_file.assert_not_awaited()
+        return
+    await send(delivery)
+    assert attempts == [(0, 0), (0, 60)]
+    client.send_file.assert_awaited_once()
+    client.get_messages.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_upload_retry_observes_short_flood_received_while_waiting_for_budget(
+    delivery, monkeypatch
+):
+    set_document(delivery, bytes(doc.BLOCK + 1))
+    epoch, now = time.time(), 0
+    gate = doc.runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    doc.runtime._floodgate()
+    monkeypatch.setattr(doc.runtime, "_floodgate_gate", gate)
+    assert gate.try_acquire("sample", "default", slots=998) == 0
+    now = 55
+    monkeypatch.setattr(time, "time", lambda: epoch + now)
+    both_started = asyncio.Event()
+    retry_waiting = asyncio.Event()
+    flood_received = asyncio.Event()
+    resume = asyncio.Event()
+    attempts = []
+
+    async def save(request, **kwargs):
+        attempts.append((request.file_part, now))
+        if len(attempts) == 1:
+            await both_started.wait()
+            raise errors.ServerError(request, "temporary", 500)
+        if len(attempts) == 2:
+            both_started.set()
+            await retry_waiting.wait()
+            raise errors.FloodPremiumWaitError(request, capture=30)
+        return True
+
+    async def advance(delay):
+        nonlocal now
+        if delay == 3:
+            # The other part receives a short wait at t=58, before the slot opens at t=60.
+            now = 58
+            retry_waiting.set()
+            await flood_received.wait()
+            now = 60
+            resume.set()
+        elif delay == 30:
+            flood_received.set()
+            await resume.wait()
+            now = 88
+        else:
+            if delay == 28:
+                assert gate.snapshot("sample")["categories"]["default"]["used"] == 2
+            now += delay
+
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash", request_retries=1)
+    client._sender.send = save
+    client.send_file = delivery.client.send_file
+    client.get_messages = delivery.client.get_messages
+    monkeypatch.setattr(doc.runtime, "get_client", lambda account: client)
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    await asyncio.wait_for(send(delivery), timeout=2)
+    assert attempts == [(0, 55), (1, 55), (0, 88), (1, 88)]
+    assert gate.snapshot("sample")["categories"]["default"]["used"] == 4
+    client.send_file.assert_awaited_once()
+    client.get_messages.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [True, False])
+async def test_upload_only_increases_backoff_for_a_new_server_wait(delivery, monkeypatch, cached):
+    gate, _ = doc.runtime._floodgate()
+    doc.runtime._record_account_flood("upload_file", "sample", 90)
+    assert gate.snapshot("sample")["flood_multiplier"] == 2
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash")
+    if cached:
+        key = functions.upload.SaveFilePartRequest.CONSTRUCTOR_ID
+        client._flood_waited_requests[key] = time.time() + 90
+    client._sender.send = AsyncMock(side_effect=errors.FloodWaitError(request=None, capture=90))
+    client.send_file = delivery.client.send_file
+    monkeypatch.setattr(doc.runtime, "get_client", lambda account: client)
+    monkeypatch.setattr(doc.runtime.mcp, "get_context", lambda: delivery.ctx)
+
+    result = await doc.runtime.mcp.call_tool(
+        "send_local_document", {"chat_id": 101, "account": "sample", "sha256": delivery.sha}
+    )
+    assert result.isError and result.meta["telegram_mcp/delivery"] == "not_sent"
+    assert "waiting 300 seconds" in result.content[0].text
+    assert client._sender.send.await_count == int(not cached)
+    assert gate.snapshot("sample")["flood_multiplier"] == (2 if cached else 4)
+    client.send_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("waits", [(90, 1800), (1800, 90)])
+async def test_parallel_upload_keeps_the_longest_server_wait(
+    delivery, monkeypatch, enabled, waits
+):
+    set_document(delivery, bytes(doc.BLOCK + 1))
+    monkeypatch.setenv("TELEGRAM_FLOODGATE", "1" if enabled else "0")
+    epoch, now = time.time(), 0
+    gate, breaker = doc.runtime._floodgate()
+    monkeypatch.setattr(breaker, "_time", lambda: now)
+    monkeypatch.setattr(time, "time", lambda: epoch + now)
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash")
+    client.send_file = delivery.client.send_file
+    monkeypatch.setattr(doc.runtime, "get_client", lambda account: client)
+    monkeypatch.setattr(doc.runtime.mcp, "get_context", lambda: delivery.ctx)
+    loop = asyncio.get_running_loop()
+    pending = []
+
+    def save(request, **kwargs):
+        future = loop.create_future()
+        pending.append((request, future))
+        if len(pending) == 2:
+            # Both replies reach the sender before either upload task resumes.
+            for (rpc, reply), seconds in zip(pending, waits):
+                loop.call_soon(reply.set_exception, errors.FloodWaitError(rpc, capture=seconds))
+        return future
+
+    client._sender.send = save
+    result = await asyncio.wait_for(
+        doc.runtime.mcp.call_tool(
+            "send_local_document", {"chat_id": 101, "account": "sample", "sha256": delivery.sha}
+        ),
+        timeout=2,
+    )
+    assert result.isError and result.meta["telegram_mcp/delivery"] == "not_sent"
+    assert "1800 seconds" in result.content[0].text
+    assert [rpc.file_part for rpc, _ in pending] == [0, 1]
+    client.send_file.assert_not_awaited()
+    assert gate.snapshot("sample")["flood_multiplier"] == (4 if enabled else 1)
+    now = 301
+    cooldown = breaker.cooldown_remaining("send_local_document", "sample")
+    assert cooldown == (1499 if enabled else None)
+    with pytest.raises(errors.FloodWaitError) as wait:
+        await asyncio.wait_for(client(pending[0][0]), timeout=2)
+    assert wait.value.seconds == 1499
+    assert len(pending) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("short_grant", [False, True])
+@pytest.mark.parametrize("flood", [errors.FloodWaitError, errors.FloodPremiumWaitError])
+async def test_part_flood_stops_retries_and_takes_priority_over_local_expiry(
+    delivery, monkeypatch, short_grant, flood
+):
+    set_document(delivery, bytes(doc.BLOCK + 1))
+    if short_grant:
+        grant = json.loads(delivery.grant.read_text())
+        grant["expires"] = time.time() + 30
+        delivery.grant.write_text(json.dumps(grant))
+    now = 0
+    gate = doc.runtime.TelegramRateLimitGate(
+        time_func=lambda: now, jitter_func=lambda *_: 0, flood_backoff=True
+    )
+    _, breaker = doc.runtime._floodgate()
+    monkeypatch.setattr(doc.runtime, "_floodgate_gate", gate)
+    monkeypatch.setattr(breaker, "_time", lambda: now)
+    assert gate.try_acquire("sample", "default", slots=998) == 0
+    started = asyncio.Event()
+    retrying = asyncio.Event()
+    attempts = []
+    yield_control = asyncio.sleep
+
+    async def save(request, **kwargs):
+        attempts.append(request.file_part)
+        if request.file_part == 1:
+            started.set()
+            await retrying.wait()
+            raise flood(request=request, capture=90)
+        if len(attempts) == 1:
+            await started.wait()
+            raise errors.ServerError(request, "temporary", 500)
+        return True
+
+    async def advance(delay):
+        nonlocal now
+        if delay == 2:
+            # Telethon retries the server error. A short grant cannot cover the next slot.
+            retrying.set()
+        else:
+            assert delay == 58
+            await yield_control(0)
+        now += delay
+
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash", request_retries=1)
+    client._sender.send = save
+    client.send_file = delivery.client.send_file
+    monkeypatch.setattr(doc.runtime, "get_client", lambda account: client)
+    monkeypatch.setattr(doc.runtime.mcp, "get_context", lambda: delivery.ctx)
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    result = await asyncio.wait_for(
+        doc.runtime.mcp.call_tool(
+            "send_local_document", {"chat_id": 101, "account": "sample", "sha256": delivery.sha}
+        ),
+        timeout=2,
+    )
+    assert attempts == [0, 1]
+    assert result.isError and result.meta["telegram_mcp/delivery"] == "not_sent"
+    assert "waiting 300 seconds" in result.content[0].text
+    assert breaker.cooldown_remaining("send_local_document", "sample") == 300
+    assert gate.snapshot("sample")["flood_multiplier"] == 2
+    client.send_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_cancel_or_grant_expiry_during_budget_wait_prevents_send(
+    delivery, monkeypatch, cancel
+):
+    d = delivery
+    gate, _ = doc.runtime._floodgate()
+    assert gate.try_acquire("sample", "default", slots=1000) == 0
+
+    async def interrupt(delay):
+        if cancel:
+            raise asyncio.CancelledError
+        monkeypatch.setattr(doc, "time", Obj(time=lambda: time.time() + 601))
+        gate.reset()
+
+    monkeypatch.setattr(asyncio, "sleep", interrupt)
+    with pytest.raises(asyncio.CancelledError if cancel else doc._NotSent):
+        await send(d)
+    assert not d.grant.exists()
+    d.client.assert_not_awaited()
+    d.client.send_file.assert_not_awaited()

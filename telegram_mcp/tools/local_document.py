@@ -18,7 +18,14 @@ from telethon import functions, helpers, types
 
 from telegram_mcp import runtime
 from telegram_mcp.tools.folders import _positive_config_number
-from telegram_mcp.tools.media_stream import BLOCK, MAX_BYTES, _load_grant, _local
+from telegram_mcp.tools.media_stream import (
+    BLOCK,
+    MAX_BYTES,
+    _load_grant,
+    _local,
+    _PartClient,
+    _part_wait,
+)
 
 WINDOW = 6
 SMALL_FILE_BYTES = 10 * 1024**2
@@ -37,6 +44,7 @@ class _NotSent(ToolError):
 class _Grant:
     file: Path
     info: os.stat_result
+    account: str
     source: Path
     size: int
     expires: float
@@ -72,7 +80,7 @@ def _read_grant(account, chat_id, sha256):
             or not 0 < row["size"] <= MAX_BYTES
         ):
             raise ValueError
-        return _Grant(grant, info, path, row["size"], row["expires"])
+        return _Grant(grant, info, account, path, row["size"], row["expires"])
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         raise _NotSent("Missing or invalid one-use document grant.") from None
 
@@ -107,8 +115,122 @@ def _digest(src):
     return sha.hexdigest()
 
 
-async def _upload(client, src, name, size, expected, ctx):
+def _check_upload(grant):
+    if time.time() >= grant.expires:
+        raise _NotSent("Grant expired before send.")
+    if wait := runtime._transfer_cooldown("send_local_document", grant.account):
+        raise _NotSent(runtime._floodgate_rate_limited_message("send_local_document", wait))
+
+
+async def _wait_for_slot(grant, wait):
+    if time.time() + wait >= grant.expires:
+        raise _NotSent("Document grant expires before the next upload slot.")
+    await asyncio.sleep(wait)
+
+
+class _DeferredPart(Exception):
+    """Only undispatched parts can be rescheduled outside Telethon's retry loop."""
+
+
+class _WindowSender:
+    """Keep dispatched parts alive until Telethon receives all their replies."""
+
+    def __init__(self, sender):
+        self.sender = sender
+        self.in_flight = set()
+        self.flood = None
+        self.deadline = 0
+
+    async def send(self, rpc, **kwargs):
+        task = asyncio.current_task()
+        self.in_flight.add(task)
+        try:
+            return await self.sender.send(rpc, **kwargs)
+        except runtime.FLOOD_WAIT_ERRORS as error:
+            if not self.flood or time.monotonic() + error.seconds > self.deadline:
+                raise
+            # Count this reply once, but keep Telethon from replacing a longer
+            # cached wait or sleeping to retry a part of an aborted upload.
+            runtime._floodgate_report_flood("send_local_document", error.seconds, error=error)
+            raise _NotSent(self.flood) from None
+        finally:
+            self.in_flight.remove(task)
+
+
+async def _save_part(client, grant, request, window):
+    started = False
+    retry_at = 0
+
+    async def admit(transport, rpc):
+        nonlocal started, retry_at
+        while True:
+            if window.flood:
+                raise _NotSent(window.flood)
+            _check_upload(grant)
+            # Only the logical send uses "send". Parts share the account's default budget.
+            wait = _part_wait(grant.account, transport, rpc)
+            if not wait:
+                started = True
+                return
+            if not started:
+                retry_at = time.monotonic() + wait
+                raise _DeferredPart
+            await _wait_for_slot(grant, wait)
+
+    try:
+        saved = await _PartClient(client, admit)._call(window, request)
+    except _DeferredPart:
+        return retry_at
+    if saved is not True:
+        raise _NotSent("Telegram rejected a document part.")
+    return 0
+
+
+async def _save_window(client, grant, requests):
+    tasks = []
+    window = _WindowSender(client._sender)
+
+    async def save(request):
+        try:
+            return await _save_part(client, grant, request, window)
+        except runtime.FLOOD_WAIT_ERRORS as error:
+            # Stop queued parts and retries immediately. An outstanding RPC
+            # can still report a longer wait, even if its future is already done.
+            window.deadline = time.monotonic() + error.seconds
+            window.flood = runtime.log_and_format_error("send_local_document", error)
+            for task in tasks:
+                if task is not asyncio.current_task() and task not in window.in_flight:
+                    task.cancel()
+
+    for request in requests:
+        if window.flood:
+            break
+        tasks.append(asyncio.create_task(save(request)))
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    if window.flood:
+        raise _NotSent(window.flood)
+    return results
+
+
+async def _save_parts(client, grant, requests):
+    while requests:
+        # Drain in-flight RPCs and surface any failure before waiting for deferred parts.
+        results = await _save_window(client, grant, requests)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if not (retry_at := max(results)):
+            return
+        # Other parts in this window may have taken longer than the deferral.
+        requests = [r for r, deadline in zip(requests, results) if deadline]
+        wait = retry_at - time.monotonic()
+        if wait > 0:
+            await _wait_for_slot(grant, wait)
+
+
+async def _upload(client, src, grant, expected, ctx):
     """Pipeline parts on the existing MTProto session. Never retry a send."""
+    name, size = grant.source.name, grant.size
     file_id = helpers.generate_random_long()
     count = (size + BLOCK - 1) // BLOCK
     sha = hashlib.sha256()
@@ -128,12 +250,7 @@ async def _upload(client, src, name, size, expected, ctx):
             else:
                 request = functions.upload.SaveBigFilePartRequest(file_id, i, count, data)
             requests.append(request)
-        results = await asyncio.gather(*(client(r) for r in requests), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-            if result is not True:
-                raise _NotSent("Telegram rejected a document part.")
+        await _save_parts(client, grant, requests)
         await ctx.report_progress(min(end * BLOCK, size), size)
     if src.read(1) or sha.hexdigest() != expected:
         raise _NotSent("Source changed during upload.")
@@ -181,8 +298,7 @@ async def send_local_document(chat_id: int, sha256: str, account: str, ctx: Cont
         ) from None
     except Exception as error:
         raise _NotSent(runtime.log_and_format_error("send_local_document", error)) from None
-    if time.time() >= grant.expires:
-        raise _NotSent("Grant expired before send.")
+    _check_upload(grant)
     message_id = await _send_and_verify(client, entity, uploaded, grant)
     return json.dumps(
         dict(message_id=message_id, size=grant.size, sha256=sha256, name=grant.source.name),
@@ -260,5 +376,5 @@ async def _prepare_upload(client, chat_id, grant, sha256, ctx):
             raise _NotSent("Invalid source.")
         if await asyncio.to_thread(_digest, src) != sha256:
             raise _NotSent("Source differs from grant.")
-        uploaded = await _upload(client, src, grant.source.name, grant.size, sha256, ctx)
+        uploaded = await _upload(client, src, grant, sha256, ctx)
     return entity, uploaded
