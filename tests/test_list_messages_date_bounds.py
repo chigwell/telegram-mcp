@@ -5,6 +5,7 @@ microsecond before the next midnight. A bound that is not a day is refused befor
 Telegram request is made.
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -87,3 +88,24 @@ async def test_invalid_bounds_are_refused_without_an_api_call(patch_client):
         == "Invalid to_date format. Use YYYY-MM-DD."
     )
     assert client.calls == [] and client.get_messages_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [None, "x"])
+async def test_date_range_filters_in_iteration_order_and_stops_at_limit(patch_client, search):
+    dates = [
+        MIDNIGHT - timedelta(seconds=1),
+        MIDNIGHT,
+        MIDNIGHT + timedelta(hours=1),
+        MIDNIGHT + timedelta(days=1),
+    ]
+    if search:
+        dates.reverse()
+    client = _RecordingClient([_msg(i, date) for i, date in enumerate(dates)])
+    patch_client(client)
+
+    result = await messages.list_messages(
+        chat_id=-1001, from_date=DAY, to_date=DAY, search_query=search, limit=1
+    )
+
+    assert [row["id"] for row in json.loads(result)["results"]] == [1]
