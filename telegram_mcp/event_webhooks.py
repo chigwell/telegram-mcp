@@ -95,6 +95,18 @@ def callback_url(url):
         raise EventError("Expected an HTTPS callback on port 443 without credentials or fragment.")
 
 
+async def _resolve_callback_ip(host, port):
+    addresses = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not addresses:
+        raise OSError("Callback has no addresses")
+    if not allow_private_webhooks():
+        for _, _, _, _, address in addresses:
+            ip = ipaddress.ip_address(address[0])
+            if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
+                raise EventError("Callback address is not public.", -32027, "connection_refused")
+    return addresses[0][4][0]
+
+
 async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
     """Resolve once, connect to a public IP, and verify TLS against the original host."""
     with anyio.fail_after(15):
@@ -110,19 +122,7 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
             host_header = host
             sni_host = host
         port = target.port or (443 if target.scheme == "https" else 80)
-        addresses = await asyncio.get_running_loop().getaddrinfo(
-            host, port, type=socket.SOCK_STREAM
-        )
-        if not addresses:
-            raise OSError("Callback has no addresses")
-        if not allow_private_webhooks():
-            for _, _, _, _, address in addresses:
-                ip = ipaddress.ip_address(address[0])
-                if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
-                    raise EventError(
-                        "Callback address is not public.", -32027, "connection_refused"
-                    )
-        ip = addresses[0][4][0]
+        ip = await _resolve_callback_ip(host, port)
         authority = "[" + ip + "]" if ":" in ip else ip
         default_port = 443 if target.scheme == "https" else 80
         if port != default_port:
@@ -203,7 +203,8 @@ class SubscriptionStore:
 
 
 class MessageSubscriptions:
-    def __init__(self, path, principals=None):
+    def __init__(self, path, principals=None, *, chatgpt_compat=False):
+        self.chatgpt_compat = chatgpt_compat
         self.store = SubscriptionStore(path)
         self.principals = principals
         self.store_lock = None
@@ -458,6 +459,8 @@ class MessageSubscriptions:
         async with self.lock:
             old = self.store.rows.pop(sub_id, None)
             if old is None:
+                if self.chatgpt_compat:
+                    return {}
                 raise EventError("Subscription not found.", -32023, data={"kind": "subscription"})
             self._save_or_restore_subscription(sub_id, old)
             task = self.tasks.pop(sub_id, None)
@@ -561,6 +564,10 @@ class MessageSubscriptions:
         return signing_secrets
 
     async def _control(self, sub_id, envelope, *, row=None):
+        # ChatGPT accepts application events and verification, not draft control frames.
+        if self.chatgpt_compat:
+            logger.info("MCP Events %s control frame suppressed for ChatGPT", envelope["type"])
+            return
         delivery_id = "msg_" + envelope["type"] + "_" + secrets.token_hex(16)
         body = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode()
         await self._send_delivery(sub_id, delivery_id, body, control_row=row)
@@ -568,7 +575,7 @@ class MessageSubscriptions:
     async def _deliver(self, sub_id, record):
         reader = self.readers.get(sub_id)
         event = log_event(record, self.safe_cursor(sub_id))
-        delivery_id = "msg_" + secrets.token_hex(16)
+        delivery_id = event["eventId"] if self.chatgpt_compat else "msg_" + secrets.token_hex(16)
         body = json.dumps(event, separators=(",", ":"), ensure_ascii=False).encode()
         try:
             await self._send_delivery(sub_id, delivery_id, body, record)

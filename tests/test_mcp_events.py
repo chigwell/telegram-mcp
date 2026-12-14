@@ -1088,3 +1088,107 @@ async def test_terminal_registration_rebinds_alias_as_fresh_subscribe(
     renewed = await manager.subscribe(p, "owner")
     assert first["id"] == renewed["id"]
     assert manager.store.rows[first["id"]]["arguments"]["chat_id"] == 999
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modern", [False, True])
+async def test_chatgpt_events_webhook_lifecycle(monkeypatch, tmp_path, modern):
+    monkeypatch.setenv("TELEGRAM_MCP_CHATGPT_EVENTS", "1")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    app = enabled_app(monkeypatch)
+    deliveries = []
+
+    async def callback(url, sub_id, delivery_id, body, secrets):
+        event = json.loads(body)
+        if event.get("type") == "verification":
+            return 200, json.dumps({"challenge": event["challenge"]}).encode()
+        deliveries.append((sub_id, delivery_id, event))
+        return 204, b""
+
+    monkeypatch.setattr(hooks, "post_webhook", callback)
+    async with (
+        app.app.router.lifespan_context(app.app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost:8765"
+        ) as client,
+    ):
+
+        async def call(method, arguments=None):
+            headers = http_headers()
+            if modern:
+                headers["MCP-Protocol-Version"] = "2026-07-28"
+                headers["Mcp-Method"] = method
+                if arguments and "name" in arguments:
+                    headers["Mcp-Name"] = arguments["name"]
+            return response_json(
+                await client.post(
+                    "/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": method,
+                        "params": arguments or {},
+                    },
+                )
+            )["result"]
+
+        initialization = (
+            await call("server/discover")
+            if modern
+            else await call(
+                "initialize",
+                {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            )
+        )
+        assert initialization["capabilities"]["events"] == {}
+        assert (await call("events/list"))["events"][0]["delivery"] == ["webhook"]
+
+        arguments = params()
+        sub_id = (await call("events/subscribe", arguments))["id"]
+        service = app.app.state.telegram_webhooks
+        await service._control(sub_id, {"type": "gap", "cursor": None})
+        await service._control(sub_id, {"type": "terminated", "error": {"code": -32024}})
+        events._append_event(record(1, out=True))
+        events._append_event(record(2, chat_id=456))
+        events._append_event(record(3))
+        await eventually(lambda: len(deliveries) == 1)
+        received_sub, header_id, event = deliveries[0]
+        assert received_sub == sub_id
+        assert header_id == event["eventId"]
+        assert event["data"]["message_id"] == 3
+        assert set(event["data"]) == {"account", "chat_id", "message_id", "timestamp"}
+        assert not event.get("type")
+
+        arguments["delivery"].pop("secret")
+        for _ in range(2):
+            result = await call("events/unsubscribe", arguments)
+            assert not (set(result) - {"resultType"})
+        assert sub_id not in service.store.rows
+
+
+def test_chatgpt_events_not_advertised_without_http_auth(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_MCP_CHATGPT_EVENTS", "1")
+    monkeypatch.delenv("TELEGRAM_MCP_HTTP_TOKEN", raising=False)
+    with TestClient(
+        enabled_app(monkeypatch, authenticated=False), base_url="http://localhost:8765"
+    ) as client:
+        response = client.post(
+            "/mcp",
+            headers=http_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            },
+        )
+        assert "events" not in response_json(response)["result"]["capabilities"]

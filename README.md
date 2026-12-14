@@ -88,6 +88,30 @@ Set these options in `.env` or the server process environment. The [example envi
 - **Recover an idle connection.** `TELEGRAM_CONNECTION_CHECK_INTERVAL=60` checks each account every 60 seconds and reconnects when needed. Checks are off by default. The minimum positive interval is 30 seconds.
 - **Catch up on missed messages.** `TELEGRAM_CATCH_UP_INTERVAL=120` separately asks Telegram for missed updates every two minutes. Periodic catch-up is off by default.
 
+### ChatGPT and Dot event subscriptions
+
+The `telegram.message.created` and `telegram.message.read` events can be exposed in a
+ChatGPT-compatible webhook mode. Run a long-lived Streamable HTTP server with authenticated
+`/mcp`, then set `TELEGRAM_MCP_CHATGPT_EVENTS=1`. This profile is off by default;
+it leaves the regular tools and legacy event clients unchanged when disabled.
+
+- Use an HTTPS endpoint with authentication the connecting plugin can provide.
+  This server's webhook registry uses `TELEGRAM_MCP_HTTP_TOKEN` to bind subscriptions
+  to an owner. Do not expose an unauthenticated endpoint or enable private callbacks
+  for this integration.
+- Persist `${XDG_STATE_HOME:-$HOME/.local/state}/telegram-mcp` on a private writable
+  volume. The directory contains callback URLs and signing secrets. Use one
+  server process per subscription store; the in-memory Telegram replay window
+  itself does not survive a server restart.
+- Rescan the MCP server in the ChatGPT plugin and subscribe to
+  `telegram.message.created` or `telegram.message.read` with a specific `account` and `chat_id`.
+  Outgoing messages are excluded by default, and webhook payloads contain only
+  IDs and a timestamp, not message text.
+
+See [MCP Events](https://developers.openai.com/plugins/build/mcp-events)
+for ChatGPT's subscription and callback contract. Do not turn off a fallback
+monitor until the configured plugin receives a real event.
+
 ## Tools and workflows
 
 | Task | Where to start |
