@@ -602,6 +602,55 @@ async def edit_chat_about(
 
 @mcp.tool(
     annotations=ToolAnnotations(
+        title="Set Chat Username",
+        openWorldHint=True,
+        destructiveHint=True,
+        idempotentHint=True,
+    )
+)
+@with_account(readonly=False)
+@validate_id("chat_id")
+@flood_category("admin_action")
+async def set_chat_username(
+    chat_id: Union[int, str], username: str, account: Optional[str] = None
+) -> str:
+    """
+    Set the public username (t.me/<username>) of a channel or supergroup you own.
+
+    Args:
+        chat_id: The ID or current username of the channel or supergroup.
+        username: New public username, with or without '@'. An empty string
+            removes the public username and makes the chat private.
+    """
+    try:
+        cl = get_client(account)
+        await ensure_connected(cl)
+        entity = await resolve_entity(chat_id, cl)
+        if not isinstance(entity, Channel):
+            return "Error: only channels and supergroups can have a public username."
+        username = username.lstrip("@")
+        await cl(functions.channels.UpdateUsernameRequest(channel=entity, username=username))
+        if not username:
+            return f"Chat {chat_id} is now private."
+        return f"Chat {chat_id} is now public at t.me/{username}."
+    except telethon.errors.rpcerrorlist.UsernameNotModifiedError:
+        return f"Chat {chat_id} already has this username."
+    except telethon.errors.rpcerrorlist.UsernameOccupiedError:
+        return "Error: this username is already taken."
+    except telethon.errors.rpcerrorlist.UsernamePurchaseAvailableError:
+        return "Error: this username is for sale on Fragment and cannot be set directly."
+    except telethon.errors.rpcerrorlist.UsernameInvalidError:
+        return "Error: this username is invalid."
+    except telethon.errors.rpcerrorlist.ChannelsAdminPublicTooMuchError:
+        return "Error: this account already owns the maximum number of public channels and groups."
+    except telethon.errors.rpcerrorlist.ChatAdminRequiredError:
+        return "Error: only the owner can change the public username."
+    except Exception as e:
+        return log_and_format_error("set_chat_username", e, chat_id=chat_id)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
         title="Delete Chat Photo", openWorldHint=True, destructiveHint=True, idempotentHint=True
     )
 )
@@ -1782,6 +1831,7 @@ __all__ = [
     "edit_chat_title",
     "edit_chat_photo",
     "edit_chat_about",
+    "set_chat_username",
     "delete_chat_photo",
     "promote_admin",
     "demote_admin",
