@@ -1465,7 +1465,8 @@ async def delete_scheduled_message(
 # How many recent messages are searched for a message that a fetch by id returned
 # without its reply_markup.
 _KEYBOARD_HISTORY_LIMIT = 30
-_URL_KINDS = frozenset({"url", "url_auth", "web_view", "web_app"})
+_URL_KINDS = frozenset({"url", "url_auth"})
+_WEB_APP_KINDS = frozenset({"web_view", "web_app"})
 
 
 async def _keyboard_message(cl, entity, message_id, limit):
@@ -1548,8 +1549,15 @@ async def list_inline_buttons(
         if not keyboard:
             return f"Message {target_message.id} does not contain inline buttons."
 
+        records = []
+        for button in keyboard.buttons:
+            record = button.record()
+            if button.kind in _WEB_APP_KINDS:
+                record["web_app"] = True
+            records.append(record)
+
         return format_tool_result(
-            [button.record() for button in keyboard.buttons],
+            records,
             metadata={
                 "message_id": target_message.id,
                 "date": target_message.date,
@@ -1624,8 +1632,11 @@ async def press_inline_button(
 ) -> str:
     """
     Press a callback or game button (see list_inline_buttons). Returns the bot's
-    answer as response, alert and url. URL and copy buttons return their URL or text
-    instead; buttons that need the 2FA password are refused.
+    answer as response, alert and url. A mini app (web_view / web_app) button is
+    opened instead and returns a signed web_app_url for a browser. If a
+    web_app_query_id is returned, the browser client must call prolong_web_view
+    with that ID every 60 seconds while open. URL and copy buttons return their
+    URL or text. Buttons that need the 2FA password are refused.
 
     Args:
         chat_id: Chat or bot where the inline keyboard exists.
@@ -1662,6 +1673,27 @@ async def press_inline_button(
         target_button, error = _choose_button(keyboard.buttons, button_text, button_index)
         if error:
             return error
+
+        if target_button.kind in _WEB_APP_KINDS:
+            button_type = target_button.raw.type
+            if target_button.kind == "web_app":
+                view = await cl(
+                    functions.messages.RequestSimpleWebViewRequest(
+                        bot=entity, platform="web", url=button_type.url
+                    )
+                )
+                return format_tool_result([], metadata={"web_app_url": view.url})
+            view = await cl(
+                functions.messages.RequestWebViewRequest(
+                    peer=entity, bot=entity, platform="web", url=button_type.url
+                )
+            )
+            metadata = {"web_app_url": view.url}
+            if view.query_id is not None:
+                # Preserve the signed 64-bit ID across JavaScript clients.
+                metadata["web_app_query_id"] = str(view.query_id)
+            return format_tool_result([], metadata=metadata)
+
         reason = _unpressable_reason(target_button)
         if reason:
             return reason
@@ -1710,6 +1742,32 @@ async def press_inline_button(
             button_text=button_text,
             button_index=button_index,
         )
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Prolong Web View", openWorldHint=True))
+@with_account(readonly=False)
+@validate_id("chat_id")
+async def prolong_web_view(chat_id: Union[int, str], query_id: str, account: str) -> str:
+    """Keep an open inline Mini App active for another 60 seconds.
+
+    Use the web_app_query_id from press_inline_button with the same account
+    and bot chat. Stop when the browser closes or Telegram ends the session.
+    """
+    try:
+        if not re.fullmatch(r"-?[0-9]{1,19}", query_id) or not -(2**63) <= int(query_id) < 2**63:
+            return "Invalid web_app_query_id."
+        cl = get_client(account)
+        bot = await resolve_entity(chat_id, cl)
+        active = await cl(
+            functions.messages.ProlongWebViewRequest(peer=bot, bot=bot, query_id=int(query_id))
+        )
+        if active:
+            return "Web view active."
+    except telethon.errors.QueryIdInvalidError:
+        pass
+    except Exception as error:
+        return log_and_format_error("prolong_web_view", error)
+    return "Web view expired. Close it and stop renewing."
 
 
 @mcp.tool(
@@ -5197,6 +5255,7 @@ __all__ = [
     "delete_scheduled_message",
     "list_inline_buttons",
     "press_inline_button",
+    "prolong_web_view",
     "list_messages",
     "get_message_context",
     "forward_message",

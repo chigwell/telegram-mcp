@@ -12,5 +12,8 @@ from telegram_mcp.tools.events import *  # noqa: F401
 from telegram_mcp.tools.communities import *  # noqa: F401
 from telegram_mcp.tools.custom_emoji import *  # noqa: F401
 from telegram_mcp.tools.stats import *  # noqa: F401
+from telegram_mcp.tools.quick_replies import *  # noqa: F401
+from telegram_mcp.tools import media_stream as _media_stream  # noqa: F401
+from telegram_mcp.tools import local_document as _local_document  # noqa: F401
 
 __all__ = [name for name in globals() if not name.startswith("_")]

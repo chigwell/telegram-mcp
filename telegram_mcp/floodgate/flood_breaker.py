@@ -131,6 +131,10 @@ class FloodCircuitBreaker:
             return None
         return open_until - now
 
+    def cooldown_remaining(self, operation: str, phone: str) -> float | None:
+        """Read a running suspension without claiming the next trial."""
+        return self._cooldown_remaining((operation, phone), self._time())
+
     def check(self, operation: str, phone: str | None) -> None:
         """Raise if this operation is suspended for this account.
 
@@ -166,7 +170,12 @@ class FloodCircuitBreaker:
             )
 
     def record_flood(
-        self, operation: str, phone: str | None, *, retry_after_sec: float | None = None
+        self,
+        operation: str,
+        phone: str | None,
+        *,
+        retry_after_sec: float | None = None,
+        respect_short_wait: bool = False,
     ) -> None:
         """Count a flood wait against this (operation, phone).
 
@@ -186,6 +195,12 @@ class FloodCircuitBreaker:
             else None
         )
         long_wait = wait_sec is not None and wait_sec > TRANSIENT_FLOOD_WAIT_MAX_SEC
+        # A transfer may surface a short wait when automatic sleeping is disabled.
+        # Keep that deadline without turning it into the full breaker cooldown.
+        if respect_short_wait and wait_sec is not None and not long_wait:
+            self._states[key] = _OPEN
+            self._open_until[key] = max(self._open_until.get(key, now), now + wait_sec)
+            return
         cooldown = max(self._cooldown_seconds, wait_sec) if long_wait else self._cooldown_seconds
 
         if state == _HALF_OPEN:

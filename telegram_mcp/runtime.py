@@ -6,6 +6,7 @@ import json
 import time
 import asyncio
 import logging
+import math
 import unicodedata
 import inspect
 
@@ -37,7 +38,13 @@ from mcp.types import ToolAnnotations  # noqa: F401 - used by tool decorators
 from mcp.shared.exceptions import McpError
 from pythonjsonlogger.json import JsonFormatter
 from telethon import TelegramClient, functions, types, utils
-from telethon.errors import AuthKeyDuplicatedError, FloodWaitError, BotMethodInvalidError, RPCError
+from telethon.errors import (
+    AuthKeyDuplicatedError,
+    BotMethodInvalidError,
+    FloodPremiumWaitError,
+    FloodWaitError,
+    RPCError,
+)
 from telethon.errors.rpcerrorlist import rpc_errors_dict
 from telethon.sessions import MemorySession, StringSession
 from telethon.tl.types import (
@@ -246,6 +253,10 @@ def _install_annotation_hook() -> None:
 
     async def annotated_handler(req):
         timeout = _tool_timeout_seconds()
+        # Only the one-use local sender needs a transfer window. Respect explicit operator limits.
+        tool_name = getattr(getattr(req, "params", None), "name", None)
+        if tool_name == "send_local_document" and not os.getenv("TELEGRAM_TOOL_TIMEOUT_SECONDS"):
+            timeout = 1800.0
         if timeout is None:
             response = await original_handler(req)
         else:
@@ -943,14 +954,26 @@ _chat_policy_action: ContextVar = ContextVar("chat_policy_action", default=None)
 # multi-hour-ban zone. Disable with TELEGRAM_FLOODGATE=0. Vendored from
 # https://github.com/axisrow/telethon-floodgate (see telegram_mcp/floodgate/).
 
+
+class _CachedFloodWait(Exception):
+    """Telethon's cache blocked a part before it reached the sender."""
+
+    def __init__(self, seconds: int):
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
+FLOOD_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError, _CachedFloodWait)
+_LOCAL_TRANSFERS = {"prepare_media_stream", "send_local_document"}
+# Both transfer commands read history before requesting a grant.
+_TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages"}
 _floodgate_gate: Optional[TelegramRateLimitGate] = None
 _floodgate_breaker: Optional[FloodCircuitBreaker] = None
 
-# The with_account wrapper knows the account label; log_and_format_error (the
-# only place a real FloodWaitError surfaces) does not — the contextvar bridges
-# that without touching any of the ~140 tool call sites.
+# The with_account wrapper knows the account label. Its error formatter
+# retrieves the label here without passing it through every tool.
 _CURRENT_ACCOUNT: ContextVar[Optional[str]] = ContextVar("current_account", default=None)
-# Set by _floodgate_report_flood when THIS completion hit a real FloodWait;
+# Set by _floodgate_report_flood when THIS completion hit a FloodWait;
 # consumed (and cleared) by _floodgate_settle. Sniffing result text instead
 # wedged the breaker on successful calls whose output merely quoted the
 # FloodWait reply prefix.
@@ -1043,9 +1066,12 @@ def try_floodgate_budget_admission(account: Optional[str], category: str) -> Opt
 def _floodgate_rate_limited_message(tool_name: str, retry_after: float) -> str:
     """Rate-limit string in the exact shape the FloodWait branch of
     log_and_format_error uses — it is the instruction agents already honor."""
-    wait_clause = (
-        f"{retry_after:.0f} seconds" if retry_after < 90 else f"{retry_after / 60:.1f} minutes"
-    )
+    if tool_name in _TRANSFER_RETRY_TOOLS:
+        wait_clause = f"{math.ceil(retry_after)} seconds"
+    else:
+        wait_clause = (
+            f"{retry_after:.0f} seconds" if retry_after < 90 else f"{retry_after / 60:.1f} minutes"
+        )
     # Same stable-code recipe as log_and_format_error, own FLOODGATE prefix.
     error_code = f"FLOODGATE-ERR-{zlib.crc32(tool_name.encode()) % 1000:03d}"
     return (
@@ -1055,6 +1081,9 @@ def _floodgate_rate_limited_message(tool_name: str, retry_after: float) -> str:
 
 
 def _record_breaker_flood(breaker: Any, operation: str, label: str, seconds: float) -> None:
+    if operation in _LOCAL_TRANSFERS:
+        breaker.record_flood(operation, label, retry_after_sec=seconds, respect_short_wait=True)
+        return
     try:
         breaker.record_flood(operation, label, retry_after_sec=seconds)
     except TypeError:
@@ -1064,18 +1093,25 @@ def _record_breaker_flood(breaker: Any, operation: str, label: str, seconds: flo
 def _floodgate_report_flood(
     tool_name: str, seconds: float, *, error: Optional[Exception] = None
 ) -> None:
-    """Feed a real FloodWaitError into the gate backoff and the breaker."""
+    """Mark the operation as paused and record its wait."""
     # Flag this completion before any guard: settle must treat the
     # FloodWait-shaped reply as a flood, never as a success.
     _FLOOD_SEEN.set(True)
-    if not _get_floodgate_enabled():
-        return
-    label = _CURRENT_ACCOUNT.get()
-    if not label:
+    _record_account_flood(tool_name, _CURRENT_ACCOUNT.get(), seconds, error=error)
+
+
+def _record_account_flood(
+    tool_name: str, label: Optional[str], seconds: float, *, error: Optional[Exception] = None
+) -> None:
+    """Record the wait even when a separate HTTP transfer outlives its MCP call."""
+    if not label or not _get_floodgate_enabled():
         return
     try:
+        label = canonical_account_label(label)
         gate, breaker = _floodgate()
-        gate.note_flood(label, seconds)
+        # A cached wait pauses this tool without counting a second server response.
+        if not isinstance(error, _CachedFloodWait):
+            gate.note_flood(label, seconds)
         _record_breaker_flood(breaker, tool_name, label, seconds)
         req = getattr(error, "request", None) if error is not None else None
         if (
@@ -1085,6 +1121,14 @@ def _floodgate_report_flood(
             _record_breaker_flood(breaker, "resolve_username", label, seconds)
     except Exception:
         pass
+
+
+def _transfer_cooldown(tool_name: str, label: Optional[str]) -> Optional[float]:
+    """Read the actual retry delay without claiming a breaker trial."""
+    if tool_name not in _TRANSFER_RETRY_TOOLS or not label or not _get_floodgate_enabled():
+        return None
+    _, breaker = _floodgate()
+    return breaker.cooldown_remaining(tool_name, canonical_account_label(label))
 
 
 def _floodgate_settle(tool_name: str, label: Optional[str], result: Any) -> None:
@@ -1107,6 +1151,9 @@ def _floodgate_settle(tool_name: str, label: Optional[str], result: Any) -> None
         return
     try:
         _, breaker = _floodgate()
+        # A concurrent metadata lookup cannot confirm that file transfers have recovered.
+        if tool_name in _LOCAL_TRANSFERS and breaker.cooldown_remaining(tool_name, label):
+            return
         breaker.record_success(tool_name, label)
     except Exception:
         pass
@@ -1139,7 +1186,13 @@ def category_for_tool(tool_name: str) -> str:
     return TOOL_CATEGORIES.get(tool_name, "default")
 
 
-def with_account(readonly=False, *, returns_chat_data=False):
+def _rate_limit_reply(message, error_type):
+    if error_type is not None:
+        raise error_type(message) from None
+    return message
+
+
+def with_account(readonly=False, *, returns_chat_data=False, rate_limit_error=None):
     """Decorator that adds multi-account support to MCP tools.
 
     - In single-mode: always uses the sole client, no output tagging.
@@ -1153,7 +1206,11 @@ def with_account(readonly=False, *, returns_chat_data=False):
     The wrapped function must accept ``account: str = None`` and use
     ``get_client(account)`` internally to obtain the TelegramClient.
     Set ``returns_chat_data`` for read tools that require an explicit account.
+    Single-account tools may specify an exception class for pre-dispatch rate limits.
     """
+
+    # Only the initial gate can guarantee that the tool never started.
+    in_flight_error = ToolError if rate_limit_error is not None else None
 
     def decorator(fn):
         @wraps(fn)
@@ -1180,7 +1237,8 @@ def with_account(readonly=False, *, returns_chat_data=False):
                     if not suspended:
                         # No call was made: release a breaker trial this check granted.
                         _floodgate_settle(fn.__name__, gate_label, "")
-                    return _floodgate_rate_limited_message(fn.__name__, seconds)
+                    message = _floodgate_rate_limited_message(fn.__name__, seconds)
+                    return _rate_limit_reply(message, rate_limit_error)
 
                 account_token = _CURRENT_ACCOUNT.set(gate_label)
                 try:
@@ -1193,7 +1251,8 @@ def with_account(readonly=False, *, returns_chat_data=False):
                                 return "Action response omitted because the chat is blocklisted."
                             return result
                         except TelegramRateLimitedError as exc:
-                            return log_and_format_error(fn.__name__, exc)
+                            message = log_and_format_error(fn.__name__, exc)
+                            return _rate_limit_reply(message, in_flight_error)
                         finally:
                             _floodgate_settle(fn.__name__, gate_label, result)
 
@@ -1870,11 +1929,8 @@ class ChatAccessDeniedError(Exception):
 
 
 def _is_flood_wait(error: Exception) -> bool:
-    """True for Telethon FloodWaitError."""
-    try:
-        return isinstance(error, FloodWaitError)
-    except Exception:  # telethon missing or moved — not this helper's problem
-        return False
+    """Recognize both regular and premium transfer waits."""
+    return isinstance(error, FLOOD_WAIT_ERRORS)
 
 
 def _is_schema_drift(error: Exception) -> bool:
@@ -1898,6 +1954,25 @@ def _telegram_error_name(error: RPCError) -> Optional[str]:
     if isinstance(name, str) and _TELEGRAM_ERROR_NAME_RE.fullmatch(name):
         return name
     return None
+
+
+def _flood_wait_message(
+    function_name: str, error: Exception, error_code: str, user_message: Optional[str]
+) -> str:
+    seconds = getattr(error, "seconds", None) or 0
+    _floodgate_report_flood(function_name, seconds, error=error)
+    logger.warning("Telegram FloodWait; retry only after the reported delay.")
+    # A missing delivery confirmation requires checking the chat, never a send retry.
+    if user_message:
+        return user_message
+    cooldown = _transfer_cooldown(function_name, _CURRENT_ACCOUNT.get())
+    if cooldown is not None and cooldown > seconds:
+        return _floodgate_rate_limited_message(function_name, cooldown)
+    wait_clause = f"{seconds} seconds" if seconds > 0 else "an unknown duration"
+    return (
+        f"{_FLOOD_WAIT_REPLY_PREFIX}: Telegram requires waiting {wait_clause} "
+        f"before repeating this operation. Do NOT retry immediately (code: {error_code})."
+    )
 
 
 def log_and_format_error(
@@ -1959,18 +2034,7 @@ def log_and_format_error(
     # actionable wait duration. The persistent error-file handler intentionally
     # does not store WARNING records.
     if _is_flood_wait(error):
-        seconds = getattr(error, "seconds", None) or 0
-        # Real Telegram evidence: feed the reactive circuit breaker (and the
-        # gate's adaptive backoff, when enabled) before formatting the reply.
-        _floodgate_report_flood(function_name, seconds, error=error)
-        logger.warning("Telegram FloodWait; retry only after the reported delay.")
-        if user_message:
-            return user_message
-        wait_clause = f"{seconds} seconds" if seconds > 0 else "an unknown duration"
-        return (
-            f"{_FLOOD_WAIT_REPLY_PREFIX}: Telegram requires waiting {wait_clause} "
-            f"before repeating this operation. Do NOT retry immediately (code: {error_code})."
-        )
+        return _flood_wait_message(function_name, error, error_code, user_message)
 
     # Keep persistent logs useful without recording exception text, tracebacks,
     # identifiers, user content, provider payloads, or local paths.
@@ -2022,13 +2086,16 @@ def privacy_refusal(tool_name: str, chat_id, reason: Optional[str]) -> str:
     )
 
 
-def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False):
+def validate_id(
+    *param_names_to_validate, raise_errors=False, topic_aware=False, error_factory=ToolError
+):
     """
     Decorator to validate chat_id and user_id parameters, including lists of IDs.
     It checks for valid integer ranges, string representations of integers,
     and username formats.
     Set raise_errors to surface validation/privacy failures as MCP tool errors;
-    other tools retain their existing return contract by default.
+    error_factory can mark a refusal that precedes the tool call.
+    Other tools retain their existing return contract by default.
     Set topic_aware on tools that keep to the forum topics a chat is limited to by
     ``<chat>:<topic>`` entries of TELEGRAM_ALLOWED_CHAT_IDS (see get_allowed_topics);
     every other tool is refused for such a chat, so a tool that does not know about
@@ -2037,7 +2104,7 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
 
     def error_result(message):
         if raise_errors:
-            raise ToolError(message)
+            raise error_factory(message)
         return message
 
     def decorator(func):
@@ -3246,6 +3313,20 @@ def _path_is_within_any_root(candidate: Path, roots: List[Path]) -> bool:
     return any(_path_is_within_root(candidate, root) for root in roots)
 
 
+def _is_local_transfer_grant(candidate: Path) -> bool:
+    """Client-supplied roots cannot make the operator's grant a regular file target."""
+    config = os.getenv("TELEGRAM_LOCAL_STREAM_GRANT")
+    if not config or not os.path.isabs(config):
+        return False
+    grant = Path(config)
+    if candidate == grant:
+        return True
+    try:
+        return candidate == grant.resolve() or candidate.samefile(grant)
+    except (OSError, RuntimeError):
+        return False
+
+
 def _first_resolution_root(roots: List[Path]) -> Path:
     first = roots[0]
     return first if first.is_dir() else first.parent
@@ -3507,7 +3588,7 @@ async def _resolve_readable_file_path(
     except FileNotFoundError:
         return None, f"File not found: {raw_path}"
 
-    if not _path_is_within_any_root(candidate, roots):
+    if not _path_is_within_any_root(candidate, roots) or _is_local_transfer_grant(candidate):
         return None, "Path is outside allowed roots."
     if not candidate.is_file():
         return None, f"Path is not a file: {candidate}"
@@ -3557,8 +3638,10 @@ async def _resolve_writable_file_path(
 
     candidate = candidate.resolve(strict=False)
     parent = candidate.parent.resolve(strict=False)
-    if not _path_is_within_any_root(candidate, roots) or not _path_is_within_any_root(
-        parent, roots
+    if (
+        not _path_is_within_any_root(candidate, roots)
+        or not _path_is_within_any_root(parent, roots)
+        or _is_local_transfer_grant(candidate)
     ):
         return None, "Path is outside allowed roots."
 
