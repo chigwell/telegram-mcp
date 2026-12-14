@@ -6,11 +6,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from starlette.requests import Request
-from telethon import errors, functions, types
+from telethon import TelegramClient, errors, functions, types
 from telethon.client.downloads import _DirectDownloadIter
+from telethon.sessions import MemorySession
 
 from telegram_mcp import runtime
-from telegram_mcp.tools import media_stream as media, messages
+from telegram_mcp.tools import media as attachments, media_stream as media, messages
 
 
 def request(token="", host="127.0.0.1", origin=None):
@@ -131,7 +132,7 @@ async def prepare(offset=media.BLOCK):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [False, True])
-async def test_transfer_keeps_original_failure_when_other_dc_never_connects(cancelled):
+async def test_transfer_keeps_original_failure_when_other_dc_never_connects(cancelled, attachment):
     failure = (
         asyncio.CancelledError() if cancelled else errors.FloodWaitError(request=None, capture=20)
     )
@@ -150,10 +151,10 @@ async def test_transfer_keeps_original_failure_when_other_dc_never_connects(canc
         file_size=4,
         msg_data=None,
     )
-    client.iter_download = lambda *a, **kw: stream
-    body = media._body(client, Obj(document=Obj(size=4)), 0, "sample")
+    media.get_client("sample").iter_download = lambda *a, **kw: stream
+    response = await media.local_media_stream(request((await prepare())["token"]))
     with pytest.raises(asyncio.CancelledError if cancelled else OSError):
-        await anext(body)
+        await anext(response.body_iterator)
     client._borrow_exported_sender.assert_awaited_once_with(2)
     assert bool(media._stream_wait("sample")) is not cancelled
 
@@ -354,28 +355,385 @@ async def test_large_video_and_short_response(attachment):
     assert download.closed
 
 
+@pytest.fixture
+def download_transport(attachment):
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash", request_retries=1)
+
+    def download(message, **kwargs):
+        location = types.InputDocumentFileLocation(
+            id=message.document.id, access_hash=2, file_reference=b"", thumb_size=""
+        )
+        return client.iter_download(location, file_size=message.document.size, **kwargs)
+
+    media.get_client("sample").iter_download = download
+    return client
+
+
 @pytest.mark.asyncio
-async def test_streams_a_whole_large_file_without_buffering_it(attachment):
+@pytest.mark.parametrize("interrupt", ["expire", "revoke", "flood"])
+async def test_first_get_file_rechecks_permission_after_connecting_to_another_dc(
+    batch, download_transport, monkeypatch, interrupt
+):
+    gate, _ = runtime._floodgate()
+    client = download_transport
+    proxy = media.get_client("sample")
+    download = proxy.iter_download
+    proxy.iter_download = lambda *args, **kwargs: download(*args, dc_id=2, **kwargs)
+    exported = Obj(send=AsyncMock(return_value=Obj(bytes=b"tail")))
+
+    async def connect(dc_id):
+        if interrupt == "expire":
+            expires = json.loads(batch.read_text())["expires"]
+            monkeypatch.setattr(media, "time", Obj(time=lambda: expires))
+        elif interrupt == "revoke":
+            batch.unlink()
+        else:
+            runtime._record_account_flood("prepare_media_stream", "sample", 90)
+        return exported
+
+    client._borrow_exported_sender = AsyncMock(side_effect=connect)
+    client._return_exported_sender = AsyncMock()
+    response = await media.local_media_stream(request((await prepare())["token"]))
+    with pytest.raises(IOError, match="no longer permitted"):
+        await anext(response.body_iterator)
+    exported.send.assert_not_called()
+    client._return_exported_sender.assert_awaited_once_with(exported)
+    assert gate.snapshot("sample")["categories"]["default"]["used"] == 1
+
+
+@pytest.mark.asyncio
+async def test_premature_eof_never_waits_for_or_consumes_another_slot(
+    download_transport, monkeypatch
+):
+    now = 0
+    gate = runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    runtime._floodgate()
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    assert gate.try_acquire("sample", "default", slots=998) == 0
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    download_transport._sender.send = AsyncMock(return_value=Obj(bytes=b"tail"))
+    response = await media.local_media_stream(request((await prepare(0))["token"]))
+    assert await anext(response.body_iterator) == b"tail"
+    with pytest.raises(IOError, match="Incomplete"):
+        await anext(response.body_iterator)
+    download_transport._sender.send.assert_awaited_once()
+    assert now == 0
+    assert gate.snapshot("sample")["categories"]["default"]["used"] == 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [0, media.BLOCK])
+async def test_large_stream_reserves_before_each_get_file_and_waits_at_the_limit(
+    attachment, download_transport, monkeypatch, offset
+):
     msg, _ = attachment
-    msg.document.size = 500 * 1024**2 + 17
+    msg.document.size = offset + 500 * 1024**2 + 17
     block = bytes(media.BLOCK)
+    now = 0
+    gate = runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    runtime._floodgate()
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    offsets = []
 
-    class LargeDownload(Download):
-        async def __aiter__(self):
-            for _ in range(1000):
-                yield block
-            yield b"x" * 17
+    async def get_file(rpc, **kwargs):
+        assert isinstance(rpc, functions.upload.GetFileRequest)
+        used = gate.snapshot("sample")["categories"]["default"]["used"]
+        # Preparing the ticket used the first slot in the initial window.
+        assert used == (len(offsets) + 1) % 1000 + 1
+        offsets.append(rpc.offset)
+        return Obj(bytes=block if len(offsets) <= 1000 else b"x" * 17)
 
-    stream = LargeDownload()
-    media.get_client("sample").iter_download = lambda *args, **kwargs: stream
-    token = (await prepare(0))["token"]
-    response = await media.local_media_stream(request(token))
+    async def advance(delay):
+        nonlocal now
+        assert len(offsets) == 999 and delay == 60
+        now += delay
+
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    download_transport._sender.send = get_file
+    response = await media.local_media_stream(request((await prepare(offset))["token"]))
     count = 0
     async for part in response.body_iterator:
         assert len(part) <= media.BLOCK
         count += len(part)
-    assert count == int(response.headers["content-length"]) == msg.document.size
-    assert stream.closed
+    assert count == int(response.headers["content-length"]) == msg.document.size - offset
+    assert offsets == list(range(offset, msg.document.size, media.BLOCK))
+    assert now == 60
+
+
+@pytest.mark.asyncio
+async def test_download_retries_charge_each_sender_without_changing_the_client(
+    download_transport, monkeypatch
+):
+    now = 0
+    gate = runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    runtime._floodgate()
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    assert gate.try_acquire("sample", "default", slots=998) == 0
+    attempts = []
+
+    async def get_file(request, **kwargs):
+        attempts.append((request.offset, now))
+        if len(attempts) == 1:
+            raise errors.FileMigrateError(request=request, capture=2)
+        if len(attempts) == 2:
+            raise errors.ServerError(request, "temporary", 500)
+        return Obj(bytes=b"tail")
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+
+    client = download_transport
+    client._sender.send = get_file
+    exported = Obj(send=get_file)
+    client._borrow_exported_sender = AsyncMock(return_value=exported)
+    client._return_exported_sender = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    response = await media.local_media_stream(request((await prepare())["token"]))
+    assert [part async for part in response.body_iterator] == [b"tail"]
+    assert attempts == [(media.BLOCK, 0), (media.BLOCK, 60), (media.BLOCK, 62)]
+    assert gate.snapshot("sample")["categories"]["default"]["used"] == 2
+    assert client._sender.send is get_file and exported.send is get_file
+    client._return_exported_sender.assert_awaited_once_with(exported)
+
+
+@pytest.mark.asyncio
+async def test_download_observes_short_flood_received_while_waiting_for_budget(
+    attachment, download_transport, monkeypatch
+):
+    epoch, now = time.time(), 0
+    gate = runtime.TelegramRateLimitGate(time_func=lambda: now, jitter_func=lambda *_: 0)
+    runtime._floodgate()
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    assert gate.try_acquire("sample", "default", slots=997) == 0
+    a = await media.local_media_stream(request((await prepare())["token"]))
+    msg, _ = attachment
+    media.get_client("sample").get_messages.return_value = Obj(**(vars(msg) | {"id": 8}))
+    second = json.loads(await prepare_result(message_id=8))
+    b = await media.local_media_stream(request(second["token"]))
+    now = 55
+    monkeypatch.setattr(time, "time", lambda: epoch + now)
+    waiting = asyncio.Event()
+    flood_received = asyncio.Event()
+    resume = asyncio.Event()
+    attempts = []
+
+    async def get_file(rpc, **kwargs):
+        attempts.append(now)
+        if len(attempts) == 1:
+            await waiting.wait()
+            raise errors.FloodWaitError(rpc, capture=30)
+        return Obj(bytes=b"tail")
+
+    async def advance(delay):
+        nonlocal now
+        if delay == 5:
+            # Telethon caches a 30-second wait while the second stream is already queued.
+            now = 56
+            waiting.set()
+            await flood_received.wait()
+            now = 60
+            resume.set()
+        elif delay == 30:
+            flood_received.set()
+            await resume.wait()
+            now = 86
+        else:
+            assert gate.snapshot("sample")["categories"]["default"]["used"] == 1
+            now += delay
+
+    download_transport._sender.send = get_file
+    monkeypatch.setattr(asyncio, "sleep", advance)
+
+    async def read(response):
+        return [part async for part in response.body_iterator]
+
+    chunks = await asyncio.wait_for(asyncio.gather(read(a), read(b)), timeout=2)
+    assert chunks == [[b"tail"], [b"tail"]]
+    assert attempts == [55, 86, 86]
+    assert gate.snapshot("sample")["categories"]["default"]["used"] == 3
+
+
+@pytest.mark.asyncio
+async def test_inspection_and_queued_stream_count_one_server_flood(
+    download_transport, monkeypatch
+):
+    epoch, now = time.time(), 0
+    gate = runtime.TelegramRateLimitGate(
+        time_func=lambda: now, jitter_func=lambda *_: 0, flood_backoff=True
+    )
+    _, breaker = runtime._floodgate()
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    monkeypatch.setattr(breaker, "_time", lambda: now)
+    monkeypatch.setattr(time, "time", lambda: epoch + now)
+    assert gate.try_acquire("sample", "default", slots=998) == 0
+    response = await media.local_media_stream(request((await prepare())["token"]))
+
+    client = download_transport
+    document = types.Document(
+        id=11,
+        access_hash=1,
+        file_reference=b"",
+        date=None,
+        mime_type="text/plain",
+        size=4,
+        dc_id=0,
+        attributes=[types.DocumentAttributeFilename("example.txt")],
+    )
+    msg = types.Message(
+        id=11,
+        peer_id=types.PeerUser(101),
+        message="",
+        media=types.MessageMediaDocument(document=document),
+    )
+    client.get_messages = AsyncMock(return_value=msg)
+    monkeypatch.setattr(attachments, "get_client", lambda account: client)
+    monkeypatch.setattr(attachments, "resolve_entity", AsyncMock(return_value=types.User(id=101)))
+    started = asyncio.Event()
+    reply = asyncio.Event()
+
+    async def get_file(rpc, **kwargs):
+        started.set()
+        await reply.wait()
+        raise errors.FloodWaitError(rpc, capture=90)
+
+    client._sender.send = AsyncMock(side_effect=get_file)
+    now = 55
+    inspection = asyncio.create_task(
+        attachments.inspect_document(chat_id=101, message_id=11, account="sample")
+    )
+
+    async def advance(delay):
+        nonlocal now
+        assert delay == 5
+        now = 56.25
+        reply.set()
+        assert "Rate limit" in await inspection
+        assert gate.snapshot("sample")["flood_multiplier"] == 2
+        now = 60
+
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        with pytest.raises(IOError, match="Telegram paused"):
+            await anext(response.body_iterator)
+    finally:
+        reply.set()
+        await inspection
+    client._sender.send.assert_awaited_once()
+    assert media._stream_wait("sample") == 300
+    assert gate.snapshot("sample")["flood_multiplier"] == 2
+    assert client._flood_waited_requests[functions.upload.GetFileRequest.CONSTRUCTOR_ID] == (
+        epoch + 146.25
+    )
+    now = 400
+    assert gate.try_acquire("sample", "default", slots=1000) == 0
+    assert gate.try_acquire("sample", "default") == 120
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threshold, seconds", [(0, 30), (60, 90)])
+async def test_queued_download_surfaces_a_cached_wait_above_the_sleep_threshold(
+    download_transport, monkeypatch, threshold, seconds
+):
+    gate, _ = runtime._floodgate()
+    assert gate.try_acquire("sample", "default", slots=999) == 0
+    response = await media.local_media_stream(request((await prepare())["token"]))
+    download_transport.flood_sleep_threshold = threshold
+    download_transport._sender.send = AsyncMock(return_value=Obj(bytes=b"tail"))
+
+    async def on_wait(delay):
+        # A separate media call can set a wait without tripping the local stream breaker.
+        assert gate.snapshot("sample")["categories"]["default"]["used"] == 1000
+        key = functions.upload.GetFileRequest.CONSTRUCTOR_ID
+        download_transport._flood_waited_requests[key] = time.time() + seconds
+        gate.reset()
+
+    sleep = AsyncMock(side_effect=on_wait)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(IOError, match="Telegram paused"):
+        await anext(response.body_iterator)
+    sleep.assert_awaited_once()
+    download_transport._sender.send.assert_not_called()
+    assert media._stream_wait("sample") > 0
+    assert gate.snapshot("sample")["categories"]["default"]["used"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [None, "cancel", "revoke", "flood"])
+async def test_concurrent_downloads_share_the_last_slot_and_recheck_after_wait(
+    attachment, batch, download_transport, monkeypatch, interrupt
+):
+    gate, _ = runtime._floodgate()
+    assert gate.try_acquire("sample", "default", slots=997) == 0
+    client = media.get_client("sample")
+    msg, _ = attachment
+
+    def lookup(entity, ids):
+        document = Obj(**(vars(msg.document) | {"id": ids}))
+        return Obj(**(vars(msg) | {"id": ids, "document": document}))
+
+    client.get_messages.side_effect = lookup
+    first = await prepare()
+    second = json.loads(await prepare_result(message_id=8))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def get_file(rpc, **kwargs):
+        calls.append(rpc.location.id)
+        started.set()
+        if len(calls) == 1:
+            await release.wait()
+        return Obj(bytes=b"tail")
+
+    download = client.iter_download
+    client.iter_download = lambda *args, **kwargs: download(*args, dc_id=2, **kwargs)
+    exported = Obj(send=get_file)
+    download_transport._borrow_exported_sender = AsyncMock(return_value=exported)
+    download_transport._return_exported_sender = AsyncMock()
+    a = await media.local_media_stream(request(first["token"]))
+    b = await media.local_media_stream(request(second["token"]))
+
+    async def on_wait(delay):
+        assert delay > 0
+        assert calls == [7]
+        assert gate.try_acquire("other", "default") == 0
+        if interrupt == "cancel":
+            raise asyncio.CancelledError
+        if interrupt == "revoke":
+            batch.unlink()
+        elif interrupt == "flood":
+            runtime._record_account_flood("prepare_media_stream", "sample", 30)
+        gate.reset()
+
+    sleep = AsyncMock(side_effect=on_wait)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    pending = asyncio.create_task(anext(a.body_iterator))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if interrupt:
+            error = asyncio.CancelledError if interrupt == "cancel" else OSError
+            with pytest.raises(error):
+                await anext(b.body_iterator)
+            assert calls == [7]
+        else:
+            assert await anext(b.body_iterator) == b"tail"
+            assert calls == [7, 8]
+            assert gate.snapshot("sample")["categories"]["default"]["used"] == 1
+        sleep.assert_awaited_once()
+    finally:
+        release.set()
+        await pending
+        await a.body_iterator.aclose()
+        await b.body_iterator.aclose()
+    borrowed = download_transport._borrow_exported_sender.await_count
+    assert download_transport._return_exported_sender.await_count == borrowed > 0
 
 
 @pytest.mark.asyncio

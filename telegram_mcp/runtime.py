@@ -954,7 +954,16 @@ _chat_policy_action: ContextVar = ContextVar("chat_policy_action", default=None)
 # multi-hour-ban zone. Disable with TELEGRAM_FLOODGATE=0. Vendored from
 # https://github.com/axisrow/telethon-floodgate (see telegram_mcp/floodgate/).
 
-FLOOD_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError)
+
+class _CachedFloodWait(Exception):
+    """Telethon's cache blocked a part before it reached the sender."""
+
+    def __init__(self, seconds: int):
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
+FLOOD_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError, _CachedFloodWait)
 _LOCAL_TRANSFERS = {"prepare_media_stream", "send_local_document"}
 # Both transfer commands read history before requesting a grant.
 _TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages"}
@@ -964,7 +973,7 @@ _floodgate_breaker: Optional[FloodCircuitBreaker] = None
 # The with_account wrapper knows the account label. Its error formatter
 # retrieves the label here without passing it through every tool.
 _CURRENT_ACCOUNT: ContextVar[Optional[str]] = ContextVar("current_account", default=None)
-# Set by _floodgate_report_flood when THIS completion hit a real FloodWait;
+# Set by _floodgate_report_flood when THIS completion hit a FloodWait;
 # consumed (and cleared) by _floodgate_settle. Sniffing result text instead
 # wedged the breaker on successful calls whose output merely quoted the
 # FloodWait reply prefix.
@@ -1084,7 +1093,7 @@ def _record_breaker_flood(breaker: Any, operation: str, label: str, seconds: flo
 def _floodgate_report_flood(
     tool_name: str, seconds: float, *, error: Optional[Exception] = None
 ) -> None:
-    """Feed a real FloodWaitError into the gate backoff and the breaker."""
+    """Mark the operation as paused and record its wait."""
     # Flag this completion before any guard: settle must treat the
     # FloodWait-shaped reply as a flood, never as a success.
     _FLOOD_SEEN.set(True)
@@ -1100,7 +1109,9 @@ def _record_account_flood(
     try:
         label = canonical_account_label(label)
         gate, breaker = _floodgate()
-        gate.note_flood(label, seconds)
+        # A cached wait pauses this tool without counting a second server response.
+        if not isinstance(error, _CachedFloodWait):
+            gate.note_flood(label, seconds)
         _record_breaker_flood(breaker, tool_name, label, seconds)
         req = getattr(error, "request", None) if error is not None else None
         if (

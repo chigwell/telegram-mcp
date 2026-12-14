@@ -8,7 +8,9 @@ import os
 import secrets
 import stat
 import time
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 from mcp.server.fastmcp import Context
@@ -16,7 +18,8 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
-from telethon import functions, types
+from telethon import errors, functions, types
+from telethon.requestiter import RequestIter
 
 from telegram_mcp import runtime
 from telegram_mcp.runtime import (
@@ -162,19 +165,88 @@ async def prepare_media_stream(
     )
 
 
-async def _body(client, msg, offset, account):
+class _PartClient:
+    """Reserve a slot at dispatch, including Telethon's retries and DC migrations."""
+
+    def __init__(self, client, admit):
+        self._client = client
+        self._admit = admit
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def __call__(self, request):
+        # A cross-DC download may also ask for the current DC configuration.
+        return self._client(request)
+
+    async def _call(self, sender, request):
+        # A migration changes senders, while a server error retries on the same one.
+        # Wrap only this call's sender, never the shared connection or its settings.
+        dispatched = False
+
+        async def send(rpc, **kwargs):
+            nonlocal dispatched
+            await self._admit(self._client, rpc)
+            dispatched = True
+            return await sender.send(rpc, **kwargs)
+
+        try:
+            return await self._client._call(SimpleNamespace(send=send), request)
+        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+            # Telethon can reject a cached request before calling the sender.
+            if dispatched:
+                raise
+            raise runtime._CachedFloodWait(error.seconds) from None
+
+
+def _part_wait(account, client, rpc):
+    # Telethon checks this cache only on entry to _call. A sibling can receive
+    # a short wait while we are queued, so recheck before reserving a slot.
+    if rpc is not None:
+        deadline = client._flood_waited_requests.get(rpc.CONSTRUCTOR_ID)
+        if deadline and (remaining := deadline - time.time()) > 0:
+            if remaining > client.flood_sleep_threshold:
+                raise runtime._CachedFloodWait(math.ceil(remaining))
+            return remaining
+    return runtime.try_floodgate_budget_admission(account, "default")
+
+
+def _check_download(scope):
+    if not _permitted(*scope) or _stream_wait(scope[0]):
+        raise IOError("Download no longer permitted.")
+
+
+async def _admit_download(scope, client=None, rpc=None):
+    while True:
+        _check_download(scope)
+        wait = _part_wait(scope[0], client, rpc)
+        if not wait:
+            return
+        await asyncio.sleep(wait)
+
+
+async def _body(client, msg, offset, scope):
+    account = scope[0]
     remaining = msg.document.size - offset
     async with _slots:
+        _check_download(scope)
         stream = client.iter_download(msg, offset=offset, request_size=BLOCK)
         try:
-            async for data in stream:
+            # Telethon may connect to another DC or reach EOF without issuing a request.
+            on_dispatch = isinstance(stream, RequestIter)
+            if on_dispatch:
+                stream.client = _PartClient(stream.client, partial(_admit_download, scope))
+            parts = aiter(stream)
+            while remaining:
+                if not on_dispatch:
+                    await _admit_download(scope)
+                data = await anext(parts, None)
+                if data is None:
+                    raise IOError("Incomplete Telegram download.")
                 if not data or len(data) > remaining:
                     raise IOError("Invalid Telegram block.")
                 remaining -= len(data)
                 yield data
-                if not remaining:
-                    return
-            raise IOError("Incomplete Telegram download.")
         except FLOOD_WAIT_ERRORS as error:
             # HTTP headers are already sent. Stop the stream and gate the next resume.
             _record_account_flood("prepare_media_stream", account, error.seconds, error=error)
@@ -201,7 +273,7 @@ async def local_media_stream(request: Request) -> Response:
     if wait := _stream_wait(scope[0]):
         return Response(status_code=429, headers={"Retry-After": str(math.ceil(wait))})
     return StreamingResponse(
-        _body(client, msg, offset, scope[0]),
+        _body(client, msg, offset, scope),
         media_type="application/octet-stream",
         headers={"Content-Length": str(msg.document.size - offset), "Cache-Control": "no-store"},
     )
