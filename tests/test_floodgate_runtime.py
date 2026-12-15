@@ -179,6 +179,9 @@ def test_category_mapping_covers_the_hot_tools():
 
     assert runtime.category_for_tool("send_message") == "send"
     assert runtime.category_for_tool("get_history") == "history"
+    assert runtime.category_for_tool("list_stories") == "history"
+    assert runtime.category_for_tool("get_stories_feed") == "history"
+    assert runtime.category_for_tool("download_story") == "history"
     assert runtime.category_for_tool("ban_user") == "admin_action"
     assert runtime.category_for_tool("leave_chat") == "channel_lifecycle"
     assert runtime.category_for_tool("get_chats") == "default"  # dialogs bucket stays unused

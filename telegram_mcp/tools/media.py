@@ -9,6 +9,8 @@ import os
 import shutil
 import struct
 import tempfile
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from uuid import uuid4
 
 from pypdf import PdfReader
@@ -638,6 +640,105 @@ async def edit_message_media(
         )
 
 
+@dataclass
+class _StagedDownload:
+    """A file downloaded next to its destination, or the reason nothing was saved."""
+
+    path: Optional[Path] = None
+    final_path: Optional[Path] = None
+    size_bytes: int = 0
+    error: Optional[str] = None
+
+
+@asynccontextmanager
+async def _staged_download(cl, target, *, file_path, default_name, ctx, tool_name, subject):
+    """Download Telegram media into a staging directory beside its destination.
+
+    The destination is resolved under the allowed roots and the size limit of
+    ``tool_name`` is enforced before and during the download. The caller checks the
+    staged file and moves it to ``final_path``; the staging directory is removed on
+    exit, so an unmoved file is never left behind. ``subject`` names the source in
+    the failure reply ("message 7").
+    """
+    limit = MAX_FILE_BYTES[tool_name]
+    too_large = f"Media is too large for {tool_name} (limit: {limit} bytes)."
+    declared_size = _known_media_size(target)
+    if declared_size is not None and declared_size > limit:
+        yield _StagedDownload(error=too_large)
+        return
+
+    out_path, path_error = await _resolve_writable_file_path(
+        raw_path=file_path,
+        default_filename=default_name,
+        ctx=ctx,
+        tool_name=tool_name,
+    )
+    if path_error:
+        yield _StagedDownload(error=path_error)
+        return
+
+    temp_dir = Path(tempfile.mkdtemp(prefix=".telegram-mcp-download-", dir=str(out_path.parent)))
+    try:
+        yield await _download_into(
+            cl, target, temp_dir, out_path, default_name, ctx, tool_name, subject, too_large
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+async def _download_into(
+    cl, target, temp_dir, out_path, default_name, ctx, tool_name, subject, too_large
+) -> _StagedDownload:
+    limit = MAX_FILE_BYTES[tool_name]
+    staged_name = out_path.with_suffix("").name if out_path.suffix else out_path.name
+
+    def enforce_download_limit(received: int, total: int) -> None:
+        if received > limit or (total and total > limit):
+            raise _DownloadLimitExceeded
+
+    try:
+        downloaded = await cl.download_media(
+            target,
+            file=str(temp_dir / staged_name),
+            progress_callback=enforce_download_limit,
+        )
+    except _DownloadLimitExceeded:
+        return _StagedDownload(error=too_large)
+
+    if not downloaded:
+        return _StagedDownload(error=f"Download failed for {subject}.")
+
+    staged_path = Path(downloaded).resolve(strict=True)
+    if staged_path.parent != temp_dir.resolve():
+        return _StagedDownload(error="Download failed: resulting temporary path is invalid.")
+    size_bytes = staged_path.stat().st_size
+    if size_bytes > limit:
+        return _StagedDownload(error=too_large)
+
+    final_path = out_path
+    if staged_path.suffix:
+        final_path, path_error = await _resolve_writable_file_path(
+            raw_path=str(out_path.with_suffix(staged_path.suffix)),
+            default_filename=default_name,
+            ctx=ctx,
+            tool_name=tool_name,
+        )
+        if path_error:
+            return _StagedDownload(error=path_error)
+    return _StagedDownload(path=staged_path, final_path=final_path, size_bytes=size_bytes)
+
+
+def _saved_media_reply(noun: str, final_path: Path) -> str:
+    """The reply for a saved file, with the signed download URL when configured."""
+    url = media_links.download_url(final_path, _first_server_root())
+    if url:
+        return (
+            f"{noun} downloaded to {final_path}. "
+            f"From another machine, fetch it from {url} (expires in an hour)."
+        )
+    return f"{noun} downloaded to {final_path}."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Download Media", openWorldHint=True, destructiveHint=True)
 )
@@ -712,61 +813,18 @@ async def download_media(
                 "carries regular media — download it without media_id."
             )
 
-        limit = MAX_FILE_BYTES["download_media"]
-        declared_size = _known_media_size(target)
-        if declared_size is not None and declared_size > limit:
-            return f"Media is too large for download_media (limit: {limit} bytes)."
-
         default_name = f"telegram_{chat_id}_{message_id}_{int(time.time())}_{uuid4().hex}"
-        out_path, path_error = await _resolve_writable_file_path(
-            raw_path=file_path,
-            default_filename=default_name,
+        async with _staged_download(
+            cl,
+            target,
+            file_path=file_path,
+            default_name=default_name,
             ctx=ctx,
             tool_name="download_media",
-        )
-        if path_error:
-            return path_error
-
-        temp_dir = Path(
-            tempfile.mkdtemp(prefix=".telegram-mcp-download-", dir=str(out_path.parent))
-        )
-        try:
-            staged_name = out_path.with_suffix("").name if out_path.suffix else out_path.name
-            temp_requested_path = temp_dir / staged_name
-
-            def enforce_download_limit(received: int, total: int) -> None:
-                if received > limit or (total and total > limit):
-                    raise _DownloadLimitExceeded
-
-            try:
-                downloaded = await cl.download_media(
-                    target,
-                    file=str(temp_requested_path),
-                    progress_callback=enforce_download_limit,
-                )
-            except _DownloadLimitExceeded:
-                return f"Media is too large for download_media (limit: {limit} bytes)."
-
-            if not downloaded:
-                return f"Download failed for message {message_id}."
-
-            temp_final_path = Path(downloaded).resolve(strict=True)
-            if temp_final_path.parent != temp_dir.resolve():
-                return "Download failed: resulting temporary path is invalid."
-            size_bytes = temp_final_path.stat().st_size
-            if size_bytes > limit:
-                return f"Media is too large for download_media (limit: {limit} bytes)."
-
-            final_path = out_path
-            if temp_final_path.suffix:
-                final_path, path_error = await _resolve_writable_file_path(
-                    raw_path=str(out_path.with_suffix(temp_final_path.suffix)),
-                    default_filename=default_name,
-                    ctx=ctx,
-                    tool_name="download_media",
-                )
-                if path_error:
-                    return path_error
+            subject=f"message {message_id}",
+        ) as staged:
+            if staged.error:
+                return staged.error
 
             metadata = None
             if include_metadata:
@@ -775,7 +833,7 @@ async def download_media(
                     document = getattr(getattr(target, "media", None), "document", None)
                 original_filename = None
                 if isinstance(document, types.Document):
-                    if size_bytes != document.size:
+                    if staged.size_bytes != document.size:
                         return (
                             "Download failed: file size differs from Telegram document metadata."
                         )
@@ -788,26 +846,19 @@ async def download_media(
                         None,
                     )
                 metadata = {
-                    "path": str(final_path),
+                    "path": str(staged.final_path),
                     "original_filename": original_filename,
-                    "size_bytes": size_bytes,
-                    "sha256": await asyncio.to_thread(_sha256_file, temp_final_path),
+                    "size_bytes": staged.size_bytes,
+                    "sha256": await asyncio.to_thread(_sha256_file, staged.path),
                 }
 
-            os.replace(temp_final_path, final_path)
-            url = media_links.download_url(final_path, _first_server_root())
+            os.replace(staged.path, staged.final_path)
             if metadata is not None:
+                url = media_links.download_url(staged.final_path, _first_server_root())
                 if url:
                     metadata["download_url"] = url
                 return json.dumps(metadata, ensure_ascii=False)
-            if url:
-                return (
-                    f"Media downloaded to {final_path}. "
-                    f"From another machine, fetch it from {url} (expires in an hour)."
-                )
-            return f"Media downloaded to {final_path}."
-        finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            return _saved_media_reply("Media", staged.final_path)
     except Exception as e:
         return log_and_format_error(
             "download_media",
