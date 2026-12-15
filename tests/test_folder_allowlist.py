@@ -41,6 +41,9 @@ class FakeClient:
 
     async def __call__(self, request):
         self.requests.append(request)
+        # A real RPC yields. Without that, a burst of updates runs one refresh
+        # to completion before the next starts and never exercises coalescing.
+        await asyncio.sleep(0)
         if self.error is not None:
             raise self.error
         return types.messages.DialogFilters(filters=list(self.filters))
@@ -61,6 +64,11 @@ def _clean_state(monkeypatch):
     monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", None)
     monkeypatch.setattr(folder_allowlist, "_members", {})
     monkeypatch.setattr(folder_allowlist, "_generations", {})
+    monkeypatch.setattr(folder_allowlist, "_refreshing", {})
+    monkeypatch.setattr(folder_allowlist, "_refresh_dirty", {})
+    monkeypatch.setattr(folder_allowlist, "_refresh_not_before", {})
+    # Spacing is covered on its own; the rest of these tests stay off the clock.
+    monkeypatch.setattr(folder_allowlist, "_REFRESH_MIN_INTERVAL", 0.0)
 
 
 def as_account(label):
@@ -250,3 +258,95 @@ def test_each_account_sees_only_its_own_folders(monkeypatch):
 
     # Outside any account (e.g. a single-account server) every loaded account applies.
     assert folder_allowlist.allowed_chat_ids(None) == {111, 222}
+
+
+def _dialog_filter_reads(client):
+    return sum(
+        isinstance(request, functions.messages.GetDialogFiltersRequest)
+        for request in client.requests
+    )
+
+
+def test_rapid_folder_updates_share_one_read_and_one_follow_up(monkeypatch):
+    client = load("default", [folder(7, include=[ALICE])], monkeypatch)
+    started = _dialog_filter_reads(client)
+    client.filters = [folder(7, include=[BOB])]
+    callback, _event = client.handlers[0]
+    updates = [types.UpdateDialogFilter(id=7) for _ in range(20)]
+    updates += [types.UpdateDialogFilters() for _ in range(5)]
+
+    async def burst():
+        await asyncio.gather(*(callback(update) for update in updates))
+
+    asyncio.run(burst())
+
+    # One in-flight messages.getDialogFilters plus at most one queued follow-up.
+    assert _dialog_filter_reads(client) - started in (1, 2)
+    assert folder_allowlist.allowed_chat_ids("default") == {222}
+
+
+def test_refreshes_for_one_account_wait_out_the_minimum_interval(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDERS", "7")
+    monkeypatch.setattr(folder_allowlist, "_REFRESH_MIN_INTERVAL", 5.0)
+    slept = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay):
+        # Zero yields are the fake RPC giving other tasks a turn, not spacing.
+        if delay > 0:
+            slept.append(delay)
+            return
+        await real_sleep(delay)
+
+    monkeypatch.setattr(folder_allowlist.asyncio, "sleep", fake_sleep)
+    default = FakeClient([folder(7, include=[ALICE])])
+    home = FakeClient([folder(7, include=[BOB])])
+
+    async def scenario():
+        await folder_allowlist.refresh("default", default)
+        default.filters = [folder(7, include=[BOB])]
+        await folder_allowlist.refresh("home", home)
+        await folder_allowlist.refresh("default", default)
+
+    asyncio.run(scenario())
+
+    assert len(slept) == 1
+    assert slept[0] == pytest.approx(5.0, abs=0.05)
+    assert _dialog_filter_reads(default) == 2
+    assert _dialog_filter_reads(home) == 1
+    assert folder_allowlist.allowed_chat_ids("default") == {222}
+    assert folder_allowlist.allowed_chat_ids("home") == {222}
+
+
+def test_flood_wait_is_reported_and_fails_closed(monkeypatch, caplog):
+    from telethon.errors import FloodWaitError
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDERS", "7")
+    monkeypatch.setenv("TELEGRAM_FLOODGATE", "1")
+    client = FakeClient(
+        [folder(7, include=[ALICE])], error=FloodWaitError(request=None, capture=90)
+    )
+
+    async def scenario():
+        await folder_allowlist.install("default", client)
+        # The flood pushed the next read out. A new request must not hit Telegram yet.
+        again = asyncio.create_task(folder_allowlist.refresh("default", client))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        still_waiting = len(client.requests)
+        again.cancel()
+        await asyncio.gather(again, return_exceptions=True)
+        return still_waiting
+
+    with caplog.at_level(logging.WARNING, logger="telegram_mcp"):
+        still_waiting = asyncio.run(scenario())
+
+    assert still_waiting == 1
+    assert _dialog_filter_reads(client) == 1
+    assert folder_allowlist.allowed_chat_ids("default") == frozenset()
+    assert not is_chat_allowed(111)
+    assert "Could not read Telegram folders" in caplog.text
+    assert "caused by NoneType" not in caplog.text
+    gate, breaker = runtime._floodgate()
+    assert gate.snapshot("default")["flood_events_in_window"] == 1
+    assert breaker.cooldown_remaining(folder_allowlist._REFRESH_OPERATION, "default") is not None

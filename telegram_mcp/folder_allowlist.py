@@ -1,23 +1,31 @@
 """Allow the chats of chosen Telegram folders (TELEGRAM_ALLOWED_FOLDERS).
 
-A folder is read once per account at startup and again whenever Telegram reports
-that folders changed. Only chats added to a folder by name count: its pinned and
-included chats, minus its excluded ones. Chat-type rules (contacts, groups,
-channels, bots) are not expanded, and a folder that hides chats by muted, read or
-archived state allows nothing, because that state changes between calls and the
-membership could not be checked when a tool runs. Until an account's folders
-load, or when they cannot be read, no chat is allowed through a folder.
+A folder is read once per account at startup and again when Telegram reports
+that folders changed. Refreshes are coalesced per account: one
+messages.getDialogFilters call is in flight, updates that arrive during it
+queue a single follow-up, and reads are spaced by _REFRESH_MIN_INTERVAL.
+A FloodWait is reported through the process floodgate. Until an account's
+folders load, or when they cannot be read, no chat is allowed through a folder.
+
+Only chats added to a folder by name count: its pinned and included chats, minus
+its excluded ones. Chat-type rules (contacts, groups, channels, bots) are not
+expanded, and a folder that hides chats by muted, read or archived state allows
+nothing, because that state changes between calls and the membership could not
+be checked when a tool runs.
 
 Log messages are constant literals: they never carry a folder ID, title or chat.
 """
 
+import asyncio
 import logging
 import os
 import re
+import time
 from functools import lru_cache
 from typing import Any, Iterable, Optional
 
 from telethon import events, functions, types, utils
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 ENV_NAME = "TELEGRAM_ALLOWED_FOLDERS"
 
@@ -30,11 +38,24 @@ _TYPE_RULES = ("contacts", "non_contacts", "groups", "broadcasts", "bots")
 # Rules that hide chats by state that changes between calls.
 _STATE_RULES = ("exclude_muted", "exclude_read", "exclude_archived")
 _FOLDER_UPDATES = (types.UpdateDialogFilter, types.UpdateDialogFilters)
+_FLOOD_ERRORS = (FloodWaitError, FloodPremiumWaitError)
+# One messages.getDialogFilters per account per second. A burst of folder
+# updates collapses into the in-flight read plus at most one follow-up;
+# spacing them further would only delay the allowlist after a single edit.
+_REFRESH_MIN_INTERVAL = 1.0
+# Breaker key for this background read. It is not an MCP tool name, so the
+# flood is charged to the folder refresh rather than to an unrelated tool.
+_REFRESH_OPERATION = "refresh_allowed_folders"
 
 # Marked chat IDs allowed through folders, per account label.
 _members: dict[str, frozenset[int]] = {}
 # Bumped on every reload so a slower, older read never overwrites a newer one.
 _generations: dict[str, int] = {}
+# Per account: one read in flight, one queued follow-up, and the earliest
+# monotonic time the next read may start.
+_refreshing: dict[str, bool] = {}
+_refresh_dirty: dict[str, bool] = {}
+_refresh_not_before: dict[str, float] = {}
 
 
 def configured_folder_ids(raw: Optional[str] = None) -> Optional[frozenset[int]]:
@@ -147,8 +168,51 @@ def folder_members(
     return frozenset(members)
 
 
-async def refresh(label: str, client: Any) -> None:
-    """Reload one account's folder chats; on any failure the account gets none."""
+def _queue_refresh(label: str) -> None:
+    """Coalesce a burst into one follow-up and stop trusting the old chats."""
+    _refresh_dirty[label] = True
+    # The read already in flight captured an older generation. Bumping it
+    # here drops that result so a removed chat cannot stay allowed.
+    _generations[label] = _generations.get(label, 0) + 1
+    _members[label] = frozenset()
+
+
+async def _pause_before_refresh(label: str) -> None:
+    delay = _refresh_not_before.get(label, 0.0) - time.monotonic()
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
+def _defer_after_flood(label: str, error: Exception) -> None:
+    """Keep the next read at or beyond Telegram's wait, and the minimum gap."""
+    seconds = float(getattr(error, "seconds", None) or 0)
+    earliest = time.monotonic() + max(_REFRESH_MIN_INTERVAL, seconds)
+    if earliest > _refresh_not_before.get(label, 0.0):
+        _refresh_not_before[label] = earliest
+
+
+def _report_flood(label: str, error: Exception) -> None:
+    """Record the wait on this account's floodgate, as other direct RPCs do."""
+    # Imported lazily: runtime imports this module while it is still loading.
+    from telegram_mcp import runtime
+
+    runtime._record_account_flood(
+        _REFRESH_OPERATION,
+        label,
+        getattr(error, "seconds", None) or 0,
+        error=error,
+    )
+
+
+def _log_unreadable() -> None:
+    logger.error(
+        "Could not read Telegram folders for TELEGRAM_ALLOWED_FOLDERS; "
+        "the account's folders allow no chat until they load"
+    )
+
+
+async def _load_members(label: str, client: Any) -> None:
+    """Read one account's folder chats. On failure the account keeps none."""
     wanted = configured_folder_ids()
     if wanted is None:
         _members.pop(label, None)
@@ -166,11 +230,41 @@ async def refresh(label: str, client: Any) -> None:
         members = folder_members(filters, wanted, self_id)
         if _generations.get(label) == generation:
             _members[label] = members
+    except _FLOOD_ERRORS as error:
+        _report_flood(label, error)
+        _defer_after_flood(label, error)
+        _log_unreadable()
     except Exception:
-        logger.error(
-            "Could not read Telegram folders for TELEGRAM_ALLOWED_FOLDERS; "
-            "the account's folders allow no chat until they load"
-        )
+        _log_unreadable()
+
+
+async def refresh(label: str, client: Any) -> None:
+    """Reload one account's folder chats; on any failure the account gets none.
+
+    Bursts share one in-flight read. A change that arrives while that read or
+    its spacing wait is running queues one follow-up, not another call per event.
+    """
+    if configured_folder_ids() is None:
+        _members.pop(label, None)
+        _refresh_dirty.pop(label, None)
+        return
+    if _refreshing.get(label):
+        _queue_refresh(label)
+        return
+
+    _refreshing[label] = True
+    _members[label] = frozenset()
+    try:
+        while True:
+            await _pause_before_refresh(label)
+            # This read covers every update that arrived while we waited.
+            _refresh_dirty[label] = False
+            _refresh_not_before[label] = time.monotonic() + _REFRESH_MIN_INTERVAL
+            await _load_members(label, client)
+            if not _refresh_dirty.get(label):
+                return
+    finally:
+        _refreshing[label] = False
 
 
 async def install(label: str, client: Any) -> None:
