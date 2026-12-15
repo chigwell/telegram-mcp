@@ -1679,6 +1679,8 @@ async def send_scheduled_messages_now(
 ) -> str:
     """
     Send scheduled (pending) messages right away instead of at their scheduled time.
+    The result lists only the sends Telegram confirmed, with the ID each message
+    got in the chat; IDs it did not confirm are reported as unknown.
     Args:
         chat_id: The ID or username of the chat.
         message_ids: Scheduled message IDs (from get_scheduled_messages).
@@ -1693,25 +1695,34 @@ async def send_scheduled_messages_now(
             functions.messages.SendScheduledMessagesRequest(peer=entity, id=message_ids)
         )
         updates = getattr(result, "updates", None) or []
-        # Telegram removes each sent message from the queue and names, at the same
-        # index, the ID it got in the chat.
+        # A send is confirmed only by updateDeleteScheduledMessages naming, at the
+        # same index, the ID the message got in the chat. Anything else is unknown:
+        # the request succeeding does not say which messages went out.
         sent = {}
         for update in updates:
             if isinstance(update, types.UpdateDeleteScheduledMessages):
                 sent.update(zip(update.messages, update.sent_messages or []))
-        text = f"Sent {len(message_ids)} scheduled message(s) in chat {chat_id} now."
-        if not sent:
-            return text + " Sent message IDs: not returned by Telegram."
-        mapping = {
-            str(message_id): sent[message_id] for message_id in message_ids if message_id in sent
+        requested = list(dict.fromkeys(message_ids))
+        confirmed = {
+            str(message_id): sent[message_id] for message_id in requested if message_id in sent
         }
-        text += (
-            " Sent message IDs (scheduled ID: sent ID): "
-            f"{json.dumps(mapping, ensure_ascii=False)}."
+        unknown = [message_id for message_id in requested if message_id not in sent]
+        if not confirmed:
+            return (
+                f"Telegram confirmed no sends for scheduled message(s) {unknown} in chat "
+                f"{chat_id}: their status is unknown. Check get_scheduled_messages and the "
+                "chat history before retrying."
+            )
+        text = (
+            f"Sent {len(confirmed)} of {len(requested)} scheduled message(s) in chat "
+            f"{chat_id} now, as confirmed by Telegram. Sent message IDs (scheduled ID: "
+            f"sent ID): {json.dumps(confirmed, ensure_ascii=False)}."
         )
-        missing = [message_id for message_id in message_ids if message_id not in sent]
-        if missing:
-            text += f" Telegram reported no sent message for scheduled IDs {missing}."
+        if unknown:
+            text += (
+                f" Unknown: Telegram did not confirm scheduled IDs {unknown}; check "
+                "get_scheduled_messages and the chat history before retrying."
+            )
         return text
     except Exception as e:
         return log_and_format_error(

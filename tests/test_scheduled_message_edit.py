@@ -284,15 +284,18 @@ async def test_telegram_error_is_formatted(client):
 # --- send_scheduled_messages_now ----------------------------------------------
 
 
+UNKNOWN_HINT = "check get_scheduled_messages and the chat history before retrying."
+
+
 @pytest.mark.asyncio
-async def test_send_now_reports_sent_ids(client):
+async def test_send_now_reports_confirmed_sends(client):
     client.send_result = _updates(
         types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7, 8], [501, 502])
     )
     result = await messages.send_scheduled_messages_now(22, [7, 8])
 
     assert result == (
-        "Sent 2 scheduled message(s) in chat 22 now. "
+        "Sent 2 of 2 scheduled message(s) in chat 22 now, as confirmed by Telegram. "
         'Sent message IDs (scheduled ID: sent ID): {"7": 501, "8": 502}.'
     )
     (request,) = client.requests
@@ -301,21 +304,84 @@ async def test_send_now_reports_sent_ids(client):
 
 
 @pytest.mark.asyncio
-async def test_send_now_names_ids_telegram_did_not_report(client):
+async def test_send_now_confirmations_across_updates(client):
     client.send_result = _updates(
-        types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7], [501])
+        types.UpdateDeleteScheduledMessages(types.PeerUser(22), [8], [502]),
+        types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7], [501]),
     )
     result = await messages.send_scheduled_messages_now(22, [7, 8])
-    assert '{"7": 501}' in result
-    assert result.endswith("Telegram reported no sent message for scheduled IDs [8].")
+    assert result.startswith("Sent 2 of 2 scheduled message(s)")
+    assert '{"7": 501, "8": 502}' in result
 
 
 @pytest.mark.asyncio
-async def test_send_now_without_returned_ids(client):
-    result = await messages.send_scheduled_messages_now(22, [7])
+@pytest.mark.parametrize(
+    "updates",
+    [
+        # Only one mapping returned.
+        [types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7], [501])],
+        # Both removed from the queue, but a sent ID only for the first.
+        [types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7, 8], [501])],
+        # The second removed with no sent ID at all.
+        [
+            types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7], [501]),
+            types.UpdateDeleteScheduledMessages(types.PeerUser(22), [8]),
+        ],
+    ],
+)
+async def test_send_now_partial_result_marks_the_rest_unknown(client, updates):
+    client.send_result = _updates(*updates)
+    result = await messages.send_scheduled_messages_now(22, [7, 8])
     assert result == (
-        "Sent 1 scheduled message(s) in chat 22 now. Sent message IDs: not returned by Telegram."
+        "Sent 1 of 2 scheduled message(s) in chat 22 now, as confirmed by Telegram. "
+        'Sent message IDs (scheduled ID: sent ID): {"7": 501}. '
+        f"Unknown: Telegram did not confirm scheduled IDs [8]; {UNKNOWN_HINT}"
     )
+
+
+@pytest.mark.asyncio
+async def test_send_now_ignores_mappings_for_ids_not_requested(client):
+    client.send_result = _updates(
+        types.UpdateDeleteScheduledMessages(types.PeerUser(22), [9], [509])
+    )
+    result = await messages.send_scheduled_messages_now(22, [7])
+    assert result.startswith("Telegram confirmed no sends for scheduled message(s) [7]")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "updates",
+    [
+        [],
+        # Removed from the queue without a sent ID: not a confirmed send.
+        [types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7, 8])],
+        [types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7, 8], [])],
+    ],
+)
+async def test_send_now_without_confirmations_reports_unknown(client, updates):
+    client.send_result = _updates(*updates)
+    result = await messages.send_scheduled_messages_now(22, [7, 8])
+    assert result == (
+        "Telegram confirmed no sends for scheduled message(s) [7, 8] in chat 22: "
+        f"their status is unknown. {UNKNOWN_HINT[0].upper()}{UNKNOWN_HINT[1:]}"
+    )
+    assert "Sent" not in result
+
+
+@pytest.mark.asyncio
+async def test_send_now_empty_updates_object_reports_unknown(client):
+    client.send_result = types.UpdatesTooLong()
+    result = await messages.send_scheduled_messages_now(22, [7])
+    assert result.startswith("Telegram confirmed no sends for scheduled message(s) [7]")
+
+
+@pytest.mark.asyncio
+async def test_send_now_duplicate_ids_are_counted_once(client):
+    client.send_result = _updates(
+        types.UpdateDeleteScheduledMessages(types.PeerUser(22), [7], [501])
+    )
+    result = await messages.send_scheduled_messages_now(22, [7, 7])
+    assert result.startswith("Sent 1 of 1 scheduled message(s)")
 
 
 @pytest.mark.asyncio
