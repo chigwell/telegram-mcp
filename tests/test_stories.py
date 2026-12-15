@@ -10,6 +10,8 @@ import pytest
 from telethon import functions, types, utils
 from telethon.tl.types import stories as story_types
 
+from telegram_mcp import runtime
+from telegram_mcp.floodgate import RateLimitSpec, TelegramRateLimitGate
 from telegram_mcp.runtime import mcp
 from telegram_mcp.tools import media, stories
 
@@ -350,6 +352,67 @@ async def test_invalid_arguments_are_refused_before_any_request(use_client, opti
     result = await _list_stories(chat_id="teller", **options)
     assert message in result
     assert client.requests == []
+
+
+@pytest.fixture
+def history_budget(monkeypatch):
+    """Give the floodgate a history budget of the given number of requests."""
+    monkeypatch.delenv("TELEGRAM_FLOODGATE", raising=False)
+
+    def install(max_calls):
+        gate = TelegramRateLimitGate(
+            category_limits={"history": RateLimitSpec(max_calls, 30.0, jitter_sec=0.0)}
+        )
+        monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+        monkeypatch.setattr(runtime, "_floodgate_breaker", runtime.FloodCircuitBreaker())
+
+    return install
+
+
+@pytest.mark.asyncio
+async def test_skipped_details_wait_for_the_history_budget(use_client, history_budget):
+    history_budget(1)  # spent by the call itself, none left for the second request
+    client = use_client(
+        FakeClient(peer_stories=[story(1), skipped(2)], max_read_id=1, by_id=[story(2)])
+    )
+
+    data = json.loads(await stories.list_stories(chat_id=USER_ID))
+
+    assert client.request_types() == [functions.stories.GetPeerStoriesRequest]
+    full, partial = data["results"]
+    assert (full["id"], full["media_type"]) == (1, "photo")
+    assert (partial["id"], partial["details_unavailable"]) == (2, True)
+    assert 0 < data["details_retry_after_seconds"] <= 30
+
+
+@pytest.mark.asyncio
+async def test_skipped_details_spend_a_second_history_slot(use_client, history_budget):
+    history_budget(2)
+    client = use_client(FakeClient(peer_stories=[skipped(2)], by_id=[story(2)]))
+
+    data = json.loads(await stories.list_stories(chat_id=USER_ID))
+
+    assert client.request_types() == [
+        functions.stories.GetPeerStoriesRequest,
+        functions.stories.GetStoriesByIDRequest,
+    ]
+    assert data["results"][0]["media_type"] == "photo"
+    assert "details_retry_after_seconds" not in data
+    # Both slots are spent, so the next call is refused before any request.
+    assert "Rate limit exceeded (FloodGate)" in await stories.list_stories(chat_id=USER_ID)
+    assert len(client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_full_stories_spend_one_history_slot(use_client, history_budget):
+    history_budget(2)
+    client = use_client(FakeClient(peer_stories=[story(1)]))
+
+    for _ in range(2):
+        data = json.loads(await stories.list_stories(chat_id=USER_ID))
+        assert [record["id"] for record in data["results"]] == [1]
+
+    assert len(client.requests) == 2
 
 
 # ---------------------------------------------------------------------------
