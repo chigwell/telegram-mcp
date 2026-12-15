@@ -619,8 +619,9 @@ async def set_chat_username(
 
     Args:
         chat_id: The ID or current username of the channel or supergroup.
-        username: New public username, with or without '@'. An empty string
-            removes the public username and makes the chat private.
+        username: New public username, with or without '@', or a t.me link.
+            An empty string removes the editable public username. Collectible
+            (Fragment) usernames are not affected.
     """
     try:
         cl = get_client(account)
@@ -628,11 +629,25 @@ async def set_chat_username(
         entity = await resolve_entity(chat_id, cl)
         if not isinstance(entity, Channel):
             return "Error: only channels and supergroups can have a public username."
-        username = username.lstrip("@")
-        await cl(functions.channels.UpdateUsernameRequest(channel=entity, username=username))
-        if not username:
-            return f"Chat {chat_id} is now private."
-        return f"Chat {chat_id} is now public at t.me/{username}."
+        raw = username.strip()
+        name = re.sub(r"^(https?://)?t\.me/", "", raw).lstrip("@")
+        if raw and not name:
+            return (
+                "Error: the username is empty after removing '@' and the t.me/ prefix. "
+                "Pass an empty string to make the chat private."
+            )
+        await cl(functions.channels.UpdateUsernameRequest(channel=entity, username=name))
+        if name:
+            return f"Chat {chat_id} is now public at t.me/{name}."
+        collectible = [u.username for u in entity.usernames or [] if u.active and not u.editable]
+        if collectible:
+            links = ", ".join(f"t.me/{u}" for u in collectible)
+            return (
+                f"Removed the editable username of chat {chat_id}, but the chat is still "
+                f"public at {links}: collectible usernames stay active until they are "
+                "deactivated in Telegram."
+            )
+        return f"Chat {chat_id} is now private."
     except telethon.errors.rpcerrorlist.UsernameNotModifiedError:
         return f"Chat {chat_id} already has this username."
     except telethon.errors.rpcerrorlist.UsernameOccupiedError:

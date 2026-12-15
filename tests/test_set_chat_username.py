@@ -23,7 +23,7 @@ class FakeClient:
         return SimpleNamespace()
 
 
-def _channel():
+def _channel(usernames=None):
     return types.Channel(
         id=CHANNEL_ID,
         title="Channel",
@@ -31,6 +31,7 @@ def _channel():
         date=None,
         broadcast=True,
         access_hash=67890,
+        usernames=usernames,
     )
 
 
@@ -58,7 +59,10 @@ def _patch(monkeypatch, client, entity):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("username", ["new_name", "@new_name"])
+@pytest.mark.parametrize(
+    "username",
+    ["new_name", "@new_name", " @new_name ", "t.me/new_name", "https://t.me/new_name"],
+)
 async def test_sets_public_username(monkeypatch, username):
     client = FakeClient()
     channel = _channel()
@@ -83,6 +87,37 @@ async def test_empty_username_makes_chat_private(monkeypatch):
     (request,) = client.requests
     assert request.username == ""
     assert "private" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("username", ["@", "@@@", " @@ ", "https://t.me/"])
+async def test_username_of_only_at_signs_is_rejected_without_request(monkeypatch, username):
+    client = FakeClient()
+    _patch(monkeypatch, client, _channel())
+
+    result = await groups.set_chat_username(chat_id=-100, username=username, account=None)
+
+    assert client.requests == []
+    assert result.startswith("Error: the username is empty")
+
+
+@pytest.mark.asyncio
+async def test_removal_reports_active_collectible_username(monkeypatch):
+    client = FakeClient()
+    usernames = [
+        types.Username(username="old_name", editable=True, active=True),
+        types.Username(username="collect", editable=False, active=True),
+        types.Username(username="inactive", editable=False, active=False),
+    ]
+    _patch(monkeypatch, client, _channel(usernames))
+
+    result = await groups.set_chat_username(chat_id=-100, username="", account=None)
+
+    (request,) = client.requests
+    assert request.username == ""
+    assert "still public at t.me/collect" in result
+    assert "inactive" not in result
+    assert "now private" not in result
 
 
 @pytest.mark.asyncio
