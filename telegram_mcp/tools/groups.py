@@ -9,7 +9,7 @@ from pydantic import StrictBool, StrictInt
 from telegram_mcp.contact_sheet import ContactSheetUnavailable, build_contact_sheet
 from telegram_mcp.photo_source import current_avatar_id
 from telegram_mcp.runtime import *
-from telegram_mcp.runtime import _is_flood_wait
+from telegram_mcp.runtime import _CURRENT_ACCOUNT, _is_flood_wait
 
 
 def _participant_record(participant, *, id_field="id") -> dict:
@@ -1548,6 +1548,13 @@ JOIN_REQUEST_SHEET_MAXIMUM_TILES = 16
 JOIN_REQUEST_USER_FLAGS = ("premium", "verified", "scam", "fake", "restricted", "deleted")
 
 
+def _check_join_request_budget():
+    label = _CURRENT_ACCOUNT.get()
+    wait = try_floodgate_budget_admission(label, "admin_action")
+    if wait:
+        raise TelegramRateLimitedError(label, "admin_action", wait)
+
+
 def _join_request_offset(cursor, scope):
     if cursor is None:
         return None, types.InputPeerEmpty()
@@ -1566,6 +1573,7 @@ async def _pending_join_request_page(cl, chat, limit, cursor, *, query=None, acc
     """Reserve one of Telegram's 100 slots to detect another page."""
     scope = [get_marked_id(chat), account, query]
     offset_date, offset_user = _join_request_offset(cursor, scope)
+    _check_join_request_budget()
     page = await cl(
         functions.messages.GetChatInviteImportersRequest(
             peer=chat,
@@ -1705,6 +1713,7 @@ async def _requester_input_users(cl, chat, user_ids) -> dict:
 async def _resolve_join_request(cl, chat, user, approve):
     if user is None:
         return "no_pending_request"
+    _check_join_request_budget()
     try:
         await cl(
             functions.messages.HideChatJoinRequestRequest(
@@ -1728,7 +1737,6 @@ async def _resolve_join_request(cl, chat, user, approve):
 )
 @with_account(readonly=False)
 @validate_id("chat_id", "user_ids", raise_errors=True)
-@flood_category("admin_action")
 async def resolve_join_requests(
     chat_id: Union[int, str],
     user_ids: List[StrictInt],
@@ -1745,8 +1753,9 @@ async def resolve_join_requests(
         account: Required when multiple accounts are configured.
 
     Reports one outcome per user: approved, declined, no_pending_request
-    (already handled or withdrawn), or too_many_channels. If Telegram interrupts
-    the batch, the error includes completed outcomes. Check the queue before retrying.
+    (already handled or withdrawn), or too_many_channels. Each queue page and
+    decision uses one admin slot. If FloodGate or Telegram stops the batch,
+    the error includes completed outcomes. Check the queue before retrying.
     """
     if not 1 <= len(user_ids) <= 16 or len(set(user_ids)) != len(user_ids) or min(user_ids) < 1:
         raise ToolError("Specify 1-16 distinct positive requester IDs.")

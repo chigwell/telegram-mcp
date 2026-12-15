@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolRequest, CallToolRequestParams
 from PIL import Image
 from telethon import utils
@@ -226,6 +227,44 @@ async def test_declining_sends_approved_false(patch_client):
 
     assert result["results"] == [{"user_id": 42, "outcome": "declined"}]
     assert client.requests[-1].approved is False
+
+
+@pytest.mark.asyncio
+async def test_admin_budget_stops_a_batch_and_reports_only_completed_decisions(patch_client):
+    ids = list(range(1, 17))
+    client = patch_client(FakeJoinRequestClient(cached_ids=ids))
+
+    with pytest.raises(ToolError) as error:
+        await groups.resolve_join_requests(chat_id=777, user_ids=ids, approve=True)
+
+    assert [r.user_id.user_id for r in client.requests] == ids[:10]
+    result = json.loads(str(error.value))
+    assert "FloodGate" in result["error"]
+    assert result["results"] == [{"user_id": uid, "outcome": "approved"} for uid in ids[:10]]
+
+
+@pytest.mark.asyncio
+async def test_queue_scan_stops_before_fetching_an_over_budget_page(patch_client, monkeypatch):
+    client = patch_client(FakeJoinRequestClient([_requester(i) for i in range(1, 101)]))
+    gate = runtime.TelegramRateLimitGate(
+        category_limits={"admin_action": runtime.RateLimitSpec(max_calls=2, window_sec=60)}
+    )
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    monkeypatch.setattr(runtime, "_floodgate_breaker", runtime.FloodCircuitBreaker())
+
+    await groups.list_join_requests(chat_id=777)
+    with pytest.raises(ToolError) as error:
+        await groups.resolve_join_requests(
+            chat_id=777, user_ids=[100], approve=False, account="fixture"
+        )
+
+    assert len(client.requests) == 2
+    assert all(
+        isinstance(r, functions.messages.GetChatInviteImportersRequest) for r in client.requests
+    )
+    result = json.loads(str(error.value))
+    assert "FloodGate" in result["error"]
+    assert result["results"] == []
 
 
 @pytest.mark.asyncio
