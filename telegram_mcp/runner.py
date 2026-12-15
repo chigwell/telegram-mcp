@@ -18,6 +18,7 @@ if hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 
+from telegram_mcp import folder_allowlist as _folder_allowlist
 from telegram_mcp import runtime as _runtime
 from telegram_mcp import transcription as _transcription
 from telegram_mcp.runtime import *
@@ -352,6 +353,12 @@ async def _main() -> None:
         print(f"Starting {len(clients)} Telegram client(s) ({labels})...", file=sys.stderr)
         await asyncio.gather(*(_connect_or_skip(label, cl) for label, cl in list(clients.items())))
         labels = ", ".join(clients.keys())
+
+        # TELEGRAM_ALLOWED_FOLDERS: read each account's folders before serving, so the
+        # first tool call already sees them. A failed read allows no folder chat.
+        await asyncio.gather(
+            *(_folder_allowlist.install(label, cl) for label, cl in clients.items())
+        )
 
         # Warm entity caches — StringSession has no persistent cache,
         # so fetch all dialogs once per client to populate them.

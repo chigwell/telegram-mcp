@@ -79,6 +79,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
+from telegram_mcp import folder_allowlist as _folder_allowlist
 from telegram_mcp.account_labels import canonical_account_label
 from telegram_mcp.floodgate import (
     FloodCircuitBreaker,
@@ -1661,11 +1662,17 @@ ALLOWED_CHAT_IDS = _load_allowed_chat_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
 
 
 def get_effective_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
-    """Return the currently effective set of allowed chat IDs, or None if allowlist is disabled."""
+    """Return the currently effective set of allowed chat IDs, or None if allowlist is disabled.
+
+    TELEGRAM_ALLOWED_FOLDERS adds the chats of the listed folders for the account
+    the tool runs as (see telegram_mcp/folder_allowlist.py). While it is set the
+    allowlist stays enabled even when no chat is allowed yet.
+    """
     env_raw = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
-    if env_raw is not None:
-        return _load_allowed_chat_ids(env_raw)
-    return ALLOWED_CHAT_IDS
+    allowed = _load_allowed_chat_ids(env_raw) if env_raw is not None else ALLOWED_CHAT_IDS
+    if not _folder_allowlist.is_configured():
+        return allowed
+    return set(allowed or ()) | _folder_allowlist.allowed_chat_ids(_CURRENT_ACCOUNT.get())
 
 
 def is_chat_allowlist_enabled() -> bool:

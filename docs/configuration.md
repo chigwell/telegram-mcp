@@ -16,6 +16,7 @@ See the [transport configuration](https://github.com/chigwell/telegram-mcp#trans
 | --- | --- |
 | `TELEGRAM_EXPOSED_TOOLS` | The set of tools available to the MCP client. Use `read-only` for a read-only tool set or specify an explicit allowlist. |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | Which chats tools may read or modify. |
+| `TELEGRAM_ALLOWED_FOLDERS` | Comma-separated folder IDs from `list_folders`. Chats added to those folders by name are allowed in addition to `TELEGRAM_ALLOWED_CHAT_IDS`, per account, and folder edits apply when Telegram reports them. Chat-type rules are not expanded, and a folder that hides muted, read or archived chats allows no chat. While set, chats outside both lists are refused, including when the folders cannot be read. |
 | `TELEGRAM_ALLOWED_ROOTS` | Which directories file tools may access. |
 | `TELEGRAM_DIALOG_METADATA` | Set to `1` to include message ID, timestamps, direction and sender ID in `list_chats` without fetching history or returning text. Explicit `include_last_message` values keep their usual behavior. Chats limited to specific topics never expose the unfiltered last message. |
 | `TELEGRAM_LOCAL_STREAM_GRANT` | Absolute path to a private, short-lived grant for [local media transfers](#local-media-transfers). Leave unset to disable transfers. |
