@@ -81,10 +81,22 @@ def skipped(story_id):
 class FakeClient:
     """Answers the story requests and records every request it receives."""
 
-    def __init__(self, *, peer_stories=None, max_read_id=None, page=None, by_id=None, feed=None):
+    def __init__(
+        self,
+        *,
+        peer_stories=None,
+        max_read_id=None,
+        catalog=(),
+        pinned_to_top=(),
+        server_page=100,
+        by_id=None,
+        feed=None,
+    ):
         self.peer_stories = peer_stories or []
         self.max_read_id = max_read_id
-        self.page = page or []
+        self.catalog = sorted(catalog, reverse=True)
+        self.pinned_to_top = list(pinned_to_top)
+        self.server_page = server_page
         self.by_id = {item.id: item for item in (by_id or [])}
         self.feed = feed
         self.requests = []
@@ -109,15 +121,29 @@ class FakeClient:
                 functions.stories.GetStoriesArchiveRequest,
             ),
         ):
-            return story_types.Stories(
-                count=len(self.page), stories=self.page, chats=[], users=[], pinned_to_top=[3]
-            )
+            return self.story_page(request)
         if isinstance(request, functions.stories.GetStoriesByIDRequest):
             found = [self.by_id[i] for i in request.id if i in self.by_id]
             return story_types.Stories(count=len(found), stories=found, chats=[], users=[])
         if isinstance(request, functions.stories.GetAllStoriesRequest):
             return self.feed
         raise AssertionError(f"unexpected request {type(request).__name__}")
+
+    def story_page(self, request):
+        """Newest first, below offset_id; the first pinned page opens with the top ones."""
+        ids = [i for i in self.catalog if not request.offset_id or i < request.offset_id]
+        if (
+            isinstance(request, functions.stories.GetPinnedStoriesRequest)
+            and not request.offset_id
+        ):
+            ids = self.pinned_to_top + [i for i in ids if i not in self.pinned_to_top]
+        return story_types.Stories(
+            count=len(self.catalog),
+            stories=[story(i) for i in ids[: min(request.limit, self.server_page)]],
+            chats=[],
+            users=[],
+            pinned_to_top=self.pinned_to_top,
+        )
 
     async def get_input_entity(self, entity):
         return utils.get_input_peer(entity)
@@ -239,31 +265,74 @@ async def test_active_stories_fill_skipped_items_without_recording_a_view(use_cl
     assert no_view_recorded(client)
 
 
-@pytest.mark.asyncio
-async def test_pinned_page_returns_next_offset_and_pinned_to_top(use_client):
-    client = use_client(FakeClient(page=[story(5), story(3)]), entity=CHANNEL)
+async def read_pages(source, limit):
+    """Follow next_offset_id to the end and return the story IDs of each page."""
+    pages, offset_id = [], 0
+    while offset_id is not None:
+        assert len(pages) < 20, "pagination does not end"
+        data = json.loads(
+            await _list_stories(
+                chat_id=CHANNEL_ID, source=source, limit=limit, offset_id=offset_id
+            )
+        )
+        pages.append([record["id"] for record in data["results"]])
+        offset_id = data.get("next_offset_id")
+    return pages
 
-    data = json.loads(await _list_stories(chat_id=CHANNEL_ID, source="Pinned", limit=2))
+
+@pytest.mark.asyncio
+async def test_pinned_offset_ignores_old_stories_pinned_to_the_top(use_client):
+    client = use_client(FakeClient(catalog=[2, *range(30, 51)], pinned_to_top=[2]), entity=CHANNEL)
+
+    data = json.loads(await _list_stories(chat_id=CHANNEL_ID, source="Pinned", limit=3))
 
     request = client.requests[0]
     assert isinstance(request, functions.stories.GetPinnedStoriesRequest)
-    assert (request.offset_id, request.limit) == (0, 2)
-    assert data["next_offset_id"] == 3
-    assert [r.get("pinned_to_top", False) for r in data["results"]] == [False, True]
+    assert (request.offset_id, request.limit) == (0, 3)
+    assert [r["id"] for r in data["results"]] == [2, 50, 49]
+    assert [r.get("pinned_to_top", False) for r in data["results"]] == [True, False, False]
     assert all("seen" not in r for r in data["results"])
+    assert data["next_offset_id"] == 49
 
 
 @pytest.mark.asyncio
-async def test_archive_uses_the_archive_request_and_last_page_has_no_offset(use_client):
-    client = use_client(FakeClient(page=[story(8)]))
+@pytest.mark.parametrize("limit", [1, 2, 3, 4, 100])
+@pytest.mark.parametrize("server_page", [2, 100])
+@pytest.mark.parametrize("pinned_to_top", [[], [2], [2, 7, 5]])
+async def test_pinned_pages_reach_every_story(use_client, limit, server_page, pinned_to_top):
+    catalog = [1, 2, 4, 5, 7, 8, 9]
+    use_client(
+        FakeClient(catalog=catalog, pinned_to_top=pinned_to_top, server_page=server_page),
+        entity=CHANNEL,
+    )
 
-    data = json.loads(await _list_stories(chat_id="me", source="archive", offset_id=9))
+    pages = await read_pages("pinned", limit)
 
-    request = client.requests[0]
-    assert isinstance(request, functions.stories.GetStoriesArchiveRequest)
-    assert request.offset_id == 9
-    assert "next_offset_id" not in data
+    assert {story_id for page in pages for story_id in page} == set(catalog)
+
+
+@pytest.mark.asyncio
+async def test_archive_pages_follow_story_ids_only(use_client):
+    client = use_client(FakeClient(catalog=[9, 8, 7, 6], pinned_to_top=[8]), entity=CHANNEL)
+
+    assert await read_pages("archive", 2) == [[9, 8], [7, 6], []]
+
+    assert all(
+        isinstance(request, functions.stories.GetStoriesArchiveRequest)
+        for request in client.requests
+    )
+    assert [request.offset_id for request in client.requests] == [0, 8, 6]
     assert no_view_recorded(client)
+
+
+@pytest.mark.asyncio
+async def test_a_first_page_with_every_story_has_no_next_offset(use_client):
+    use_client(FakeClient(catalog=[5, 3]), entity=CHANNEL)
+
+    data = json.loads(await _list_stories(chat_id=CHANNEL_ID, source="pinned"))
+
+    assert [r["id"] for r in data["results"]] == [5, 3]
+    assert "next_offset_id" not in data
 
 
 @pytest.mark.asyncio
