@@ -1462,6 +1462,274 @@ async def delete_scheduled_message(
         )
 
 
+SCHEDULED_NOT_MODIFIED = (
+    "Scheduled message {message_id} not modified: the new text and time are the same "
+    "as the current ones."
+)
+
+
+def _scheduled_text(text: str, parse_mode: Optional[str]):
+    """Parse new text for a scheduled message: (text, entities, None) or (None, None, error).
+
+    Omitted parse_mode is Markdown, the default send_scheduled_message uses; 'plain'
+    keeps the text verbatim.
+    """
+    mode = (parse_mode or "md").lower()
+    if mode in RICH_PARSE_MODES:
+        return (
+            None,
+            None,
+            f"parse_mode='{parse_mode}' is not supported for scheduled messages. "
+            "Use 'md', 'html' or 'plain'.",
+        )
+    if mode == "html":
+        from telethon.extensions import html as _html
+
+        text, entities = _html.parse(text)
+        return text, entities or None, None
+    if mode in ("md", "markdown"):
+        from telethon.extensions import markdown as _md
+
+        text, entities = _md.parse(text)
+        return text, entities or None, None
+    if mode == "plain":
+        return text, None, None
+    return (
+        None,
+        None,
+        f"parse_mode='{parse_mode}' is not supported for scheduled messages. "
+        "Use 'md', 'html' or 'plain'.",
+    )
+
+
+def _scheduled_due_error(message_id: int, due_at: datetime) -> Optional[str]:
+    """An error when the scheduled message is due too soon to be edited safely."""
+    now = _utcnow()
+    if (due_at - now).total_seconds() < SCHEDULE_MIN_LEAD_SECONDS:
+        return (
+            f"Error: scheduled message {message_id} is due at {due_at.isoformat()}, less than "
+            f"{SCHEDULE_MIN_LEAD_SECONDS} seconds from now (now {now.isoformat()}): it may be "
+            "sent before the edit lands. Nothing was changed."
+        )
+    return None
+
+
+def _sent_now_ids(updates) -> List[int]:
+    """IDs of messages Telegram delivered as normal new messages in these updates."""
+    return [
+        update.message.id
+        for update in updates
+        if isinstance(update, (types.UpdateNewMessage, types.UpdateNewChannelMessage))
+    ]
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Edit Scheduled Message",
+        openWorldHint=True,
+        destructiveHint=True,
+        idempotentHint=False,
+    )
+)
+@with_account(readonly=False)
+@validate_id("chat_id")
+@flood_category("send")
+async def edit_scheduled_message(
+    chat_id: Union[int, str],
+    message_id: int,
+    new_text: Optional[str] = None,
+    schedule_date: Union[str, int, None] = None,
+    parse_mode: Optional[str] = None,
+    account: Optional[str] = None,
+) -> str:
+    """
+    Edit a scheduled (pending) message: its text, its send time, or both.
+    Scheduled message IDs are separate from regular message IDs, so use this tool,
+    not edit_message, with an ID from get_scheduled_messages or send_scheduled_message.
+    A message due in less than 10 seconds is not edited: it may be sent before the
+    edit lands.
+    Args:
+        chat_id: The ID or username of the chat.
+        message_id: The scheduled message ID.
+        new_text: Optional replacement text (the caption of a media message). Omit
+            to keep the current text and formatting.
+        schedule_date: Optional new send time. Either an ISO-8601 string
+            (e.g. "2026-05-01T14:30:00" or "2026-05-01T14:30:00Z") or a Unix
+            timestamp (int). Naive datetimes are treated as UTC. Must be at least
+            10 seconds ahead: Telegram sends sooner dates immediately. Omit to keep
+            the current time.
+        parse_mode: Formatting of new_text: 'md'/'markdown' (the default, as in
+            send_scheduled_message), 'html', or 'plain' to keep the text verbatim.
+            Rich modes are not supported for scheduled messages.
+    """
+    try:
+        if new_text is None and schedule_date is None:
+            return "Error: pass new_text, schedule_date or both. Nothing was changed."
+        text = entities = None
+        if new_text is not None:
+            text, entities, text_error = _scheduled_text(new_text, parse_mode)
+            if text_error:
+                return text_error
+        new_at = None
+        if schedule_date is not None:
+            new_at, schedule_error = parse_schedule_date(schedule_date)
+            if schedule_error:
+                return schedule_error
+            lead_error = _schedule_lead_error(new_at)
+            if lead_error:
+                return lead_error + " Nothing was changed."
+
+        cl = get_client(account)
+        await ensure_connected(cl)
+        entity = await resolve_entity(chat_id, cl)
+        # Look the ID up in the schedule queue first: the same number can name a
+        # regular message, which this tool must never touch.
+        found = await cl(
+            functions.messages.GetScheduledMessagesRequest(peer=entity, id=[message_id])
+        )
+        current = next(
+            (
+                msg
+                for msg in getattr(found, "messages", None) or []
+                if isinstance(msg, types.Message) and msg.id == message_id
+            ),
+            None,
+        )
+        if current is None:
+            return (
+                f"Scheduled message {message_id} not found in chat {chat_id}: it may have "
+                "been sent or deleted. Nothing was changed. Use get_scheduled_messages "
+                "for the current IDs."
+            )
+
+        # Resolving and the lookup take time: check both dates right before the edit.
+        due_error = _scheduled_due_error(message_id, current.date)
+        if due_error:
+            return due_error
+        if new_at is not None:
+            lead_error = _schedule_lead_error(new_at)
+            if lead_error:
+                return lead_error + " Nothing was changed."
+
+        target = new_at or current.date
+        result = await cl(
+            functions.messages.EditMessageRequest(
+                peer=entity,
+                id=message_id,
+                message=text,
+                entities=entities,
+                # Telegram looks the ID up in the schedule queue only when a
+                # schedule date is set, so it goes with every edit.
+                schedule_date=target,
+                # Keep a repeating message repeating.
+                schedule_repeat_period=getattr(current, "schedule_repeat_period", None),
+            )
+        )
+        updates = getattr(result, "updates", None) or []
+        sent_now = _sent_now_ids(updates)
+        if sent_now:
+            return (
+                f"Scheduled message {message_id} was sent immediately in chat {chat_id} "
+                f"instead of staying scheduled. Sent message IDs: {sent_now}."
+            )
+        echoed = next(
+            (
+                update.message
+                for update in updates
+                if isinstance(update, types.UpdateNewScheduledMessage)
+                and getattr(update.message, "id", None) == message_id
+            ),
+            None,
+        )
+        scheduled_at = getattr(echoed, "date", None) or target
+        changed = (
+            "text and time"
+            if new_text is not None and new_at is not None
+            else "text" if new_text is not None else "time"
+        )
+        return (
+            f"Scheduled message {message_id} in chat {chat_id} edited ({changed}); "
+            f"scheduled for {scheduled_at.isoformat()}."
+        )
+    except telethon.errors.MessageNotModifiedError:
+        return SCHEDULED_NOT_MODIFIED.format(message_id=message_id)
+    except Exception as e:
+        return log_and_format_error(
+            "edit_scheduled_message",
+            e,
+            chat_id=chat_id,
+            message_id=message_id,
+            schedule_date=None if schedule_date is None else str(schedule_date),
+        )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Send Scheduled Messages Now",
+        openWorldHint=True,
+        destructiveHint=True,
+        idempotentHint=False,
+    )
+)
+@with_account(readonly=False)
+@validate_id("chat_id")
+@flood_category("send")
+async def send_scheduled_messages_now(
+    chat_id: Union[int, str], message_ids: List[int], account: Optional[str] = None
+) -> str:
+    """
+    Send scheduled (pending) messages right away instead of at their scheduled time.
+    The result lists only the sends Telegram confirmed, with the ID each message
+    got in the chat; IDs it did not confirm are reported as unknown.
+    Args:
+        chat_id: The ID or username of the chat.
+        message_ids: Scheduled message IDs (from get_scheduled_messages).
+    """
+    try:
+        if not message_ids:
+            return "message_ids must be a non-empty list."
+        cl = get_client(account)
+        await ensure_connected(cl)
+        entity = await resolve_entity(chat_id, cl)
+        result = await cl(
+            functions.messages.SendScheduledMessagesRequest(peer=entity, id=message_ids)
+        )
+        updates = getattr(result, "updates", None) or []
+        # A send is confirmed only by updateDeleteScheduledMessages naming, at the
+        # same index, the ID the message got in the chat. Anything else is unknown:
+        # the request succeeding does not say which messages went out.
+        sent = {}
+        for update in updates:
+            if isinstance(update, types.UpdateDeleteScheduledMessages):
+                sent.update(zip(update.messages, update.sent_messages or []))
+        requested = list(dict.fromkeys(message_ids))
+        confirmed = {
+            str(message_id): sent[message_id] for message_id in requested if message_id in sent
+        }
+        unknown = [message_id for message_id in requested if message_id not in sent]
+        if not confirmed:
+            return (
+                f"Telegram confirmed no sends for scheduled message(s) {unknown} in chat "
+                f"{chat_id}: their status is unknown. Check get_scheduled_messages and the "
+                "chat history before retrying."
+            )
+        text = (
+            f"Sent {len(confirmed)} of {len(requested)} scheduled message(s) in chat "
+            f"{chat_id} now, as confirmed by Telegram. Sent message IDs (scheduled ID: "
+            f"sent ID): {json.dumps(confirmed, ensure_ascii=False)}."
+        )
+        if unknown:
+            text += (
+                f" Unknown: Telegram did not confirm scheduled IDs {unknown}; check "
+                "get_scheduled_messages and the chat history before retrying."
+            )
+        return text
+    except Exception as e:
+        return log_and_format_error(
+            "send_scheduled_messages_now", e, chat_id=chat_id, message_ids=message_ids
+        )
+
+
 # How many recent messages are searched for a message that a fetch by id returned
 # without its reply_markup.
 _KEYBOARD_HISTORY_LIMIT = 30
@@ -5253,6 +5521,8 @@ __all__ = [
     "send_scheduled_message",
     "get_scheduled_messages",
     "delete_scheduled_message",
+    "edit_scheduled_message",
+    "send_scheduled_messages_now",
     "list_inline_buttons",
     "press_inline_button",
     "prolong_web_view",
