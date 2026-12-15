@@ -94,7 +94,7 @@ Set these options in `.env` or the server process environment. The [example envi
 | --- | --- |
 | Read conversations and prepare replies | [Summarize unread messages](skills/examples/summarize-latest-unread.md) · [Draft a reply](skills/examples/draft-replies-without-sending.md) |
 | Find messages and recover context | [Search a chat](skills/examples/search-chat-and-summarize-context.md) · [Browse all workflows](skills/README.md) |
-| Work with media and channels | [Inspect a video](https://docs.telegram-mcp.com/reference/view_video/) · [Read channel statistics](https://docs.telegram-mcp.com/reference/get_channel_stats/) |
+| Work with media and channels | [Replace a photo in place](https://docs.telegram-mcp.com/reference/edit_message_media/) · [Inspect a video](https://docs.telegram-mcp.com/reference/view_video/) · [Read channel statistics](https://docs.telegram-mcp.com/reference/get_channel_stats/) |
 | View and save stories without marking them seen | [Browse the story feed](https://docs.telegram-mcp.com/reference/get_stories_feed/) · [List a peer's stories](https://docs.telegram-mcp.com/reference/list_stories/) · [Save a story](https://docs.telegram-mcp.com/reference/download_story/) |
 | Report unwanted incoming chats | [Report spam](https://docs.telegram-mcp.com/reference/report_spam/) · [Delete chat history](https://docs.telegram-mcp.com/reference/delete_chat_history/) |
 | Follow new messages | [Wait for events](https://docs.telegram-mcp.com/reference/wait_for_events/) · [Enable the incoming feed](https://docs.telegram-mcp.com/reference/enable_incoming_feed/) |

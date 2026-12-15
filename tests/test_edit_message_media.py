@@ -2,6 +2,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
+from telethon import TelegramClient, functions, types
+from telethon.sessions import MemorySession
 
 from telegram_mcp import runtime
 from telegram_mcp.tools import media
@@ -27,6 +30,41 @@ def edit_client(tmp_path, monkeypatch):
 
     monkeypatch.setattr(media, "resolve_entity", resolve_entity)
     return client, replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options,expected_type",
+    [
+        ({}, types.InputMediaUploadedPhoto),
+        ({"force_document": True}, types.InputMediaUploadedDocument),
+    ],
+)
+async def test_replace_png_in_place(edit_client, options, expected_type):
+    client, replacement = edit_client
+    Image.new("RGB", (16, 16)).save(replacement)
+    client.get_messages.return_value = SimpleNamespace(
+        message="original", entities=[types.MessageEntityBold(0, 8)], grouped_id=None
+    )
+
+    # Let Telethon construct the actual edit request without contacting Telegram.
+    telegram = TelegramClient(MemorySession(), 12345, "dummy_hash")
+    telegram.get_input_entity = AsyncMock(return_value=types.InputPeerSelf())
+    telegram.upload_file = AsyncMock(return_value=types.InputFile(1, 1, replacement.name, ""))
+    telegram._call = AsyncMock(return_value=None)
+    client.edit_message = telegram.edit_message
+
+    result = await media.edit_message_media(42, 7, replacement.name, account="test", **options)
+
+    assert result == "Media in message 7 replaced."
+    telegram._call.assert_awaited_once()
+    request = telegram._call.await_args.args[1]
+    assert isinstance(request, functions.messages.EditMessageRequest)
+    assert request.id == 7
+    assert isinstance(request.media, expected_type)
+    assert request.message == "original"
+    assert request.entities == client.get_messages.return_value.entities
+    client.send_file.assert_not_awaited()
 
 
 @pytest.mark.asyncio

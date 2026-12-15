@@ -3041,7 +3041,8 @@ async def edit_message(
     account: Optional[str] = None,
 ) -> str:
     """
-    Edit a message you sent.
+    Edit the text or caption of a message you sent.
+    To replace a photo or other attachment in place, use edit_message_media.
     Reuse custom_emojis from message-reading tools with parse_mode='html' and
     <tg-emoji emoji-id="ID">EMOJI</tg-emoji>, using the returned id and emoji.
     HTML-escape the emoji and other literal text.

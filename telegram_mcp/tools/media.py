@@ -74,6 +74,14 @@ def _force_document_kwargs(force_document: bool) -> Dict[str, bool]:
     return {"force_document": True} if force_document else {}
 
 
+def _single_media_kwargs(path: str, force_document: bool) -> dict:
+    """Use the same media presentation for a new file and a replacement."""
+    if force_document:
+        return _force_document_kwargs(True)
+    video_attributes = _video_send_attributes(path)
+    return {"attributes": [video_attributes]} if video_attributes is not None else {}
+
+
 def _sent_message_ids(result) -> list[Optional[int]]:
     """Positional IDs returned by Telethon for a message or media group."""
     messages = result if isinstance(result, (list, tuple)) else [result]
@@ -366,11 +374,7 @@ async def send_file(
             source = await cl.upload_file(source, part_size_kb=512)
         else:
             entity = await resolve_entity(chat_id, cl)
-        send_kwargs: dict = _force_document_kwargs(force_document)
-        if not force_document:
-            video_attributes = _video_send_attributes(str(safe_path))
-            if video_attributes is not None:
-                send_kwargs["attributes"] = [video_attributes]
+        send_kwargs = _single_media_kwargs(str(safe_path), force_document)
         _apply_file_name(send_kwargs, file_name)
         sent = await cl.send_file(
             entity,
@@ -589,8 +593,13 @@ async def edit_message_media(
     parse_mode: Optional[str] = None,
     ctx: Optional[Context] = None,
     account: Optional[str] = None,
+    force_document: bool = False,
 ) -> str:
-    """Replace the media in one message you sent.
+    """Replace a photo or other attachment in a message you sent, keeping its ID.
+
+    Use the original chat_id and message_id and a file_path under allowed roots.
+    By default, a replacement PNG or JPEG appears as a photo. Set force_document=True
+    to upload the original file as a document, as in send_file.
 
     For an album, message_id selects one item to replace. Telegram enforces the
     album's media-type restrictions. An omitted caption keeps the current caption
@@ -614,10 +623,8 @@ async def edit_message_media(
             return f"Message {message_id} not found in chat {chat_id}."
 
         new_caption = current.message if caption is None else caption
-        kwargs = {"file": str(safe_path)}
-        video_attributes = _video_send_attributes(str(safe_path))
-        if video_attributes is not None:
-            kwargs["attributes"] = [video_attributes]
+        kwargs = _single_media_kwargs(str(safe_path), force_document)
+        kwargs["file"] = str(safe_path)
         if caption is None:
             kwargs.update(parse_mode=None, formatting_entities=current.entities or [])
         else:
