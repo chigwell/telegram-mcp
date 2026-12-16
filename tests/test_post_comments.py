@@ -9,6 +9,8 @@ from telethon.errors import rpcerrorlist
 from telethon.helpers import TotalList
 from telethon.tl import functions, types
 
+from telegram_mcp import runtime
+from telegram_mcp.floodgate import RateLimitSpec, TelegramRateLimitGate
 from telegram_mcp.tools import groups, messages
 
 CHANNEL_ID = 1001
@@ -74,7 +76,9 @@ class FakeClient:
         self.get_messages_calls.append((entity, kwargs))
         if self.fail:
             raise self.fail
-        result = TotalList(self.comments)
+        offset_id = kwargs.get("offset_id")
+        older = [c for c in self.comments if not offset_id or c.id < offset_id]
+        result = TotalList(older[: kwargs["limit"]])
         result.total = 7
         return result
 
@@ -128,6 +132,79 @@ async def test_offset_id_pages_back(monkeypatch):
 
     ((_, kwargs),) = client.get_messages_calls
     assert kwargs["offset_id"] == 10
+
+
+@pytest.fixture
+def history_budget(monkeypatch):
+    """Give the floodgate a history budget of the given number of requests."""
+    monkeypatch.delenv("TELEGRAM_FLOODGATE", raising=False)
+
+    def install(max_calls):
+        gate = TelegramRateLimitGate(
+            category_limits={"history": RateLimitSpec(max_calls, 30.0, jitter_sec=0.0)}
+        )
+        monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+        monkeypatch.setattr(runtime, "_floodgate_breaker", runtime.FloodCircuitBreaker())
+
+    return install
+
+
+def _many_comments(count):
+    return [_comment(msg_id, f"c{msg_id}") for msg_id in range(count, 0, -1)]
+
+
+@pytest.mark.asyncio
+async def test_each_comment_page_spends_a_history_slot(monkeypatch, history_budget):
+    history_budget(3)  # the call itself plus two pages
+    client = FakeClient(comments=_many_comments(150))
+    _patch(monkeypatch, messages, client, _channel())
+
+    result = json.loads(
+        await messages.get_post_comments(chat_id=CHANNEL_ID, message_id=POST_ID, limit=150)
+    )
+
+    assert [(kw["limit"], kw["offset_id"]) for _, kw in client.get_messages_calls] == [
+        (100, 0),
+        (50, 51),
+    ]
+    assert [r["id"] for r in result["results"]] == list(range(150, 0, -1))
+    assert "retry_after_seconds" not in result
+    # All three slots are spent, so the next call is refused before any request.
+    refused = await messages.get_post_comments(chat_id=CHANNEL_ID, message_id=POST_ID)
+    assert "Rate limit exceeded (FloodGate)" in refused
+    assert len(client.requests) == 1
+    assert len(client.get_messages_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_comment_pagination_stops_when_the_budget_runs_out(monkeypatch, history_budget):
+    history_budget(2)  # the call itself plus one page
+    client = FakeClient(comments=_many_comments(150))
+    _patch(monkeypatch, messages, client, _channel())
+
+    result = json.loads(
+        await messages.get_post_comments(chat_id=CHANNEL_ID, message_id=POST_ID, limit=150)
+    )
+
+    assert len(client.get_messages_calls) == 1
+    assert [r["id"] for r in result["results"]] == list(range(150, 50, -1))
+    assert result["total"] == 7
+    assert 0 < result["retry_after_seconds"] <= 30
+
+
+@pytest.mark.asyncio
+async def test_first_comment_page_waits_for_the_budget(monkeypatch, history_budget):
+    history_budget(1)  # spent by GetFullChannel, none left for the comments
+    client = FakeClient(comments=_many_comments(3))
+    _patch(monkeypatch, messages, client, _channel())
+
+    result = json.loads(await messages.get_post_comments(chat_id=CHANNEL_ID, message_id=POST_ID))
+
+    assert [type(r) for r in client.requests] == [functions.channels.GetFullChannelRequest]
+    assert client.get_messages_calls == []
+    assert result["results"] == []
+    assert "total" not in result
+    assert 0 < result["retry_after_seconds"] <= 30
 
 
 @pytest.mark.asyncio
