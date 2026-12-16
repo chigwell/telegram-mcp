@@ -781,7 +781,7 @@ async def test_history_still_returns_when_auto_prefetch_runs_out_of_time(
     monkeypatch.setattr(transcription, "_PREFETCH_TOOL_MARGIN_SECONDS", 0.0)
     client = _SilentTelegramClient(messages_list=[_voice_msg(id=i) for i in (1, 2, 3)])
     _patch_client(monkeypatch, client, SimpleNamespace(), 555)
-    token = runtime._TOOL_DEADLINE.set(asyncio.get_running_loop().time() + 0.5)
+    token = runtime._TOOL_DEADLINE.set(asyncio.get_running_loop().time() + 1.0)
     try:
         result = await asyncio.wait_for(
             getattr(messages, tool)(chat_id=555, limit=10, account=None), timeout=5

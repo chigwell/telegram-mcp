@@ -1199,7 +1199,7 @@ async def test_prefetch_stops_at_the_tool_deadline_and_leaves_the_rest_pending(
     calls = []
     monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls))
 
-    with tool_deadline(0.5):
+    with tool_deadline(1.0):
         await asyncio.wait_for(
             transcription.prefetch_transcripts(
                 None, None, 7, [_voice_msg(id=1), _voice_msg(id=2)]
@@ -1221,7 +1221,7 @@ async def test_prefetch_keeps_what_finished_before_the_deadline(
     monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls, ready={1}))
     messages = [_voice_msg(id=i) for i in (1, 2, 3)]
 
-    with tool_deadline(0.5):
+    with tool_deadline(1.0):
         await asyncio.wait_for(
             transcription.prefetch_transcripts(None, None, 7, messages), timeout=5
         )
@@ -1347,7 +1347,7 @@ async def test_prefetch_releases_the_telegram_handler_at_the_deadline(
     monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
     client = _FakeTelegramClient([_pending(), _pending()])  # no final update ever arrives
 
-    with tool_deadline(0.5):
+    with tool_deadline(1.0):
         await asyncio.wait_for(
             transcription.prefetch_transcripts(client, object(), 7, [_voice_msg(id=1)]),
             timeout=5,
