@@ -142,6 +142,12 @@ def tool(monkeypatch, tmp_path):
                 out.write(b"video")
             return file
 
+        def add_event_handler(self, callback, event=None):
+            pass
+
+        def remove_event_handler(self, callback, event=None):
+            pass
+
     client = _Client()
     monkeypatch.setattr(media, "get_client", lambda account=None: client)
     monkeypatch.setattr(media, "clients", {"default": client})

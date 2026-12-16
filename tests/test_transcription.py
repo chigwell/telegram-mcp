@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from telethon.tl import types
 
 from telegram_mcp import runtime, transcription
 from telegram_mcp.floodgate import TelegramRateLimitedError
@@ -311,66 +312,257 @@ def test_render_voice_text_disabled_shows_duration_only():
 
 
 # ---------------------------------------------------------------------------
-# Telegram engine: pending must be polled, not silently dropped
+# Telegram engine: a pending result is waited for as updateTranscribedAudio
 # ---------------------------------------------------------------------------
 
 
+def _pending(transcription_id=1):
+    return SimpleNamespace(pending=True, text=None, transcription_id=transcription_id)
+
+
+def _ready(text="done"):
+    return SimpleNamespace(pending=False, text=text, transcription_id=1)
+
+
+def _update(transcription_id, text, pending=False):
+    return types.UpdateTranscribedAudio(
+        peer=types.PeerUser(user_id=1),
+        msg_id=42,
+        transcription_id=transcription_id,
+        text=text,
+        pending=pending or None,
+    )
+
+
 class _FakeTelegramClient:
-    def __init__(self, responses):
+    """Answers each TranscribeAudioRequest from ``responses``.
+
+    ``updates`` maps a 1-based request number to updateTranscribedAudio objects
+    that reach the handlers *before* that reply returns; ``emit_soon`` delivers
+    one while the call is waiting.
+    """
+
+    def __init__(self, responses, updates=None):
         self._responses = list(responses)
+        self._updates = updates or {}
         self.calls = 0
+        self.handlers = []
+        self._tasks = []
+
+    def add_event_handler(self, callback, event=None):
+        self.handlers.append((callback, event))
+
+    def remove_event_handler(self, callback, event=None):
+        self.handlers = [h for h in self.handlers if h[0] is not callback]
+
+    async def emit(self, update):
+        for callback, event in list(self.handlers):
+            if isinstance(update, event.types):
+                await callback(update)
+
+    def emit_soon(self, update, delay=0.01):
+        async def _later():
+            await asyncio.sleep(delay)
+            await self.emit(update)
+
+        self._tasks.append(asyncio.ensure_future(_later()))
 
     async def get_input_entity(self, entity):
         return "peer"
 
     async def __call__(self, request):
         self.calls += 1
+        for update in self._updates.get(self.calls, []):
+            await self.emit(update)
         resp = self._responses.pop(0)
         if isinstance(resp, Exception):
             raise resp
         return resp
 
 
-@pytest.mark.asyncio
-async def test_transcribe_via_telegram_polls_until_ready(monkeypatch):
-    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
-    monkeypatch.setattr(transcription.asyncio, "sleep", _async_return(None))
-    client = _FakeTelegramClient(
-        [
-            SimpleNamespace(pending=True, text=None),
-            SimpleNamespace(pending=True, text=None),
-            SimpleNamespace(pending=False, text="full text, no dropped tail"),
-        ]
+async def _via_telegram(client, message_id=42):
+    return await transcription._transcribe_via_telegram(
+        client, object(), SimpleNamespace(id=message_id)
     )
 
-    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=42))
 
-    assert result == {"status": "ok", "text": "full text, no dropped tail"}
-    assert client.calls == 3  # 1 initial + 2 polls, matches the live 83s-recording measurement
+@pytest.fixture
+def short_wait(monkeypatch):
+    """Do not wait half a minute for an update that the test never sends."""
+    monkeypatch.setattr(transcription, "_UPDATE_WAIT_SECONDS", 0.05)
+
+
+@pytest.fixture
+def premium(monkeypatch):
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
 
 
 @pytest.mark.asyncio
-async def test_transcribe_via_telegram_first_call_ready_needs_no_poll(monkeypatch):
-    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
-    monkeypatch.setattr(transcription.asyncio, "sleep", _async_return(None))
-    client = _FakeTelegramClient([SimpleNamespace(pending=False, text="instant")])
+async def test_transcribe_via_telegram_first_call_ready_needs_no_wait(premium):
+    client = _FakeTelegramClient([_ready("instant")])
 
-    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+    result = await _via_telegram(client)
 
     assert result == {"status": "ok", "text": "instant"}
+    assert client.calls == 1
+    assert client.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_waits_for_the_final_update(premium):
+    client = _FakeTelegramClient([_pending()])
+    client.emit_soon(_update(1, "full text, no dropped tail"))
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "ok", "text": "full text, no dropped tail"}
+    assert client.calls == 1  # no second request when the update arrives
+    assert client.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_keeps_an_update_that_beats_the_reply(premium):
+    client = _FakeTelegramClient([_pending()], updates={1: [_update(1, "early")]})
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "ok", "text": "early"}
     assert client.calls == 1
 
 
 @pytest.mark.asyncio
-async def test_transcribe_via_telegram_gives_up_after_poll_budget_and_degrades(monkeypatch):
-    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
-    monkeypatch.setattr(transcription.asyncio, "sleep", _async_return(None))
-    monkeypatch.setattr(transcription, "_POLL_ATTEMPTS", 2)
-    client = _FakeTelegramClient([SimpleNamespace(pending=True, text=None)] * 10)
+async def test_transcribe_via_telegram_ignores_intermediate_updates(premium):
+    client = _FakeTelegramClient([_pending()])
+    client.emit_soon(_update(1, "full text but", pending=True), delay=0.01)
+    client.emit_soon(_update(1, "full text but not yet", pending=True), delay=0.02)
+    client.emit_soon(_update(1, "full text, final"), delay=0.05)
 
-    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+    result = await _via_telegram(client)
 
-    assert result == {"status": "pending"}  # honest degradation, not a crash
+    assert result == {"status": "ok", "text": "full text, final"}
+    assert client.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_never_returns_intermediate_text(premium, short_wait):
+    client = _FakeTelegramClient([_pending(), _pending()], updates={1: [_update(1, "half", True)]})
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "pending"}
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_ignores_another_transcription(premium, short_wait):
+    client = _FakeTelegramClient([_pending(1), _pending(1)], updates={1: [_update(2, "not mine")]})
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "pending"}
+    assert client.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_asks_once_more_when_no_update_arrives(premium, short_wait):
+    client = _FakeTelegramClient([_pending(), _ready("second ask")])
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "ok", "text": "second ask"}
+    assert client.calls == 2
+    assert client.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_degrades_to_pending_after_one_extra_request(
+    premium, short_wait, transcript_cache_dir
+):
+    client = _FakeTelegramClient([_pending()] * 10)
+
+    result = await transcription.transcribe_cached(
+        client, object(), SimpleNamespace(id=42), "telegram", chat_id=7
+    )
+
+    assert result["status"] == "pending"  # honest degradation, not a crash
+    assert client.calls == 2  # never a polling loop
+    assert transcription.get_cached_transcript(7, 42) is None
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_takes_a_late_update_during_the_second_request(
+    premium, short_wait
+):
+    client = _FakeTelegramClient([_pending(), _pending()], updates={2: [_update(1, "just in")]})
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "ok", "text": "just in"}
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_second_request_error_is_reported(premium, short_wait):
+    failure = RuntimeError("boom")
+    client = _FakeTelegramClient([_pending(), failure])
+
+    result = await _via_telegram(client)
+
+    assert result["status"] == "error"
+    assert result["exception"] is failure
+    assert client.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_second_request_is_not_mapped_to_premium(
+    monkeypatch, premium, short_wait
+):
+    monkeypatch.setattr(transcription, "is_premium_rpc_error", lambda e: True)
+    client = _FakeTelegramClient([_pending(), RuntimeError("PREMIUM_ACCOUNT_REQUIRED")])
+
+    result = await _via_telegram(client)
+
+    assert result["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_removes_the_handler_when_the_request_fails(premium):
+    client = _FakeTelegramClient([RuntimeError("boom")])
+
+    result = await _via_telegram(client)
+
+    assert result["status"] == "error"
+    assert client.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_removes_the_handler_when_cancelled_while_waiting(premium):
+    client = _FakeTelegramClient([_pending()])
+    task = asyncio.ensure_future(_via_telegram(client))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(client.handlers) == 1  # waiting for the update
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert client.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_concurrent_calls_get_their_own_text(premium):
+    client = _FakeTelegramClient([_pending(1), _pending(2)])
+    first = asyncio.ensure_future(_via_telegram(client, message_id=10))
+    second = asyncio.ensure_future(_via_telegram(client, message_id=20))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(client.handlers) == 2
+    await client.emit(_update(2, "text two"))
+    await client.emit(_update(1, "text one"))
+
+    assert await first == {"status": "ok", "text": "text one"}
+    assert await second == {"status": "ok", "text": "text two"}
+    assert client.calls == 2
+    assert client.handlers == []
 
 
 @pytest.mark.asyncio
@@ -406,14 +598,6 @@ def account_label():
     token = runtime._CURRENT_ACCOUNT.set("acc")
     yield "acc"
     runtime._CURRENT_ACCOUNT.reset(token)
-
-
-def _pending():
-    return SimpleNamespace(pending=True, text=None)
-
-
-def _ready(text="done"):
-    return SimpleNamespace(pending=False, text=text)
 
 
 def _fill_transcribe_window(label, count=9):
@@ -494,10 +678,10 @@ async def test_transcribe_via_telegram_window_reopens_with_time(monkeypatch, acc
 
 
 @pytest.mark.asyncio
-async def test_transcribe_via_telegram_each_poll_takes_a_slot(monkeypatch, account_label):
-    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
-    monkeypatch.setattr(transcription.asyncio, "sleep", _async_return(None))
-    client = _FakeTelegramClient([_pending(), _pending(), _ready("x")])
+async def test_transcribe_via_telegram_takes_one_slot_per_request(
+    monkeypatch, premium, account_label, short_wait
+):
+    client = _FakeTelegramClient([_pending(), _ready("x")])
     taken = []
     real = runtime.try_floodgate_budget_admission
 
@@ -507,32 +691,58 @@ async def test_transcribe_via_telegram_each_poll_takes_a_slot(monkeypatch, accou
 
     monkeypatch.setattr(transcription, "try_floodgate_budget_admission", _spy)
 
-    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+    result = await _via_telegram(client)
 
     assert result == {"status": "ok", "text": "x"}
-    assert taken == [("acc", "transcribe")] * 3
-    assert client.calls == 3
+    assert taken == [("acc", "transcribe")] * 2  # the request and the one extra ask
+    assert client.calls == 2
 
 
 @pytest.mark.asyncio
-async def test_transcribe_via_telegram_refusal_mid_polling_stops_without_caching(
-    monkeypatch, account_label, transcript_cache_dir
+async def test_transcribe_via_telegram_an_update_costs_a_single_slot(premium, account_label):
+    client = _FakeTelegramClient([_pending()])
+    client.emit_soon(_update(1, "waited"))
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "ok", "text": "waited"}
+    gate, _ = runtime._floodgate()
+    assert gate.snapshot(account_label)["categories"]["transcribe"]["used"] == 1
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_refused_second_request_stops_without_caching(
+    premium, account_label, short_wait, transcript_cache_dir
 ):
-    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
-    monkeypatch.setattr(transcription.asyncio, "sleep", _async_return(None))
     client = _FakeTelegramClient([_pending()] * 10)
     _fill_transcribe_window(account_label, count=8)  # one slot left: the first request
 
-    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+    result = await _via_telegram(client)
 
     assert result["status"] == "error"
     assert isinstance(result["exception"], TelegramRateLimitedError)
-    assert client.calls == 1  # the re-poll never left
+    assert result["exception"].category == "transcribe"
+    assert client.calls == 1  # the second request never left
+    assert client.handlers == []
     cached = await transcription.transcribe_cached(
-        client, object(), SimpleNamespace(id=1), "telegram", chat_id=7
+        client, object(), SimpleNamespace(id=42), "telegram", chat_id=7
     )
     assert cached["status"] == "error"
-    assert transcription.get_cached_transcript(7, 1) is None
+    assert transcription.get_cached_transcript(7, 42) is None
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_refused_first_request_installs_no_lasting_handler(
+    premium, account_label
+):
+    client = _FakeTelegramClient([])
+    _fill_transcribe_window(account_label)
+
+    result = await _via_telegram(client)
+
+    assert result["status"] == "error"
+    assert client.calls == 0
+    assert client.handlers == []
 
 
 @pytest.mark.asyncio
@@ -801,6 +1011,23 @@ async def test_prefetch_fills_cache_up_to_voice_budget(monkeypatch, transcript_c
     assert calls == [1]  # budget exhausted after the first voice message
     assert transcription.get_cached_transcript(7, 1)["text"] == "text-1"
     assert transcription.get_cached_transcript(7, 2) is None  # left for next explicit call
+
+
+@pytest.mark.asyncio
+async def test_prefetch_caches_the_text_that_arrives_as_an_update(
+    monkeypatch, premium, transcript_cache_dir
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
+    client = _FakeTelegramClient([_pending()])
+    client.emit_soon(_update(1, "from the update"))
+
+    await transcription.prefetch_transcripts(client, object(), 7, [_voice_msg(id=42)])
+
+    cached = transcription.get_cached_transcript(7, 42)
+    assert cached["text"] == "from the update"
+    assert client.calls == 1
+    assert client.handlers == []
 
 
 @pytest.mark.asyncio

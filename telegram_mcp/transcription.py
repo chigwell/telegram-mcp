@@ -6,7 +6,8 @@ Four engines behind one interface (see ``transcribe``):
   the last speech segment in roughly 2 of 3 real recordings (proven with
   per-segment timestamps against a local Whisper run on 2026-08-20 - see
   ``~/Workspace/AI Playground/docs/2026-08-20-telegram-voice-transcripts.md``).
-  Async: a long recording comes back ``pending=True`` and must be polled.
+  Async: a long recording comes back ``pending=True``; the final text is
+  pushed as ``updateTranscribedAudio`` and waited for, not polled.
 * ``groq`` - Groq-hosted ``whisper-large-v3-turbo``. Does not drop the tail,
   but costs a download+upload per voice message and sends the audio to a
   third party. Primary engine by owner decision (2026-08-20); ``telegram``
@@ -38,7 +39,8 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from telethon.tl import functions
+from telethon import events
+from telethon.tl import functions, types
 
 from telegram_mcp.floodgate import TelegramRateLimitedError
 from telegram_mcp.runtime import (
@@ -459,8 +461,11 @@ def format_duration(seconds: Optional[int]) -> str:
 # Engines
 # ---------------------------------------------------------------------------
 
-_POLL_ATTEMPTS = 10
-_POLL_INTERVAL_SECONDS = 2.0
+# How long to wait for the final updateTranscribedAudio before asking again.
+# Measured live: 27 of 28 updates for recordings up to 219 s arrived within
+# 22.4 s; the rest of the way (9-12 minute recordings take 40-95 s) is covered
+# by returning "pending" and asking again later - Telegram keeps the text.
+_UPDATE_WAIT_SECONDS = 30.0
 
 
 def _transcribe_slot_refusal() -> Optional[dict]:
@@ -485,36 +490,76 @@ def _transcribe_slot_refusal() -> Optional[dict]:
 
 
 async def _transcribe_via_telegram(cl, entity, msg) -> dict:
-    """Native Premium transcription. Polls while pending=True - proven live on
-    2026-08-20: an 83s recording matured after 3 polls (~6.6s); without
-    polling, long voice messages come back empty."""
+    """Native Premium transcription.
+
+    A short recording comes back ready. A long one comes back ``pending=True``
+    and Telegram pushes the final text as ``updateTranscribedAudio`` with the
+    same ``transcription_id`` (intermediate updates keep ``pending=True`` and
+    carry a growing prefix, so they are never taken for the result). Without
+    waiting for it, long voice messages come back empty.
+
+    One request per message in the normal case; if no final update arrives in
+    ``_UPDATE_WAIT_SECONDS`` (updates are best-effort) one more request asks for
+    the text again, and the message stays ``pending`` if it is still not ready.
+    Every request takes a floodgate slot right before it goes out.
+    """
     if not await account_is_premium(cl):
         return {"status": "premium_required"}
     peer = await cl.get_input_entity(entity)
-    # Every request (first and each re-poll) takes a slot right before it goes out.
+
+    # Final texts by transcription_id. The handler is installed before the
+    # request: the update may be dispatched before the reply is awaited.
+    finished: dict = {}
+    arrived = asyncio.Event()
+
+    async def _on_update(update) -> None:
+        if getattr(update, "pending", None):
+            return
+        finished[update.transcription_id] = update.text
+        arrived.set()
+
     if (refused := _transcribe_slot_refusal()) is not None:
         return refused
+    event = events.Raw(types=types.UpdateTranscribedAudio)
+    cl.add_event_handler(_on_update, event)
     try:
-        result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
-    except Exception as e:
-        if is_premium_rpc_error(e):
-            return {"status": "premium_required"}
-        return {"status": "error", "error": str(e), "exception": e}
+        try:
+            result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
+        except Exception as e:
+            if is_premium_rpc_error(e):
+                return {"status": "premium_required"}
+            return {"status": "error", "error": str(e), "exception": e}
+        if not getattr(result, "pending", False):
+            return {"status": "ok", "text": result.text}
 
-    attempts = 0
-    while getattr(result, "pending", False) and attempts < _POLL_ATTEMPTS:
-        await asyncio.sleep(_POLL_INTERVAL_SECONDS)
-        attempts += 1
+        transcription_id = result.transcription_id
+        deadline = asyncio.get_running_loop().time() + _UPDATE_WAIT_SECONDS
+        while transcription_id not in finished:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            arrived.clear()
+            try:
+                await asyncio.wait_for(arrived.wait(), remaining)
+            except asyncio.TimeoutError:
+                break
+        if transcription_id in finished:
+            return {"status": "ok", "text": finished[transcription_id]}
+
+        # No final update in time: ask once more.
         if (refused := _transcribe_slot_refusal()) is not None:
             return refused
         try:
             result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
         except Exception as e:
             return {"status": "error", "error": str(e), "exception": e}
-
-    if getattr(result, "pending", False):
+        if not getattr(result, "pending", False):
+            return {"status": "ok", "text": result.text}
+        if transcription_id in finished:  # arrived while the second request was in flight
+            return {"status": "ok", "text": finished[transcription_id]}
         return {"status": "pending"}
-    return {"status": "ok", "text": result.text}
+    finally:
+        cl.remove_event_handler(_on_update, event)
 
 
 async def _download_audio(cl, msg, limit: Optional[int], cfg=None):

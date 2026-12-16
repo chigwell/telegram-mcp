@@ -555,12 +555,24 @@ def _telegram_answer(code, message):
 
 
 class _TranscribingClient(_FakeClient):
-    """Answers TranscribeAudioRequest with "pending" `pending_polls` times, then `final`."""
+    """Answers TranscribeAudioRequest with "pending" `pending_polls` times, then `final`.
+
+    No updateTranscribedAudio ever arrives, so every pending answer is followed by
+    the one extra request.
+    """
 
     def __init__(self, pending_polls, final):
         super().__init__(messages_by_id={ERR_MESSAGE_ID: _voice_msg(id=ERR_MESSAGE_ID)})
-        self.answers = [SimpleNamespace(pending=True, text=None)] * pending_polls + [final]
+        self.answers = [
+            SimpleNamespace(pending=True, text=None, transcription_id=1)
+        ] * pending_polls + [final]
         self.requests = []
+
+    def add_event_handler(self, callback, event=None):
+        pass
+
+    def remove_event_handler(self, callback, event=None):
+        pass
 
     async def get_input_entity(self, entity):
         return _transcribe_request().peer
@@ -576,7 +588,7 @@ class _TranscribingClient(_FakeClient):
 async def _transcribe_with(monkeypatch, caplog, client):
     monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "on-demand")
     monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
-    monkeypatch.setattr(transcription, "_POLL_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(transcription, "_UPDATE_WAIT_SECONDS", 0)
     _patch_client(monkeypatch, client, SimpleNamespace(), ERR_CHAT_ID)
     with caplog.at_level(logging.DEBUG, logger="telegram_mcp"):
         return await messages.transcribe_voice(
@@ -601,7 +613,7 @@ def _assert_private_context_stays_out(reply, caplog, log_line):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pending_polls", [0, 2], ids=["first_call", "while_polling"])
+@pytest.mark.parametrize("pending_polls", [0, 1], ids=["first_call", "second_request"])
 async def test_transcribe_voice_names_the_telegram_error(
     monkeypatch, transcript_cache_dir, caplog, pending_polls
 ):
@@ -620,7 +632,7 @@ async def test_transcribe_voice_names_the_telegram_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pending_polls", [0, 2], ids=["first_call", "while_polling"])
+@pytest.mark.parametrize("pending_polls", [0, 1], ids=["first_call", "second_request"])
 async def test_transcribe_voice_flood_wait_says_how_long_to_wait(
     monkeypatch, transcript_cache_dir, caplog, pending_polls
 ):
