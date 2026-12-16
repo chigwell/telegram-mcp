@@ -272,6 +272,22 @@ def _tool_timeout_seconds(value: Optional[str] = None) -> Optional[float]:
     return timeout if timeout > 0 else None
 
 
+# loop.time() at which the running tool call times out; None when it has no limit.
+_TOOL_DEADLINE: ContextVar[Optional[float]] = ContextVar("tool_deadline", default=None)
+
+
+def tool_time_left() -> Optional[float]:
+    """Seconds until the running MCP tool call times out; None without a limit.
+
+    Set by the MCP handler that applies the timeout, so it is None for direct calls
+    (tests, scripts) and when TELEGRAM_TOOL_TIMEOUT_SECONDS is 0 or negative.
+    """
+    deadline = _TOOL_DEADLINE.get()
+    if deadline is None:
+        return None
+    return deadline - asyncio.get_running_loop().time()
+
+
 def _install_annotation_hook() -> None:
     from mcp.types import CallToolRequest, ServerResult, CallToolResult
 
@@ -286,6 +302,7 @@ def _install_annotation_hook() -> None:
         if timeout is None:
             response = await original_handler(req)
         else:
+            deadline_token = _TOOL_DEADLINE.set(asyncio.get_running_loop().time() + timeout)
             try:
                 response = await asyncio.wait_for(original_handler(req), timeout=timeout)
             except asyncio.TimeoutError:
@@ -306,6 +323,8 @@ def _install_annotation_hook() -> None:
                         isError=True,
                     )
                 )
+            finally:
+                _TOOL_DEADLINE.reset(deadline_token)
         if isinstance(response, ServerResult) and isinstance(response.root, CallToolResult):
             content = response.root.content
             if content:

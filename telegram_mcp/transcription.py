@@ -49,6 +49,7 @@ from telegram_mcp.runtime import (
     account_is_premium,
     is_premium_rpc_error,
     logger,
+    tool_time_left,
     try_floodgate_budget_admission,
 )
 
@@ -1000,15 +1001,28 @@ def _max_seconds_env() -> int:
         return 300
 
 
+# The tools that prefetch still look up topics and format the reply afterwards, so prefetch
+# stops this long before the tool timeout (same margin as the event-wait tools).
+_PREFETCH_TOOL_MARGIN_SECONDS = 5.0
+
+
 async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
     """Fill the cache for cache-miss voice/video-note messages, within budget.
 
     Only called for TELEGRAM_TRANSCRIBE=auto. on-demand mode leaves cache
     misses to render as "transcript pending" - callers must invoke
     transcribe_voice explicitly to pay for them.
+
+    Besides the voice/seconds budget, prefetch is bounded by the time left for the tool
+    call (see runtime.tool_time_left): once that, minus a margin for the rest of the
+    tool, is spent it stops and the remaining recordings stay "transcript pending", so
+    the message history still comes back. Without a tool timeout there is no such bound.
     """
     if transcribe_mode() != "auto":
         return
+    left = tool_time_left()
+    loop = asyncio.get_running_loop()
+    stop_at = None if left is None else loop.time() + left - _PREFETCH_TOOL_MARGIN_SECONDS
     budget = TranscribeBudget()
     engine = default_engine()
     for msg in messages:
@@ -1026,11 +1040,24 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
         duration = voice_duration(msg)
         if not budget.can_afford(duration):
             continue
+        if stop_at is not None and loop.time() >= stop_at:
+            return
         budget.charge(duration)
         try:
             # Shares the lock with transcribe_voice: a prefetch and an explicit
             # call for the same recording pay for it once between them.
-            outcome = await transcribe_cached(cl, entity, msg, engine, chat_id, duration=duration)
+            deadline = asyncio.timeout_at(stop_at)
+            async with deadline:
+                outcome = await transcribe_cached(
+                    cl, entity, msg, engine, chat_id, duration=duration
+                )
+        except TimeoutError:
+            # TimeoutError is an Exception, so this has to come before the catch-all
+            # below. An outer timeout or cancel never gets here (it propagates as
+            # CancelledError); a TimeoutError raised by an engine is an ordinary error.
+            if deadline.expired():
+                return
+            continue
         except Exception:
             continue
         # Paced out: every further recording would only pay get_me and

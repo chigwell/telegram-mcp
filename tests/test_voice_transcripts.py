@@ -8,6 +8,7 @@ unmodified, which is the backward-compatibility contract these tests pin down
 explicitly for the voice case.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -15,6 +16,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from mcp.types import CallToolRequest, CallToolRequestParams
 from telethon.errors import RPCError, rpc_message_to_error
 from telethon.tl import functions, types
 
@@ -739,3 +741,119 @@ async def test_list_messages_in_auto_mode_survives_a_paced_transcription(
     assert [m["transcript_status"] for m in out["results"]] == ["pending"] * 3
     assert client.requests == 0
     assert client.entity_lookups == 1  # prefetch stopped at the first refusal
+
+
+# ---------------------------------------------------------------------------
+# auto prefetch is bounded by the tool timeout
+# ---------------------------------------------------------------------------
+
+
+class _SilentTelegramClient(_FakeClient):
+    """Telegram keeps answering "pending" and never sends the final update."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.handlers = []
+        self.requests = 0
+
+    def add_event_handler(self, callback, event=None):
+        self.handlers.append(callback)
+
+    def remove_event_handler(self, callback, event=None):
+        self.handlers.remove(callback)
+
+    async def get_input_entity(self, entity):
+        return _transcribe_request().peer
+
+    async def __call__(self, request):
+        self.requests += 1
+        return SimpleNamespace(pending=True, text=None, transcription_id=self.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["list_messages", "get_history"])
+async def test_history_still_returns_when_auto_prefetch_runs_out_of_time(
+    monkeypatch, transcript_cache_dir, tool
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    monkeypatch.setattr(transcription, "_PREFETCH_TOOL_MARGIN_SECONDS", 0.0)
+    client = _SilentTelegramClient(messages_list=[_voice_msg(id=i) for i in (1, 2, 3)])
+    _patch_client(monkeypatch, client, SimpleNamespace(), 555)
+    token = runtime._TOOL_DEADLINE.set(asyncio.get_running_loop().time() + 0.5)
+    try:
+        result = await asyncio.wait_for(
+            getattr(messages, tool)(chat_id=555, limit=10, account=None), timeout=5
+        )
+    finally:
+        runtime._TOOL_DEADLINE.reset(token)
+
+    out = json.loads(result)["results"]
+    assert [m["transcript_status"] for m in out] == ["pending"] * 3
+    assert client.requests == 1  # the first recording used the whole time, the rest waited
+    assert client.handlers == []
+    assert transcription.get_cached_transcript(555, 1) is None
+    assert transcription._INFLIGHT_LOCKS == {}
+
+
+async def _call_probe(name="deadline_probe"):
+    request = CallToolRequest(
+        method="tools/call", params=CallToolRequestParams(name=name, arguments={})
+    )
+    handler = runtime.mcp._mcp_server.request_handlers[CallToolRequest]
+    return (await handler(request)).root
+
+
+@pytest.fixture
+def deadline_probe():
+    """A throw-away tool that reports the time the MCP handler left it."""
+    seen = []
+
+    async def deadline_probe() -> str:
+        seen.append(runtime.tool_time_left())
+        return "ok"
+
+    runtime.mcp.add_tool(deadline_probe)
+    yield seen
+    runtime.mcp.remove_tool("deadline_probe")
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_handler_gives_the_tool_its_time_left(monkeypatch, deadline_probe):
+    monkeypatch.setenv("TELEGRAM_TOOL_TIMEOUT_SECONDS", "40")
+
+    result = await _call_probe()
+
+    assert not result.isError
+    assert 35 < deadline_probe[0] <= 40
+    assert runtime.tool_time_left() is None  # reset once the call is over
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_handler_sets_no_deadline_without_a_timeout(monkeypatch, deadline_probe):
+    monkeypatch.setenv("TELEGRAM_TOOL_TIMEOUT_SECONDS", "0")
+
+    result = await _call_probe()
+
+    assert not result.isError
+    assert deadline_probe == [None]
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_is_reset_when_the_tool_times_out(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_TOOL_TIMEOUT_SECONDS", "0.05")
+
+    async def slow_probe() -> str:
+        await asyncio.sleep(5)
+        return "late"
+
+    runtime.mcp.add_tool(slow_probe)
+    try:
+        result = await _call_probe("slow_probe")
+    finally:
+        runtime.mcp.remove_tool("slow_probe")
+
+    assert result.isError
+    assert "GEN-TIMEOUT" in result.content[0].text
+    assert runtime.tool_time_left() is None

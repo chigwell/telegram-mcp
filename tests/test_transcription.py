@@ -3,6 +3,7 @@
 import asyncio
 import os
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1147,6 +1148,208 @@ async def test_prefetch_keeps_going_after_an_ordinary_error(monkeypatch, transcr
     await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1), _voice_msg(id=2)])
 
     assert calls == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# Prefetch is bounded by the time left for the tool call
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def tool_deadline(monkeypatch):
+    """Context manager: the running call has ``seconds`` before its tool timeout.
+
+    The deadline is set and reset inside the test's own context, as the MCP handler does.
+    The margin kept for the rest of the tool is dropped to zero.
+    """
+    monkeypatch.setattr(transcription, "_PREFETCH_TOOL_MARGIN_SECONDS", 0.0)
+
+    @contextmanager
+    def _deadline(seconds):
+        token = runtime._TOOL_DEADLINE.set(asyncio.get_running_loop().time() + seconds)
+        try:
+            yield
+        finally:
+            runtime._TOOL_DEADLINE.reset(token)
+
+    return _deadline
+
+
+def _hanging_after(calls, ready=()):
+    """An engine that answers the ids in ``ready`` and waits forever on any other."""
+
+    async def _engine(cl, entity, msg, engine):
+        calls.append(msg.id)
+        if msg.id in ready:
+            return {"status": "ok", "text": f"t{msg.id}"}
+        await asyncio.Event().wait()
+
+    return _engine
+
+
+def _assert_nothing_left_behind():
+    assert transcription._INFLIGHT_LOCKS == {}
+
+
+@pytest.mark.asyncio
+async def test_prefetch_stops_at_the_tool_deadline_and_leaves_the_rest_pending(
+    monkeypatch, transcript_cache_dir, tool_deadline
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+    monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls))
+
+    with tool_deadline(0.5):
+        await asyncio.wait_for(
+            transcription.prefetch_transcripts(
+                None, None, 7, [_voice_msg(id=1), _voice_msg(id=2)]
+            ),
+            timeout=5,
+        )
+
+    assert calls == [1]  # the second recording was never started
+    assert transcription.get_cached_transcript(7, 1) is None
+    _assert_nothing_left_behind()
+
+
+@pytest.mark.asyncio
+async def test_prefetch_keeps_what_finished_before_the_deadline(
+    monkeypatch, transcript_cache_dir, tool_deadline
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+    monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls, ready={1}))
+    messages = [_voice_msg(id=i) for i in (1, 2, 3)]
+
+    with tool_deadline(0.5):
+        await asyncio.wait_for(
+            transcription.prefetch_transcripts(None, None, 7, messages), timeout=5
+        )
+
+    assert calls == [1, 2]  # 2 timed out, 3 was not touched
+    assert transcription.get_cached_transcript(7, 1)["text"] == "t1"
+    assert transcription.get_cached_transcript(7, 2) is None
+    assert transcription.get_cached_transcript(7, 3) is None
+    _assert_nothing_left_behind()
+
+
+@pytest.mark.asyncio
+async def test_prefetch_starts_nothing_when_the_deadline_has_passed(
+    monkeypatch, transcript_cache_dir, tool_deadline
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+    monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls, ready={1}))
+
+    with tool_deadline(-1):
+        await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1)])
+
+    assert calls == []
+    assert transcription.get_cached_transcript(7, 1) is None
+
+
+@pytest.mark.asyncio
+async def test_prefetch_keeps_a_margin_for_the_rest_of_the_tool(monkeypatch, transcript_cache_dir):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+    monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls, ready={1}))
+    token = runtime._TOOL_DEADLINE.set(asyncio.get_running_loop().time() + 4)
+    try:  # 4 s left, the margin is 5 s
+        await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1)])
+    finally:
+        runtime._TOOL_DEADLINE.reset(token)
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_prefetch_without_a_deadline_is_unbounded(monkeypatch, transcript_cache_dir):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+    monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls, ready={1, 2}))
+    assert runtime.tool_time_left() is None
+
+    await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1), _voice_msg(id=2)])
+
+    assert calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_prefetch_does_not_swallow_an_outer_timeout(monkeypatch, transcript_cache_dir):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+    monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls))
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1)])
+
+    assert calls == [1]
+    _assert_nothing_left_behind()
+
+
+@pytest.mark.asyncio
+async def test_prefetch_does_not_swallow_a_cancel_before_its_own_deadline(
+    monkeypatch, transcript_cache_dir, tool_deadline
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+    monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls))
+    with tool_deadline(60):
+        task = asyncio.ensure_future(
+            transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1)])
+        )
+        while not calls:
+            await asyncio.sleep(0.01)
+
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    _assert_nothing_left_behind()
+
+
+@pytest.mark.asyncio
+async def test_prefetch_treats_an_engine_timeout_as_an_ordinary_error(
+    monkeypatch, transcript_cache_dir, tool_deadline
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+
+    async def _engine(cl, entity, msg, engine):
+        calls.append(msg.id)
+        if msg.id == 1:
+            raise TimeoutError("the engine's own timeout")
+        return {"status": "ok", "text": "fine"}
+
+    monkeypatch.setattr(transcription, "transcribe", _engine)
+
+    with tool_deadline(60):
+        await transcription.prefetch_transcripts(
+            None, None, 7, [_voice_msg(id=1), _voice_msg(id=2)]
+        )
+
+    assert calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_prefetch_releases_the_telegram_handler_at_the_deadline(
+    monkeypatch, transcript_cache_dir, tool_deadline, premium
+):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
+    client = _FakeTelegramClient([_pending(), _pending()])  # no final update ever arrives
+
+    with tool_deadline(0.5):
+        await asyncio.wait_for(
+            transcription.prefetch_transcripts(client, object(), 7, [_voice_msg(id=1)]),
+            timeout=5,
+        )
+
+    assert client.calls == 1
+    assert client.handlers == []
+    assert transcription.get_cached_transcript(7, 1) is None
+    _assert_nothing_left_behind()
 
 
 # ---------------------------------------------------------------------------
