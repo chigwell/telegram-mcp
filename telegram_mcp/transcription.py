@@ -40,7 +40,15 @@ from typing import Optional
 import httpx
 from telethon.tl import functions
 
-from telegram_mcp.runtime import account_is_premium, is_premium_rpc_error, logger
+from telegram_mcp.floodgate import TelegramRateLimitedError
+from telegram_mcp.runtime import (
+    _CURRENT_ACCOUNT,
+    TRANSCRIBE_FLOODGATE_CATEGORY,
+    account_is_premium,
+    is_premium_rpc_error,
+    logger,
+    try_floodgate_budget_admission,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -455,6 +463,27 @@ _POLL_ATTEMPTS = 10
 _POLL_INTERVAL_SECONDS = 2.0
 
 
+def _transcribe_slot_refusal() -> Optional[dict]:
+    """Reserve one floodgate slot for the next ``TranscribeAudioRequest``.
+
+    Returns None when the request may go out, otherwise the error result that
+    carries the refusal (rendered by ``log_and_format_error`` as the usual
+    floodgate reply). Outside a ``with_account`` call there is no account label
+    to meter, so no slot is taken.
+    """
+    label = _CURRENT_ACCOUNT.get()
+    if not label:
+        return None
+    wait = try_floodgate_budget_admission(label, TRANSCRIBE_FLOODGATE_CATEGORY)
+    if not wait:
+        return None
+    return {
+        "status": "error",
+        "error": "local rate limit for native transcription",
+        "exception": TelegramRateLimitedError(label, TRANSCRIBE_FLOODGATE_CATEGORY, wait),
+    }
+
+
 async def _transcribe_via_telegram(cl, entity, msg) -> dict:
     """Native Premium transcription. Polls while pending=True - proven live on
     2026-08-20: an 83s recording matured after 3 polls (~6.6s); without
@@ -462,6 +491,9 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
     if not await account_is_premium(cl):
         return {"status": "premium_required"}
     peer = await cl.get_input_entity(entity)
+    # Every request (first and each re-poll) takes a slot right before it goes out.
+    if (refused := _transcribe_slot_refusal()) is not None:
+        return refused
     try:
         result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
     except Exception as e:
@@ -473,6 +505,8 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
     while getattr(result, "pending", False) and attempts < _POLL_ATTEMPTS:
         await asyncio.sleep(_POLL_INTERVAL_SECONDS)
         attempts += 1
+        if (refused := _transcribe_slot_refusal()) is not None:
+            return refused
         try:
             result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
         except Exception as e:
@@ -948,9 +982,13 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
         try:
             # Shares the lock with transcribe_voice: a prefetch and an explicit
             # call for the same recording pay for it once between them.
-            await transcribe_cached(cl, entity, msg, engine, chat_id, duration=duration)
+            outcome = await transcribe_cached(cl, entity, msg, engine, chat_id, duration=duration)
         except Exception:
             continue
+        # Paced out: every further recording would only pay get_me and
+        # get_input_entity for a certain refusal. Leave them "pending".
+        if isinstance(outcome.get("exception"), TelegramRateLimitedError):
+            return
 
 
 # ---------------------------------------------------------------------------

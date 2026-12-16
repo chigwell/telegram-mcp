@@ -669,3 +669,61 @@ async def test_transcribe_voice_error_text_stays_private(
 
     assert re.fullmatch(expected, reply)
     _assert_private_context_stays_out(reply, caplog, FAILED_LOG_LINE)
+
+
+@pytest.mark.asyncio
+async def test_transcribe_voice_says_how_long_to_wait_when_the_floodgate_paces_it(
+    monkeypatch, transcript_cache_dir, caplog
+):
+    for _ in range(9):  # the whole "transcribe" window of the account is spent
+        assert not runtime.try_floodgate_budget_admission("acc", "transcribe")
+    client = _TranscribingClient(0, SimpleNamespace(pending=False, text="never asked"))
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "on-demand")
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    _patch_client(monkeypatch, client, SimpleNamespace(), ERR_CHAT_ID)
+
+    with caplog.at_level(logging.DEBUG, logger="telegram_mcp"):
+        reply = await messages.transcribe_voice(
+            chat_id=ERR_CHAT_ID, message_id=ERR_MESSAGE_ID, engine="telegram", account="acc"
+        )
+
+    assert reply.startswith("Rate limit exceeded (FloodGate)")
+    assert re.search(r"waiting \d+ seconds", reply)
+    assert "Do NOT retry immediately" in reply
+    assert client.requests == []  # no TranscribeAudioRequest went out
+    assert transcription.get_cached_transcript(ERR_CHAT_ID, ERR_MESSAGE_ID) is None
+    _assert_private_context_stays_out(
+        reply, caplog, "Floodgate defers internal operation; returning a rate-limit reply."
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_messages_in_auto_mode_survives_a_paced_transcription(
+    monkeypatch, transcript_cache_dir
+):
+    for _ in range(9):
+        assert not runtime.try_floodgate_budget_admission("acc", "transcribe")
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+
+    class _CountingClient(_FakeClient):
+        entity_lookups = 0
+        requests = 0
+
+        async def get_input_entity(self, entity):
+            self.entity_lookups += 1
+            return "peer"
+
+        async def __call__(self, request):
+            self.requests += 1
+            raise AssertionError("the floodgate must keep the request back")
+
+    client = _CountingClient(messages_list=[_voice_msg(id=i) for i in (1, 2, 3)])
+    _patch_client(monkeypatch, client, SimpleNamespace(), 1)
+
+    out = json.loads(await messages.list_messages(chat_id=1, limit=10, account="acc"))
+
+    assert [m["transcript_status"] for m in out["results"]] == ["pending"] * 3
+    assert client.requests == 0
+    assert client.entity_lookups == 1  # prefetch stopped at the first refusal

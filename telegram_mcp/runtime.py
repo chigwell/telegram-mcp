@@ -1029,6 +1029,11 @@ def _get_floodgate_enabled() -> bool:
     return True
 
 
+# Floodgate category of messages.transcribeAudio (native Telegram transcription).
+# One constant so a typo cannot silently fall back to the 1000/60 "default" bucket.
+TRANSCRIBE_FLOODGATE_CATEGORY = "transcribe"
+
+
 def _floodgate():
     """Lazily build the shared gate+breaker pair (module globals so tests can patch)."""
     global _floodgate_gate, _floodgate_breaker
@@ -1044,7 +1049,13 @@ def _floodgate():
                     window_sec=60.0,
                     sustained_max_calls=60,
                     sustained_window_sec=3600.0,
-                )
+                ),
+                # messages.transcribeAudio empirical boundary: 10 requests in
+                # ~31s per account pass, the 11th gets FLOOD_WAIT_X where X is
+                # the rest of the window. Cached and fresh recordings, short and
+                # long, count alike. 9/32s keeps one request and ~1s of margin;
+                # Telegram does not publish this quota.
+                TRANSCRIBE_FLOODGATE_CATEGORY: RateLimitSpec(max_calls=9, window_sec=32.0),
             },
             flood_backoff=True,
         )

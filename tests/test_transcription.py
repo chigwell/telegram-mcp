@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from telegram_mcp import transcription
+from telegram_mcp import runtime, transcription
+from telegram_mcp.floodgate import TelegramRateLimitedError
 
 
 def _async_return(value):
@@ -395,6 +396,200 @@ async def test_transcribe_via_telegram_rpc_error_maps_to_premium_required(monkey
 
 
 # ---------------------------------------------------------------------------
+# Telegram engine: every request takes a slot of the "transcribe" floodgate category
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def account_label():
+    """Run the test as a call made through ``with_account`` for account "acc"."""
+    token = runtime._CURRENT_ACCOUNT.set("acc")
+    yield "acc"
+    runtime._CURRENT_ACCOUNT.reset(token)
+
+
+def _pending():
+    return SimpleNamespace(pending=True, text=None)
+
+
+def _ready(text="done"):
+    return SimpleNamespace(pending=False, text=text)
+
+
+def _fill_transcribe_window(label, count=9):
+    for _ in range(count):
+        assert not runtime.try_floodgate_budget_admission(label, "transcribe")
+
+
+def test_transcribe_category_is_nine_per_32_seconds(account_label):
+    gate, _ = runtime._floodgate()
+    gate.try_acquire(account_label, "transcribe")
+
+    spec = gate.snapshot(account_label)["categories"]["transcribe"]
+
+    assert (spec["max_calls"], spec["window_sec"]) == (9, 32.0)
+
+
+def test_transcribe_category_is_independent_of_other_categories(account_label):
+    _fill_transcribe_window(account_label)
+    assert runtime.try_floodgate_budget_admission(account_label, "transcribe")
+
+    assert not runtime.try_floodgate_budget_admission(account_label, "default")
+    assert not runtime.try_floodgate_budget_admission(account_label, "history")
+    gate, _ = runtime._floodgate()
+    for _ in range(30):
+        gate.try_acquire(account_label, "history")
+    assert runtime.try_floodgate_budget_admission(account_label, "transcribe")
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_tenth_request_in_the_window_is_refused(
+    monkeypatch, account_label
+):
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    client = _FakeTelegramClient([_ready("t")] * 20)
+
+    results = [
+        await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=i))
+        for i in range(10)
+    ]
+
+    assert [r["status"] for r in results] == ["ok"] * 9 + ["error"]
+    assert client.calls == 9  # the refused request never left
+    refused = results[-1]
+    assert isinstance(refused["exception"], TelegramRateLimitedError)
+    assert refused["exception"].category == "transcribe"
+    assert refused["exception"].retry_after_sec > 0
+    assert "rate limit" in refused["error"]
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_window_reopens_with_time(monkeypatch, account_label):
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    clock = {"now": 1000.0}
+    real_gate = runtime.TelegramRateLimitGate
+    monkeypatch.setattr(runtime, "_floodgate_gate", None)
+    monkeypatch.setattr(
+        runtime,
+        "TelegramRateLimitGate",
+        lambda **kw: real_gate(time_func=lambda: clock["now"], jitter_func=lambda a, b: 0.0, **kw),
+    )
+    client = _FakeTelegramClient([_ready("t")] * 20)
+    _fill_transcribe_window(account_label)
+    refused = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+    assert refused["status"] == "error"
+
+    assert refused["exception"].retry_after_sec == 32.0
+    clock["now"] += 32.0
+    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+
+    assert result["status"] == "ok"
+    assert client.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_each_poll_takes_a_slot(monkeypatch, account_label):
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    monkeypatch.setattr(transcription.asyncio, "sleep", _async_return(None))
+    client = _FakeTelegramClient([_pending(), _pending(), _ready("x")])
+    taken = []
+    real = runtime.try_floodgate_budget_admission
+
+    def _spy(label, category):
+        taken.append((label, category))
+        return real(label, category)
+
+    monkeypatch.setattr(transcription, "try_floodgate_budget_admission", _spy)
+
+    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+
+    assert result == {"status": "ok", "text": "x"}
+    assert taken == [("acc", "transcribe")] * 3
+    assert client.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_refusal_mid_polling_stops_without_caching(
+    monkeypatch, account_label, transcript_cache_dir
+):
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    monkeypatch.setattr(transcription.asyncio, "sleep", _async_return(None))
+    client = _FakeTelegramClient([_pending()] * 10)
+    _fill_transcribe_window(account_label, count=8)  # one slot left: the first request
+
+    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+
+    assert result["status"] == "error"
+    assert isinstance(result["exception"], TelegramRateLimitedError)
+    assert client.calls == 1  # the re-poll never left
+    cached = await transcription.transcribe_cached(
+        client, object(), SimpleNamespace(id=1), "telegram", chat_id=7
+    )
+    assert cached["status"] == "error"
+    assert transcription.get_cached_transcript(7, 1) is None
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_without_account_label_takes_no_slot(monkeypatch, caplog):
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    client = _FakeTelegramClient([_ready("x")] * 12)
+
+    with caplog.at_level("DEBUG", logger="telegram_mcp"):
+        results = [
+            await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=i))
+            for i in range(12)
+        ]
+
+    assert [r["status"] for r in results] == ["ok"] * 12  # never metered
+    assert "budget check failed" not in caplog.text
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_takes_no_slot_when_the_floodgate_is_off(
+    monkeypatch, account_label
+):
+    monkeypatch.setenv("TELEGRAM_FLOODGATE", "0")
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    client = _FakeTelegramClient([_ready("x")] * 12)
+
+    results = [
+        await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=i))
+        for i in range(12)
+    ]
+
+    assert [r["status"] for r in results] == ["ok"] * 12
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_checks_premium_before_taking_a_slot(
+    monkeypatch, account_label
+):
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(False))
+    client = _FakeTelegramClient([])
+
+    result = await transcription._transcribe_via_telegram(client, object(), SimpleNamespace(id=1))
+
+    assert result == {"status": "premium_required"}
+    gate, _ = runtime._floodgate()
+    assert gate.snapshot(account_label)["categories"]["transcribe"]["used"] == 0
+
+
+@pytest.mark.asyncio
+async def test_other_engines_do_not_spend_transcribe_slots(monkeypatch, account_label):
+    async def _fake_groq(cl, msg):
+        return {"status": "ok", "text": "t"}
+
+    monkeypatch.setattr(transcription, "_transcribe_via_groq", _fake_groq)
+
+    for _ in range(12):
+        result = await transcription.transcribe(None, None, SimpleNamespace(id=1), "groq")
+        assert result["status"] == "ok"
+
+    assert not runtime.try_floodgate_budget_admission(account_label, "transcribe")
+
+
+# ---------------------------------------------------------------------------
 # Groq engine: in-memory download, never touches disk
 # ---------------------------------------------------------------------------
 
@@ -644,6 +839,50 @@ async def test_prefetch_does_not_cache_pending_results(monkeypatch, transcript_c
     await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=5)])
 
     assert transcription.get_cached_transcript(7, 5) is None
+
+
+@pytest.mark.asyncio
+async def test_prefetch_stops_after_the_first_floodgate_refusal(monkeypatch, transcript_cache_dir):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+
+    async def _paced(cl, entity, msg, engine):
+        calls.append(msg.id)
+        if msg.id == 2:
+            return {
+                "status": "error",
+                "error": "local rate limit for native transcription",
+                "exception": TelegramRateLimitedError("acc", "transcribe", 12.0),
+            }
+        return {"status": "ok", "text": f"t{msg.id}"}
+
+    monkeypatch.setattr(transcription, "transcribe", _paced)
+    messages = [_voice_msg(id=i) for i in (1, 2, 3, 4)]
+
+    await transcription.prefetch_transcripts(None, None, 7, messages)  # must not raise
+
+    assert calls == [1, 2]  # 3 and 4 are not touched
+    assert transcription.get_cached_transcript(7, 1)["text"] == "t1"
+    assert transcription.get_cached_transcript(7, 2) is None
+    assert transcription.get_cached_transcript(7, 3) is None
+
+
+@pytest.mark.asyncio
+async def test_prefetch_keeps_going_after_an_ordinary_error(monkeypatch, transcript_cache_dir):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    calls = []
+
+    async def _flaky(cl, entity, msg, engine):
+        calls.append(msg.id)
+        if msg.id == 1:
+            return {"status": "error", "error": "boom", "exception": RuntimeError("boom")}
+        return {"status": "ok", "text": "fine"}
+
+    monkeypatch.setattr(transcription, "transcribe", _flaky)
+
+    await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1), _voice_msg(id=2)])
+
+    assert calls == [1, 2]
 
 
 # ---------------------------------------------------------------------------
