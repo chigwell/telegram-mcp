@@ -660,7 +660,8 @@ async def export_contacts(account: Optional[str] = None) -> str:
         cl = get_client(account)
         await ensure_connected(cl)
         result = await cl(functions.contacts.GetContactsRequest(hash=0))
-        users = result.users
+        raw_users = getattr(result, "users", None) or []
+        users = [u for u in raw_users if is_chat_allowed(get_marked_id(u), u)]
         return json.dumps([format_entity(u) for u in users], indent=2, ensure_ascii=False)
     except Exception as e:
         return log_and_format_error("export_contacts", e)
