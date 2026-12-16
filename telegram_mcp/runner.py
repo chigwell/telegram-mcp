@@ -9,7 +9,7 @@ except UnsafeInstallationError as exc:
 
 import sqlite3
 import sys
-from telethon.errors import AuthKeyDuplicatedError, BotMethodInvalidError
+from telethon.errors import AuthKeyDuplicatedError
 
 # Ensure sys.stderr is reconfigured for UTF-8 on Windows where possible
 if hasattr(sys.stderr, "reconfigure"):
@@ -28,7 +28,7 @@ from telegram_mcp.singleton import (
     SessionLockError,
     session_identity,
 )
-import telegram_mcp.tools  # noqa: F401 - registers MCP tools via decorators
+from telegram_mcp.reader import mcp
 
 # Populated as each account's session lock is acquired; released in _main's
 # finally block so a lock is never held past this process's lifetime.
@@ -360,34 +360,6 @@ async def _main() -> None:
             *(_folder_allowlist.install(label, cl) for label, cl in clients.items())
         )
 
-        # Warm entity caches — StringSession has no persistent cache,
-        # so fetch all dialogs once per client to populate them.
-        # Runs in background: blocking startup on this (e.g. under a
-        # GetDialogsRequest flood wait) makes MCP clients time out, and
-        # resolve_entity() re-warms the cache on miss anyway.
-        print("Warming entity caches (background)...", file=sys.stderr)
-
-        async def _warm_caches() -> None:
-            async def _warm_client(label: str, cl: TelegramClient) -> None:
-                try:
-                    await cl.get_dialogs()
-                except BotMethodInvalidError:
-                    print(
-                        f"Skipping entity cache pre-warm for bot client "
-                        f"'{label}' (dialogs restricted for bots).",
-                        file=sys.stderr,
-                    )
-                except Exception as exc:
-                    print(f"Entity cache warm failed for '{label}': {exc}", file=sys.stderr)
-
-            try:
-                await asyncio.gather(*(_warm_client(label, cl) for label, cl in clients.items()))
-                print("Entity caches warmed.", file=sys.stderr)
-            except Exception as warm_exc:
-                print(f"Entity cache warm failed: {warm_exc}", file=sys.stderr)
-
-        asyncio.create_task(_warm_caches())
-
         catch_up_interval = _catch_up_interval()
         if catch_up_interval:
             asyncio.create_task(_periodic_catch_up(catch_up_interval))
@@ -484,27 +456,14 @@ def main() -> None:
         os.environ["MCP_HOST"] = host
     if port is not None:
         os.environ["MCP_PORT"] = str(port)
-    # Before _apply_exposed_tools_mode(): that prunes non-exposed tools from
-    # the tool manager, and the extension overrides validate tool names
-    # against that same manager. Narrowing send_file's extensions while
-    # send_file is not exposed is a valid configuration, so the name check
-    # has to see the full tool set.
-    _runtime._apply_file_extension_overrides()
-    hidden, excluded = _runtime._apply_exposed_tools_mode()
-    if hidden:
-        # These names are the menu for the "+" allowlist; without this line the
-        # only way to find them is reading the tool annotations in the source.
-        print(
-            f"TELEGRAM_EXPOSED_TOOLS hides {len(hidden)} tool(s); list any of them "
-            f"after '+' to expose it: {', '.join(sorted(hidden))}",
-            file=sys.stderr,
-        )
-    if excluded:
-        print(
-            f"TELEGRAM_EXPOSED_TOOLS excludes {len(excluded)} tool(s) listed "
-            f"after '-': {', '.join(sorted(excluded))}",
-            file=sys.stderr,
-        )
+    # Legacy exposure expressions (including +send_message) can only narrow
+    # the fixed reader surface. Ignore names absent from the reader.
+    selected = _runtime._parse_exposed_tools_mode()
+    for tool in list(mcp._tool_manager.list_tools()):
+        if tool.name in selected.exclusions or (
+            selected.base == "none" and tool.name not in selected.allowlist
+        ):
+            mcp._tool_manager.remove_tool(tool.name)
     _transcription.validate_transcription_config()
     _session_lock_shared()  # fail loudly at startup on a bad toggle
     asyncio.run(_main())

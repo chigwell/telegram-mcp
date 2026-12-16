@@ -1,3 +1,23 @@
+## Restricted reader for Edu and Telegram Archive
+
+This branch serves six read-only tools through the CLI, package and HTTP entry points.
+Use `list_chats` (optional `query` and `archived` filters), `get_chats`, `get_chat`,
+`get_messages`, `list_messages` and `search_messages`. Message results include text,
+captions and a media flag. The server exposes no attachment downloads, global searches,
+event feeds, contact tools or writes.
+
+Each call checks the current account's dialogs and the unique folder named `Edu`
+(case-insensitive). Archive membership independently grants access, even if Edu excludes
+the chat. A missing or ambiguous folder leaves only Archive. Failed Telegram requests
+never reuse old permissions. Use signed dialog IDs or primary usernames. Existing
+blocklists and allowlists can further restrict access. Topic-limited chats are omitted.
+`TELEGRAM_EXPOSED_TOOLS` cannot enable additional tools.
+
+Run `python main.py` with the usual Telegram credentials. The upstream documentation
+below describes the full project and includes features disabled in this branch.
+
+---
+
 <div align="center">
   <img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&height=200&section=header&text=Telegram%20MCP%20Server&fontSize=50&fontAlignY=35&animation=fadeIn&fontColor=FFFFFF&descAlignY=55&descAlign=62" alt="Telegram MCP Server" width="100%" />
 </div>

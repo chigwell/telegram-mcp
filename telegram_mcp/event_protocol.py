@@ -311,6 +311,8 @@ class EventProtocol:
 
 
 def install_events(server):
+    if getattr(server, "reader_only", False):
+        return None
     existing = getattr(server, "_telegram_events", None)
     if existing is not None:
         return existing

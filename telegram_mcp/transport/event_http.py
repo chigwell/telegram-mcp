@@ -114,6 +114,8 @@ def with_events(app, server):
     with_http_auth(
         app, server, [server.settings.streamable_http_path], oauth=github_oauth_from_env()
     )
+    if getattr(server, "reader_only", False):
+        return app
     # Preserve the middleware's HTTP 401 before validating event request bodies.
     for route in app.routes:
         if route.path == server.settings.streamable_http_path:

@@ -272,7 +272,7 @@ def _tool_timeout_seconds(value: Optional[str] = None) -> Optional[float]:
     return timeout if timeout > 0 else None
 
 
-def _install_annotation_hook() -> None:
+def _install_annotation_hook(mcp=mcp) -> None:
     from mcp.types import CallToolRequest, ServerResult, CallToolResult
 
     original_handler = mcp._mcp_server.request_handlers[CallToolRequest]

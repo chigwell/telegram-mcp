@@ -17,7 +17,7 @@ from telegram_mcp.transport import (
     run_stdio_async,
     run_streamable_http_async,
 )
-from telegram_mcp.runtime import mcp
+from telegram_mcp.reader import mcp
 from telegram_mcp import runner as _runner
 
 # Ensure protocol compatibility is installed upon server module import

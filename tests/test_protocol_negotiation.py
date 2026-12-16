@@ -13,7 +13,7 @@ from telegram_mcp.transport import (
     is_supported_protocol_version,
     negotiate_protocol_version,
 )
-from telegram_mcp.runtime import mcp
+from telegram_mcp import mcp
 import telegram_mcp.server as server
 
 
