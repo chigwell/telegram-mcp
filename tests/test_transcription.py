@@ -436,10 +436,16 @@ def test_transcribe_category_is_independent_of_other_categories(account_label):
 
     assert not runtime.try_floodgate_budget_admission(account_label, "default")
     assert not runtime.try_floodgate_budget_admission(account_label, "history")
+
+
+def test_other_categories_do_not_block_transcribe(account_label):
     gate, _ = runtime._floodgate()
-    for _ in range(30):
+    for _ in range(30):  # far past the history and default windows
         gate.try_acquire(account_label, "history")
-    assert runtime.try_floodgate_budget_admission(account_label, "transcribe")
+        gate.try_acquire(account_label, "default")
+    assert gate.try_acquire(account_label, "history") > 0
+
+    assert not runtime.try_floodgate_budget_admission(account_label, "transcribe")
 
 
 @pytest.mark.asyncio
