@@ -12,9 +12,9 @@ except UnsafeInstallationError as exc:
     raise SystemExit(str(exc)) from None
 
 from telegram_mcp import runtime as _runtime
-from telegram_mcp.runtime import *
-from telegram_mcp.runner import _main, main
-from telegram_mcp.tools import *
+from telegram_mcp.runtime import *  # noqa: F401 - compatibility exports
+from telegram_mcp.runner import _main, main  # noqa: F401 - legacy entry points
+from telegram_mcp.tools import *  # noqa: F401 - compatibility exports
 
 # Backward-compatible alias for callers/tests that monkeypatch
 # main.SERVER_ALLOWED_ROOTS / main.ALLOWED_CHAT_IDS.

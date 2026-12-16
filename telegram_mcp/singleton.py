@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import tempfile
 import time
 from pathlib import Path
 from typing import IO, Optional
@@ -104,7 +103,9 @@ try_lock_exclusive = _try_lock
 release_lock = _unlock
 
 
-DEFAULT_LOCK_DIR = Path(tempfile.gettempdir()) / "telegram-mcp-locks"
+# Processes launched by different parents can have different temporary directories.
+SESSION_LOCK_ROOT = Path.home() / ".local" / "state" / "telegram-mcp"
+DEFAULT_LOCK_DIR = SESSION_LOCK_ROOT / "locks"
 DEFAULT_GRACE_SECONDS = 20.0
 DEFAULT_POLL_INTERVAL = 0.5
 
@@ -113,17 +114,34 @@ class SessionLockError(RuntimeError):
     """Raised when a session lock isn't acquired before its grace period elapses."""
 
 
+class LockBusyError(Exception):
+    """A competing process holds the requested lock."""
+
+
+def acquire_lock_file(path: Path, *, shared: bool = False) -> IO:
+    """Open and lock a file, closing it if the lock cannot be acquired."""
+    fh = open(path, "a+")
+    try:
+        if not _try_lock(fh, shared=shared):
+            raise LockBusyError(path)
+    except BaseException:
+        fh.close()
+        raise
+    return fh
+
+
 class SessionLock:
     """Exclusive, OS-released lock for one Telegram session, held for process lifetime."""
 
-    def __init__(self, label: str, session_identity: str, *, lock_dir: Path = DEFAULT_LOCK_DIR):
+    def __init__(self, label: str, session_identity: str, *, lock_dir: Optional[Path] = None):
         digest = hashlib.sha256(session_identity.encode("utf-8")).hexdigest()[:16]
-        lock_dir.mkdir(parents=True, exist_ok=True)
+        directory = DEFAULT_LOCK_DIR if lock_dir is None else lock_dir
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keyed by the session alone: with the label in the name, renaming an
         # account (e.g. "default" -> "work") let an old and a new process both
         # connect the same session, each holding its own lock file.
-        self.path = lock_dir / f"session-{digest}.lock"
-        self._fh: Optional[IO] = None
+        self.path = directory / f"session-{digest}.lock"
+        self._handle: Optional[IO] = None
 
     def acquire(
         self,
@@ -139,15 +157,17 @@ class SessionLock:
         Raises :class:`SessionLockError` if the lock is still held once the
         grace period elapses.
         """
-        fh = open(self.path, "a+")
         deadline = time.monotonic() + grace_seconds
         while True:
-            if _try_lock(fh, shared=shared):
-                self._fh = fh
-                self._record_holder(shared)
+            try:
+                fh = acquire_lock_file(self.path, shared=shared)
+            except LockBusyError:
+                pass
+            else:
+                self._handle = fh
+                self._record_holder(fh, shared)
                 return
             if time.monotonic() >= deadline:
-                fh.close()
                 holder = self.holder_pid()
                 where = (
                     f"lock {self.path} held by PID {holder}"
@@ -161,24 +181,32 @@ class SessionLock:
                     "process already exited, this lock will clear on its own -- "
                     "retry."
                 )
-            time.sleep(poll_interval)
+            # Sleep at most until the grace deadline so a refusal lands at the
+            # grace boundary instead of one poll late. Clamp at zero: the clock
+            # can cross the deadline between the check above and this read.
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
 
     def release(self) -> None:
-        if self._fh is not None:
-            self._clear_holder()
-            _unlock(self._fh)
-            self._fh.close()
-            self._fh = None
+        fh = self._handle
+        if fh is not None:
+            self._clear_holder(fh)
+            _unlock(fh)
+            fh.close()
+            self._handle = None
 
     def holder_pid(self) -> Optional[int]:
         """PID left in the lock file by the current exclusive holder, if any.
 
         Best effort: a shared holder records nothing (there may be several).
         """
+        return self._read_holder_pid(self.path)
+
+    @staticmethod
+    def _read_holder_pid(path: Path) -> Optional[int]:
         try:
-            with open(self.path, "rb") as fh:
+            with open(path, "rb") as fh:
                 fh.seek(_PID_OFFSET)
-                text = fh.read().decode("ascii", "replace").strip()
+                text = fh.read(64).decode("ascii", "replace").strip()
         except OSError:
             return None
         parts = text.split()
@@ -186,23 +214,24 @@ class SessionLock:
             return int(parts[0])
         return None
 
-    def _record_holder(self, shared: bool) -> None:
+    def _record_holder(self, fh: IO, shared: bool) -> None:
         # Exclusive holders leave their PID for a refused contender to report;
         # shared holders wipe whatever a previous exclusive holder left behind.
-        self._clear_holder()
+        self._clear_holder(fh)
         if not shared:
             try:
-                self._fh.seek(0)
-                self._fh.write(" " * _PID_OFFSET + str(os.getpid()))
-                self._fh.flush()
+                fh.seek(0)
+                fh.write(" " * _PID_OFFSET + str(os.getpid()))
+                fh.flush()
             except OSError:
                 pass
 
-    def _clear_holder(self) -> None:
+    @staticmethod
+    def _clear_holder(fh: IO) -> None:
         try:
-            self._fh.seek(0)
-            self._fh.truncate(0)
-            self._fh.flush()
+            fh.seek(0)
+            fh.truncate(0)
+            fh.flush()
         except OSError:
             pass
 

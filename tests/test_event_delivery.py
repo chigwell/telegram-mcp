@@ -1,6 +1,7 @@
 """Current Events beta boundaries: cursors, filtering, HTTP auth and routing."""
 
 import asyncio
+import json
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -55,6 +56,7 @@ async def test_poll_counts_matches_and_advances_over_unmatched_records():
     p = {"name": source.EVENT_NAME, "arguments": {"chat_id": 123}, "maxEvents": 1}
     first = await protocol.poll(p)
     assert first["events"] == [] and not first["truncated"]
+    assert first["cursor"] == "v1.aaaaaaaaaaaaaaaa.0"
     append(1, out=True)
     append(2)
     append(3, chat_id=999)
@@ -88,9 +90,15 @@ async def test_poll_recovery_restart_overrun_and_age(monkeypatch):
     append(1, date=source.utc_timestamp(999))
     append(2, date=source.utc_timestamp(1))
     append(3, date=source.utc_timestamp(999))
-    result = await protocol.poll({**p, "cursor": start, "maxAgeMs": 2_000})
-    assert [e["data"]["message_id"] for e in result["events"]] == [1, 3]
-    assert result["truncated"]
+    replay = {**p, "maxAgeMs": 2_000, "maxEvents": 1}
+    first_page = await protocol.poll({**replay, "cursor": start})
+    assert [e["data"]["message_id"] for e in first_page["events"]] == [1]
+    assert first_page["truncated"] and first_page["hasMore"]
+    assert source.position(first_page["cursor"])[0] == 2
+
+    second_page = await protocol.poll({**replay, "cursor": first_page["cursor"]})
+    assert [e["data"]["message_id"] for e in second_page["events"]] == [3]
+    assert not second_page["truncated"] and not second_page["hasMore"]
 
 
 @pytest.mark.asyncio
@@ -102,6 +110,8 @@ async def test_poll_recovery_restart_overrun_and_age(monkeypatch):
         {"maxAgeMs": -1},
         {"cursor": 3},
         {"cursor": "broken"},
+        {"cursor": "v2.aaaaaaaaaaaaaaaa.0"},
+        {"cursor": "v1.aaaaaaaaaaaaaaaa." + "0" * 21},
         {"heartbeatMs": 10},
     ],
 )
@@ -109,6 +119,43 @@ async def test_poll_invalid_options(options):
     protocol = install_events(FastMCP("invalid-poll"))
     with pytest.raises(source.EventError):
         await protocol.poll({"name": source.EVENT_NAME, "arguments": {"chat_id": 123}, **options})
+
+
+@pytest.mark.asyncio
+async def test_stream_replay_age_clips_expired_events(monkeypatch):
+    protocol = install_events(FastMCP("replay-age"))
+    monkeypatch.setattr(source.time, "time", lambda: 1_000)
+    start = source.cursor(events._event_seq)
+    append(1, date=source.utc_timestamp(990))
+    append(2, date=source.utc_timestamp(999))
+    frames = asyncio.Queue()
+
+    async def send(message):
+        frames.put_nowait(message.message.model_dump(by_alias=True))
+
+    context = SimpleNamespace(
+        request=None,
+        request_id="replay",
+        session=SimpleNamespace(_write_stream=SimpleNamespace(send=send)),
+    )
+    replay = EventParams(
+        name=source.EVENT_NAME, arguments={"chat_id": 123}, cursor=start, maxAgeMs=2_000
+    )
+    token = request_ctx.set(context)
+    task = asyncio.create_task(
+        protocol.handle(EventRequest(method="events/stream", params=replay))
+    )
+    try:
+        active = await asyncio.wait_for(frames.get(), 1)
+        assert active["method"] == "notifications/events/active"
+        assert active["params"]["truncated"] is True
+        occurrence = await asyncio.wait_for(frames.get(), 1)
+        assert occurrence["method"] == "notifications/events/event"
+        assert occurrence["params"]["data"]["message_id"] == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        request_ctx.reset(token)
 
 
 @pytest.mark.asyncio
@@ -399,16 +446,20 @@ async def test_event_headers_middleware_enforces_routing_on_padded_or_mixed_case
 
 
 @pytest.mark.asyncio
-async def test_gap_active_advances_before_first_unread_event(monkeypatch):
+@pytest.mark.parametrize("has_unread", [True, False])
+async def test_gap_active_reports_safe_resume_position(has_unread):
     protocol = install_events(FastMCP("gap"))
     frames = []
+    ready = asyncio.Event()
 
     async def send(message):
         frame = message.message.model_dump(by_alias=True)
         frames.append(frame)
         if frame.get("method") == "notifications/events/active" and len(frames) == 1:
             for i in range(10):
-                append(i)
+                append(i, out=not has_unread)
+        if len(frames) == (3 if has_unread else 2):
+            ready.set()
 
     context = SimpleNamespace(
         request=None,
@@ -420,25 +471,23 @@ async def test_gap_active_advances_before_first_unread_event(monkeypatch):
         protocol.stream({"name": source.EVENT_NAME, "arguments": {"chat_id": 123}})
     )
     try:
-        for _ in range(50):
-            if len(frames) > 2:
-                break
-            await asyncio.sleep(0.001)
+        await asyncio.wait_for(ready.wait(), 1)
+        assert frames[1]["method"] == "notifications/events/active"
         gap = frames[1]["params"]
-        assert gap["truncated"] and not source.position(gap["cursor"])[1]
-        assert (
-            source.position(gap["cursor"])[0] < source.position(frames[2]["params"]["cursor"])[0]
-        )
+        assert gap["truncated"]
+        assert source.position(gap["cursor"]) == (2 if has_unread else 10, False)
+        if has_unread:
+            first_unread = frames[2]["params"]
+            assert source.position(first_unread["cursor"]) == (3, False)
+            assert first_unread["data"]["message_id"] == 2
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         request_ctx.reset(token)
 
 
-def test_static_token_rotation_preserves_webhook_owner(monkeypatch, tmp_path):
+def test_webhooks_are_restored_only_for_the_current_bearer_token(monkeypatch, tmp_path):
     from telegram_mcp import event_webhooks as hooks
-    from telegram_mcp.transport.auth import STATIC_PRINCIPAL
-    import json
 
     async def callback(url, subscription, delivery_id, body, signing_secrets):
         data = json.loads(body)
@@ -447,21 +496,31 @@ def test_static_token_rotation_preserves_webhook_owner(monkeypatch, tmp_path):
     path = tmp_path / "telegram-mcp" / "subscriptions.json"
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(hooks, "post_webhook", callback)
-    ids = []
-    for token in ("a" * 32, "b" * 32):
-        monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", token)
-        with TestClient(app(), base_url="http://localhost:8765") as client:
-            result = response_json(
-                rpc(client, "events/subscribe", params(), {"Authorization": "Bearer " + token})
-            )["result"]
-            ids.append(result["id"])
-            assert (
-                rpc(client, "tools/list", headers={"Authorization": "Bearer wrong"}).status_code
-                == 401
-            )
-    assert ids[0] == ids[1]
-    json.loads(path.read_text())
-    assert STATIC_PRINCIPAL in path.read_text()
+    original_token, new_token = "a" * 32, "b" * 32
+    original_headers = {"Authorization": "Bearer " + original_token}
+    monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", original_token)
+    with TestClient(app(), base_url="http://localhost:8765") as client:
+        result = response_json(rpc(client, "events/subscribe", params(), original_headers))
+        original_id = result["result"]["id"]
+    assert original_token not in path.read_text()
+
+    previous_state = json.loads(path.read_text())
+    previous_state["sub_" + "0" * 64] = {
+        **previous_state[original_id],
+        "principal": "telegram-mcp-owner",
+    }
+    path.write_text(json.dumps(previous_state))
+    with TestClient(app(), base_url="http://localhost:8765"):
+        assert set(json.loads(path.read_text())) == {original_id}
+
+    monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", new_token)
+    new_headers = {"Authorization": "Bearer " + new_token}
+    with TestClient(app(), base_url="http://localhost:8765") as client:
+        assert json.loads(path.read_text()) == {}
+        assert rpc(client, "tools/list", headers=original_headers).status_code == 401
+        result = response_json(rpc(client, "events/subscribe", params(), new_headers))
+        assert result["result"]["id"] != original_id
+    assert new_token not in path.read_text()
 
 
 @pytest.mark.asyncio

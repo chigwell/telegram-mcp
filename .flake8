@@ -4,7 +4,7 @@
 # (see #318).
 #
 # E203/W503 are black-style conflicts (slices, compound statements).
-# F401/F403/F405 come from the deliberate star-import architecture
+# F403/F405 come from the deliberate star-import architecture
 # (main.py and runner.py re-export runtime/tools; every tool module
 # resolves names through them) — hundreds of hits, zero signal.
 # runtime.py imports after env/lock setup on purpose -> E402.
@@ -15,7 +15,6 @@ extend-ignore =
     E203,
     W503,
     # star-import re-export pattern (see comment above)
-    F401,
     F403,
     F405
 per-file-ignores =

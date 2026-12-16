@@ -144,7 +144,7 @@ def _write_video(root):
 async def test_send_file_passes_video_attributes(tmp_path, monkeypatch):
     root = (tmp_path / "root").resolve()
     root.mkdir()
-    path = _write_video(root)
+    _write_video(root)
     client = _SingleClient()
     _wire(monkeypatch, client, root)
 

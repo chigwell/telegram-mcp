@@ -1,5 +1,7 @@
 import datetime
 
+import pytest
+
 from telegram_mcp.tools import messages
 from telegram_mcp.tools.messages import message_to_dict
 
@@ -90,6 +92,21 @@ def test_user_forward_reports_the_sender_name():
 
     assert fwd["from_user"] == "Ada Lovelace"
     assert "post_link" not in fwd
+
+
+@pytest.mark.parametrize(
+    "first,last,expected",
+    [("Ada", None, "Ada"), (None, "Lovelace", "Lovelace"), (None, None, None)],
+)
+def test_forward_names_keep_missing_parts_and_omit_empty_names(first, last, expected):
+    peer = _Chat(first_name=first, last_name=last)
+    peer.deleted = True
+    msg = _Msg(fwd_from=_FwdHeader(from_name="Hidden"), forward=_Forward(chat=peer, sender=peer))
+
+    forwarded = message_to_dict(msg)["forwarded"]
+
+    assert forwarded.get("from_chat") == expected
+    assert forwarded.get("from_user") == expected
 
 
 def test_hidden_profile_forward_still_falls_back_to_from_name():

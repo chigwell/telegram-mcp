@@ -51,7 +51,7 @@ def _load_label_font(ImageFont):
         return ImageFont.load_default()
 
 
-def _draw_cell(sheet, draw, image_bytes: bytes, label: str, origin, Image, ImageFont):
+def _draw_cell(sheet, draw, image_bytes: bytes, label: str, origin, Image, font):
     left, top = origin
     try:
         with Image.open(io.BytesIO(image_bytes)) as opened:
@@ -71,7 +71,7 @@ def _draw_cell(sheet, draw, image_bytes: bytes, label: str, origin, Image, Image
     draw.text(
         (left + 5, strip_top + 5),
         label,
-        font=_load_label_font(ImageFont),
+        font=font,
         fill=LABEL_FOREGROUND,
     )
 
@@ -102,13 +102,14 @@ def build_contact_sheet(
         GRID_BACKGROUND,
     )
     draw = ImageDraw.Draw(sheet)
+    font = _load_label_font(ImageFont)
 
     for position, (image_bytes, label) in enumerate(materialised_tiles):
         origin = (
             (position % column_count) * CELL_EDGE_PIXELS,
             (position // column_count) * cell_height,
         )
-        _draw_cell(sheet, draw, image_bytes, label, origin, Image, ImageFont)
+        _draw_cell(sheet, draw, image_bytes, label, origin, Image, font)
 
     rendered = io.BytesIO()
     sheet.save(rendered, format="JPEG", quality=JPEG_QUALITY, optimize=True)

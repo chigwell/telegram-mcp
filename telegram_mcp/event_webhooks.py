@@ -23,8 +23,9 @@ import anyio
 from telegram_mcp.event_source import (
     EVENT_NAME,
     EventError,
+    capture_replay_window,
+    earliest_replay_position,
     event_allowed,
-    event_definition,
     message_event,
     normalize_arguments,
     utc_timestamp,
@@ -35,6 +36,8 @@ from telegram_mcp.event_source import (
     replay_start,
     require_scope,
 )
+
+from telegram_mcp.event_source import event_definition  # noqa: F401 - public re-export
 
 logger = logging.getLogger(__name__)
 DEFAULT_TTL_MS = 3_600_000
@@ -54,18 +57,35 @@ def secret_key(secret):
         raise EventError("Expected a whsec_ secret encoding 24–64 bytes.") from None
 
 
+def allow_private_webhooks():
+    """Opt-in for trusted private networks (homelab deployments).
+
+    ``TELEGRAM_ALLOW_PRIVATE_WEBHOOKS=1`` lets webhook callbacks target LAN
+    hosts (plain http or https on any port). Off by default: the public-address
+    checks stay in force unless the operator explicitly opts out.
+    """
+    return os.getenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def callback_url(url):
     try:
         if not isinstance(url, str) or len(url) > 4096:
             raise ValueError
         target = urlsplit(url)
+        private_ok = allow_private_webhooks()
+        scheme_ok = target.scheme in ("https", "http") if private_ok else target.scheme == "https"
         if (
-            target.scheme != "https"
+            not scheme_ok
             or not target.hostname
             or target.username is not None
             or target.password is not None
             or target.fragment
-            or target.port not in (None, 443)
+            or (not private_ok and target.port not in (None, 443))
             or any(ord(c) <= 32 or ord(c) == 127 for c in url)
         ):
             raise ValueError
@@ -78,19 +98,36 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
     """Resolve once, connect to a public IP, and verify TLS against the original host."""
     with anyio.fail_after(15):
         target = callback_url(url)
-        host = target.hostname.encode("idna").decode("ascii")
+        host = target.hostname
+        if ":" in host:
+            # IPv6 literal: urlsplit strips the brackets, but the Host header
+            # (and the authority) need them back. SNI gets the bare address.
+            host_header = f"[{host}]"
+            sni_host = host
+        else:
+            host = host.encode("idna").decode("ascii")
+            host_header = host
+            sni_host = host
+        port = target.port or (443 if target.scheme == "https" else 80)
         addresses = await asyncio.get_running_loop().getaddrinfo(
-            host, 443, type=socket.SOCK_STREAM
+            host, port, type=socket.SOCK_STREAM
         )
         if not addresses:
             raise OSError("Callback has no addresses")
-        for _, _, _, _, address in addresses:
-            ip = ipaddress.ip_address(address[0])
-            if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
-                raise EventError("Callback address is not public.", -32027, "connection_refused")
+        if not allow_private_webhooks():
+            for _, _, _, _, address in addresses:
+                ip = ipaddress.ip_address(address[0])
+                if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
+                    raise EventError(
+                        "Callback address is not public.", -32027, "connection_refused"
+                    )
         ip = addresses[0][4][0]
         authority = "[" + ip + "]" if ":" in ip else ip
-        pinned_url = "https://" + authority + (target.path or "/")
+        default_port = 443 if target.scheme == "https" else 80
+        if port != default_port:
+            authority += f":{port}"
+            host_header += f":{port}"
+        pinned_url = target.scheme + "://" + authority + (target.path or "/")
         if target.query:
             pinned_url += "?" + target.query
         stamp = str(int(time.time()))
@@ -106,7 +143,7 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
                 pinned_url,
                 content=body,
                 headers={
-                    "Host": host,
+                    "Host": host_header,
                     "Content-Type": "application/json",
                     "Accept-Encoding": "identity",
                     "webhook-id": event_id,
@@ -115,7 +152,7 @@ async def post_webhook(url, subscription_id, event_id, body, signing_secrets):
                     "X-MCP-Subscription-Id": subscription_id,
                 },
                 extensions={
-                    "sni_hostname": host,
+                    "sni_hostname": sni_host,
                     "timeout": {"connect": 10, "read": 10, "write": 10, "pool": 10},
                 },
             )
@@ -198,10 +235,8 @@ class MessageSubscriptions:
                     continue
                 from telegram_mcp.tools import events
 
-                oldest = (
-                    events._event_log[0]["seq"] - 1 if events._event_log else events._event_seq
-                )
-                self._start_worker(sub_id, oldest, gap=True)
+                after = earliest_replay_position(events._event_log, events._event_seq)
+                self._start_worker(sub_id, after, gap=True)
             self.store.save()
         except Exception:
             await self.close()
@@ -219,18 +254,12 @@ class MessageSubscriptions:
             self.store_lock.release()
             self.store_lock = None
 
-    def _start_worker(
-        self, sub_id, after, *, gap=False, max_age=None, replay_head=None, replay_time=None
-    ):
-        from telegram_mcp.tools import events
-
+    def _start_worker(self, sub_id, after, *, gap=False, replay_window=None):
         self.readers[sub_id] = {
             "after": after,
             "pending": {},
             "gap": gap,
-            "max_age": max_age,
-            "replay_head": events._event_seq if replay_head is None else replay_head,
-            "replay_time": time.time() if replay_time is None else replay_time,
+            "replay_window": capture_replay_window() if replay_window is None else replay_window,
         }
         self.tasks[sub_id] = asyncio.create_task(self._worker(sub_id))
 
@@ -277,13 +306,10 @@ class MessageSubscriptions:
     async def subscribe(self, params, principal):
         sub_id, arguments, delivery = await self.identity(params, True, principal)
         secret_key(delivery.get("secret"))
-        after, gap = position(params.get("cursor"))
+        resume_cursor = params.get("cursor")
+        after, gap = position(resume_cursor)
         max_age = replay_options(params)
-        if params.get("cursor") is None:
-            max_age = None
-        from telegram_mcp.tools import events
-
-        replay_head, replay_time = events._event_seq, time.time()
+        replay_window = capture_replay_window(resume_cursor, max_age)
         ttl = params.get("ttlMs", DEFAULT_TTL_MS)
         if ttl is None:
             ttl = MAX_TTL_MS  # Grant a finite lifetime; the client can refresh it.
@@ -296,9 +322,7 @@ class MessageSubscriptions:
             active = old if not expired else None
             bound = dict(active["arguments"]) if active else await normalize_arguments(arguments)
             require_scope(bound)
-            after, clipped = replay_start(
-                bound, after, max_age=max_age, replay_head=replay_head, replay_time=replay_time
-            )
+            after, clipped = replay_start(bound, after, **replay_window)
             gap = gap or clipped
             if (
                 active is None
@@ -326,31 +350,19 @@ class MessageSubscriptions:
                 row.update(
                     previous_secret=old["previous_secret"], rotate_until=old["rotate_until"]
                 )
-            self._save_subscription(sub_id, row, old)
-            task = self.tasks.get(sub_id)
-            if self.running and (task is None or task.done()):
-                self._start_worker(
-                    sub_id,
-                    after,
-                    gap=gap,
-                    max_age=max_age,
-                    replay_head=replay_head,
-                    replay_time=replay_time,
-                )
-            elif self.running and expired:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                self._start_worker(
-                    sub_id,
-                    after,
-                    gap=gap,
-                    max_age=max_age,
-                    replay_head=replay_head,
-                    replay_time=replay_time,
-                )
-            elif self.running:
-                # A live refresh does not rewind or skip its pending deliveries.
-                gap = False
+            self.store.rows[sub_id] = row
+            self._save_or_restore_subscription(sub_id, old)
+            if self.running:
+                task = self.tasks.get(sub_id)
+                worker_alive = task is not None and not task.done()
+                if worker_alive and not expired:
+                    # A live refresh does not rewind or skip its pending deliveries.
+                    gap = False
+                else:
+                    if worker_alive:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    self._start_worker(sub_id, after, gap=gap, replay_window=replay_window)
         return {
             "id": sub_id,
             "refreshBefore": utc_timestamp(expires),
@@ -385,15 +397,15 @@ class MessageSubscriptions:
             self.verified = {k: t for k, t in self.verified.items() if t > now}
             self.verified[key] = time.time() + 300
 
-    def _save_subscription(self, sub_id, row, old):
-        self.store.rows[sub_id] = row
+    def _save_or_restore_subscription(self, sub_id, previous):
+        """Persist a staged subscription change or restore its previous row."""
         try:
             self.store.save()
         except Exception:
-            if old is None:
+            if previous is None:
                 self.store.rows.pop(sub_id, None)
             else:
-                self.store.rows[sub_id] = old
+                self.store.rows[sub_id] = previous
             raise
 
     async def _verify(self, sub_id, delivery):
@@ -442,11 +454,7 @@ class MessageSubscriptions:
             old = self.store.rows.pop(sub_id, None)
             if old is None:
                 raise EventError("Subscription not found.", -32023, data={"kind": "subscription"})
-            try:
-                self.store.save()
-            except Exception:
-                self.store.rows[sub_id] = old
-                raise
+            self._save_or_restore_subscription(sub_id, old)
             task = self.tasks.pop(sub_id, None)
             self.readers.pop(sub_id, None)
         if task:
@@ -501,17 +509,12 @@ class MessageSubscriptions:
             require_scope(row["arguments"])
             signal = events._current_event_signal()
             records, after, gap, more = read_page(
-                row["arguments"],
-                reader["after"],
-                4,
-                max_age=reader["max_age"],
-                replay_head=reader["replay_head"],
-                replay_time=reader["replay_time"],
+                row["arguments"], reader["after"], 4, **reader["replay_window"]
             )
             if gap or reader["gap"]:
                 reader["gap"] = False
                 # No earlier delivery is pending between batches.
-                reader["after"] = records[0]["seq"] - 1 if records else after
+                reader["after"] = earliest_replay_position(records, after)
                 await self._control(sub_id, {"type": "gap", "cursor": self.safe_cursor(sub_id)})
             reader["after"] = after
             if records:

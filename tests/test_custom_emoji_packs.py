@@ -4,12 +4,13 @@ import inspect
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from mcp.server.fastmcp import Context, Image
-from telethon import functions, types
+from mcp.server.fastmcp import Image
+from telethon import types
 from telethon.errors.rpcerrorlist import StickersetInvalidError
+from telethon.tl import functions
 
 from telegram_mcp.runtime import mcp
 from telegram_mcp.tools import custom_emoji, stickers
@@ -190,6 +191,30 @@ async def test_get_custom_emoji_packs_search(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "featured", "expected_request"),
+    [
+        ("  ducks  ", True, functions.messages.SearchEmojiStickerSetsRequest(q="ducks", hash=0)),
+        ("  ", True, functions.messages.GetFeaturedEmojiStickersRequest(hash=0)),
+        ("  ", False, functions.messages.GetEmojiStickersRequest(hash=0)),
+    ],
+)
+async def test_get_custom_emoji_packs_request_and_empty_response(
+    monkeypatch, query, featured, expected_request
+):
+    client = AsyncMock(return_value=object())
+    monkeypatch.setattr(custom_emoji, "get_client", lambda account=None: client)
+    monkeypatch.setattr(custom_emoji, "ensure_connected", AsyncMock())
+
+    content, response = await mcp.call_tool(
+        "get_custom_emoji_packs", {"query": query, "featured": featured, "account": "test"}
+    )
+
+    client.assert_awaited_once_with(expected_request)
+    assert content[0].text == response["result"] == "[]"
+
+
+@pytest.mark.asyncio
 async def test_get_custom_emoji_packs_respects_limit(monkeypatch):
     cl = AsyncMock()
     sets = [_mock_sticker_set(id=i, title=f"Pack {i}", short_name=f"p{i}") for i in range(10)]
@@ -263,6 +288,48 @@ async def test_get_custom_emoji_pack_success(monkeypatch):
     assert emojis[1]["free"] is False
     assert emojis[1]["format"] == "animated"
     assert emojis[1]["mime_type"] == "application/x-tgsticker"
+
+
+@pytest.mark.asyncio
+async def test_get_custom_emoji_pack_document_fallbacks_through_mcp(monkeypatch):
+    first = _mock_custom_emoji_doc(doc_id=101, alt="", is_video=True, is_animated=True)
+    second = _mock_custom_emoji_doc(doc_id=102, alt="override", mime_type="video/webm")
+    result = SimpleNamespace(
+        set=_mock_sticker_set(),
+        packs=[
+            SimpleNamespace(emoticon="first", documents=[101]),
+            SimpleNamespace(emoticon="later", documents=[101, 102]),
+        ],
+        documents=[first, second, SimpleNamespace(id=None)],
+    )
+    client = AsyncMock(return_value=result)
+    monkeypatch.setattr(custom_emoji, "get_client", lambda account=None: client)
+    monkeypatch.setattr(custom_emoji, "ensure_connected", AsyncMock())
+
+    content, response = await mcp.call_tool("get_custom_emoji_pack", {"pack": "CuteDucks"})
+
+    assert content[0].text == response["result"]
+    emojis = json.loads(response["result"])["emojis"]
+    assert emojis == [
+        {
+            "document_id": "101",
+            "id": "101",
+            "alt": "first",
+            "emoji": "first",
+            "free": False,
+            "format": "animated",
+            "mime_type": "image/webp",
+        },
+        {
+            "document_id": "102",
+            "id": "102",
+            "alt": "override",
+            "emoji": "override",
+            "free": False,
+            "format": "video",
+            "mime_type": "video/webm",
+        },
+    ]
 
 
 @pytest.mark.asyncio

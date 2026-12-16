@@ -414,7 +414,7 @@ def test_unreadable_alias_file_does_not_raise(monkeypatch, tmp_path):
 async def test_set_alias_resolves_numeric_string_as_id(monkeypatch):
     from mcp.types import CallToolRequest, CallToolRequestParams
     from telethon.tl.types import User
-    from telegram_mcp.tools import contacts  # register the MCP tool
+    from telegram_mcp.tools import contacts  # noqa: F401 - registers the MCP tool
 
     class Client:
         async def get_entity(self, identifier):
@@ -452,7 +452,7 @@ async def test_numeric_phone_does_not_silently_choose_between_contacts(
 ):
     from mcp.types import CallToolRequest, CallToolRequestParams
     from telethon.tl.types import User
-    from telegram_mcp.tools import contacts  # register the MCP tool
+    from telegram_mcp.tools import contacts  # noqa: F401 - registers the MCP tool
 
     class Client:
         async def get_entity(self, identifier):

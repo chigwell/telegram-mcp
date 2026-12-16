@@ -270,3 +270,29 @@ def test_half_open_busy_refusal_reports_a_short_hint():
     with pytest.raises(TelegramOperationSuspendedError) as exc:
         breaker.check(OP, PHONE)  # a second caller while the probe is in flight
     assert exc.value.retry_after_sec < 10.0
+
+
+def test_long_flood_wait_trips_immediately_for_server_duration():
+    """A blocking server-side FloodWait (>60s) must suspend on the first hit for
+    at least the wait Telegram returned, while transient <=60s waits still wait
+    for threshold."""
+    clock = _Clock()
+    breaker = _breaker(clock)
+
+    breaker.record_flood("subscribe_public_channel", PHONE, retry_after_sec=30.0)
+    breaker.check("subscribe_public_channel", PHONE)  # <=60s stays below threshold
+
+    breaker.record_flood(OP, PHONE, retry_after_sec=4120.0)
+    with pytest.raises(TelegramOperationSuspendedError) as exc:
+        breaker.check(OP, PHONE)
+    assert exc.value.retry_after_sec == pytest.approx(4120.0)
+
+    clock.advance(4119.0)
+    with pytest.raises(TelegramOperationSuspendedError) as exc2:
+        breaker.check(OP, PHONE)
+    assert exc2.value.retry_after_sec == pytest.approx(1.0)
+
+    clock.advance(2.0)
+    breaker.check(OP, PHONE)  # half-open trial allowed after server deadline
+    breaker.record_success(OP, PHONE)
+    breaker.check(OP, PHONE)

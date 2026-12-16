@@ -11,7 +11,8 @@ from starlette.responses import JSONResponse
 
 from telegram_mcp.event_protocol import install_events
 from telegram_mcp.event_webhooks import MessageSubscriptions
-from telegram_mcp.transport.auth import STATIC_PRINCIPAL, with_http_auth
+from telegram_mcp.transport.auth import with_http_auth
+from telegram_mcp.transport.protocol import MODERN_PROTOCOL_VERSIONS
 
 
 def routing_error(request, headers):
@@ -73,8 +74,12 @@ class EventHeadersMiddleware:
                 {"error": "Duplicate MCP-Protocol-Version header"}, status_code=400
             )(scope, receive, send)
             return
-        version = versions[0].strip() if versions else None
-        if scope["type"] != "http" or scope.get("method") != "POST" or version != b"2026-07-28":
+        version = versions[0].strip().decode("latin-1") if versions else None
+        if (
+            scope["type"] != "http"
+            or scope.get("method") != "POST"
+            or version not in MODERN_PROTOCOL_VERSIONS
+        ):
             await self.app(scope, receive, send)
             return
         try:
@@ -125,12 +130,12 @@ def with_events(app, server):
 
     if events._EVENT_LOG_SIZE == 0:
         return app
-    configured = os.getenv("TELEGRAM_MCP_HTTP_TOKEN") is not None
-    if not configured:
+    owner = getattr(app.state, "telegram_static_principal", None)
+    if owner is None:
         return app
     state = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     path = state / "telegram-mcp" / "subscriptions.json"
-    subscriptions = MessageSubscriptions(path, {STATIC_PRINCIPAL})
+    subscriptions = MessageSubscriptions(path, {owner})
     app.state.telegram_webhooks = subscriptions
     original_lifespan = app.router.lifespan_context
 

@@ -9,12 +9,16 @@ explicitly for the voice case.
 """
 
 import json
+import logging
+import re
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from telethon.errors import RPCError, rpc_message_to_error
+from telethon.tl import functions, types
 
-from telegram_mcp import transcription
+from telegram_mcp import runtime, transcription
 from telegram_mcp.tools import messages
 from telegram_mcp.tools.messages import format_message_line, message_to_dict
 
@@ -525,3 +529,143 @@ async def test_transcribe_voice_openai_caches_under_its_own_engine(
     assert result["text"] == "openai text"
     assert result["source"] == "openai"
     assert transcription.get_cached_transcript(1, 5, source="openai")["text"] == "openai text"
+
+
+# ---------------------------------------------------------------------------
+# transcribe_voice: telegram engine errors reach the caller by name
+# ---------------------------------------------------------------------------
+
+# Synthetic ids, none of which may appear in a reply or a log record.
+ERR_CHAT_ID = 731000555
+ERR_MESSAGE_ID = 4242
+ERR_ACCESS_HASH = 8765432123456789
+PRIVATE_DETAIL = "private-detail-7f3a"
+FAILED_LOG_LINE = "Telegram MCP operation failed; see the returned stable error code."
+
+
+def _transcribe_request():
+    peer = types.InputPeerUser(user_id=ERR_CHAT_ID, access_hash=ERR_ACCESS_HASH)
+    return functions.messages.TranscribeAudioRequest(peer=peer, msg_id=ERR_MESSAGE_ID)
+
+
+def _telegram_answer(code, message):
+    """The exception Telethon raises when Telegram answers with this rpc_error."""
+    rpc_error = types.RpcError(error_code=code, error_message=message)
+    return rpc_message_to_error(rpc_error, _transcribe_request())
+
+
+class _TranscribingClient(_FakeClient):
+    """Answers TranscribeAudioRequest with "pending" `pending_polls` times, then `final`."""
+
+    def __init__(self, pending_polls, final):
+        super().__init__(messages_by_id={ERR_MESSAGE_ID: _voice_msg(id=ERR_MESSAGE_ID)})
+        self.answers = [SimpleNamespace(pending=True, text=None)] * pending_polls + [final]
+        self.requests = []
+
+    async def get_input_entity(self, entity):
+        return _transcribe_request().peer
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+async def _transcribe_with(monkeypatch, caplog, client):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "on-demand")
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    monkeypatch.setattr(transcription, "_POLL_INTERVAL_SECONDS", 0)
+    _patch_client(monkeypatch, client, SimpleNamespace(), ERR_CHAT_ID)
+    with caplog.at_level(logging.DEBUG, logger="telegram_mcp"):
+        return await messages.transcribe_voice(
+            chat_id=ERR_CHAT_ID, message_id=ERR_MESSAGE_ID, engine="telegram", account=None
+        )
+
+
+def _assert_private_context_stays_out(reply, caplog, log_line):
+    private = (
+        str(ERR_CHAT_ID),
+        str(ERR_MESSAGE_ID),
+        str(ERR_ACCESS_HASH),
+        PRIVATE_DETAIL,
+        "TranscribeAudioRequest",
+        "caused by",
+    )
+    assert [value for value in private if value in reply] == []
+    # One fixed log line: no exception text, ids or traceback.
+    assert [(record.getMessage(), record.exc_info) for record in caplog.records] == [
+        (log_line, None)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_polls", [0, 2], ids=["first_call", "while_polling"])
+async def test_transcribe_voice_names_the_telegram_error(
+    monkeypatch, transcript_cache_dir, caplog, pending_polls
+):
+    client = _TranscribingClient(pending_polls, _telegram_answer(400, "TRANSCRIPTION_FAILED"))
+
+    reply = await _transcribe_with(monkeypatch, caplog, client)
+
+    assert re.fullmatch(
+        r"An error occurred \(code: GEN-ERR-\d{3}\): "
+        r"Telegram returned TRANSCRIPTION_FAILED \(\w+Error\)\.",
+        reply,
+    )
+    assert len(client.requests) == pending_polls + 1
+    assert transcription.get_cached_transcript(ERR_CHAT_ID, ERR_MESSAGE_ID) is None
+    _assert_private_context_stays_out(reply, caplog, FAILED_LOG_LINE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_polls", [0, 2], ids=["first_call", "while_polling"])
+async def test_transcribe_voice_flood_wait_says_how_long_to_wait(
+    monkeypatch, transcript_cache_dir, caplog, pending_polls
+):
+    reported = []
+    monkeypatch.setattr(
+        runtime,
+        "_floodgate_report_flood",
+        lambda tool, seconds, **kwargs: reported.append((tool, seconds)),
+    )
+    client = _TranscribingClient(pending_polls, _telegram_answer(420, "FLOOD_WAIT_300"))
+
+    reply = await _transcribe_with(monkeypatch, caplog, client)
+
+    assert reply.startswith(
+        "Rate limit exceeded (FloodWait): Telegram requires waiting 300 seconds"
+    )
+    assert "Do NOT retry immediately" in reply
+    assert reported == [("transcribe_voice", 300)]
+    assert len(client.requests) == pending_polls + 1
+    _assert_private_context_stays_out(
+        reply, caplog, "Telegram FloodWait; retry only after the reported delay."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        (
+            ConnectionError(f"{PRIVATE_DETAIL} {ERR_CHAT_ID}/{ERR_MESSAGE_ID}"),
+            r"An error occurred \(code: GEN-ERR-\d{3}\)\.",
+        ),
+        (
+            RPCError(_transcribe_request(), f"{PRIVATE_DETAIL} is not a Telegram name", 400),
+            r"An error occurred \(code: GEN-ERR-\d{3}\): Telegram returned RPCError\.",
+        ),
+    ],
+    ids=["not_from_telegram", "unnamed_rpc_error"],
+)
+async def test_transcribe_voice_error_text_stays_private(
+    monkeypatch, transcript_cache_dir, caplog, failure, expected
+):
+    client = _TranscribingClient(0, failure)
+
+    reply = await _transcribe_with(monkeypatch, caplog, client)
+
+    assert re.fullmatch(expected, reply)
+    _assert_private_context_stays_out(reply, caplog, FAILED_LOG_LINE)

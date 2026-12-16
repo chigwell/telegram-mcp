@@ -1040,6 +1040,47 @@ async def test_whisper_passes_language_hint(monkeypatch, fake_whisper):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "expected"),
+    [
+        (transcription._run_whisper, "hello world"),
+        (
+            transcription._run_whisper_segments,
+            [
+                {"start": 0.0, "end": 1.0, "text": "hello"},
+                {"start": 1.0, "end": 2.0, "text": "world"},
+            ],
+        ),
+    ],
+)
+async def test_whisper_runners_consume_segments_in_worker(monkeypatch, runner, expected):
+    import threading
+
+    main_thread = threading.get_ident()
+    calls = []
+
+    class Model:
+        def transcribe(self, audio, language, vad_filter):
+            calls.append((audio.read(), language, vad_filter, threading.get_ident()))
+
+            def segments():
+                assert threading.get_ident() != main_thread
+                yield SimpleNamespace(start=0, end=1, text=" hello")
+                yield SimpleNamespace(start=1, end=2, text=" world ")
+
+            return segments(), SimpleNamespace(language="en")
+
+    monkeypatch.setattr(transcription, "_WHISPER_SEMAPHORE", None)
+    monkeypatch.setattr(transcription, "_load_whisper_model", lambda settings: Model())
+    result = await transcription._whisper_in_thread(runner, b"audio", (), "en")
+
+    assert result == (expected, "en")
+    assert len(calls) == 1
+    assert calls[0][:3] == (b"audio", "en", True)
+    assert calls[0][3] != main_thread
+
+
+@pytest.mark.asyncio
 async def test_whisper_not_installed_is_error(monkeypatch):
     monkeypatch.setattr(transcription, "whisper_available", lambda: False)
 

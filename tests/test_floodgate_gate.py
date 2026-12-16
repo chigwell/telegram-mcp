@@ -598,3 +598,21 @@ def test_peer_specs_validate_window_at_construction() -> None:
         TelegramRateLimitGate(
             peer_limits={"send:user": RateLimitSpec(max_calls=1, window_sec=0.0)}
         )
+
+
+def test_sustained_tier_caps_channel_lifecycle_hourly_volume() -> None:
+    """Spaced 3/300s bursts must still hit the 12/3600s sustained cap."""
+    clock = _Clock()
+    gate = TelegramRateLimitGate(time_func=clock, jitter_func=_no_jitter)
+
+    for batch in range(4):
+        for _ in range(3):
+            assert gate.try_acquire("+1", "channel_lifecycle") == 0.0
+        clock.now += 301.0
+
+    # 12 calls executed across ~20 minutes; 13th must wait out the 1h window.
+    defer = gate.try_acquire("+1", "channel_lifecycle")
+    assert defer > 2300.0
+    snap = gate.snapshot("+1")["categories"]["channel_lifecycle"]
+    assert snap["sustained_max_calls"] == 12
+    assert snap["sustained_window_sec"] == 3600.0

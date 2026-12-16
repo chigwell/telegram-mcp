@@ -65,6 +65,32 @@ def test_sdk_runtime_patch_applied():
     assert "2026-07-28" in mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS
 
 
+def test_sdk_version_registration_handles_different_module_registries(monkeypatch):
+    import mcp.client.session
+    import mcp.server.session
+    import mcp.server.streamable_http
+
+    from telegram_mcp.transport import protocol
+
+    registry = [DEFAULT_PROTOCOL_VERSION]
+    monkeypatch.setattr(mcp.client.session, "SUPPORTED_PROTOCOL_VERSIONS", registry, raising=False)
+    monkeypatch.setattr(
+        mcp.server.session, "SUPPORTED_PROTOCOL_VERSIONS", (DEFAULT_PROTOCOL_VERSION,)
+    )
+    monkeypatch.delattr(mcp.server.streamable_http, "SUPPORTED_PROTOCOL_VERSIONS")
+    monkeypatch.setattr(protocol, "_COMPATIBILITY_INSTALLED", False)
+    # Registration can be exercised again without wrapping SDK request handlers twice.
+    monkeypatch.setattr(protocol, "_install_silent_request_cancel", lambda: None)
+    monkeypatch.setattr(protocol, "_install_modern_results", lambda: None)
+
+    install_protocol_compatibility()
+
+    assert mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS is registry
+    assert registry == [DEFAULT_PROTOCOL_VERSION, LATEST_PROTOCOL_VERSION]
+    assert mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS == list(SUPPORTED_PROTOCOL_VERSIONS)
+    assert not hasattr(mcp.server.streamable_http, "SUPPORTED_PROTOCOL_VERSIONS")
+
+
 def test_server_module_exports():
     """Verify telegram_mcp.server public module exports."""
     assert server.get_server() is mcp

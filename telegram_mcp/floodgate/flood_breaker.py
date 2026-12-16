@@ -51,8 +51,12 @@ from __future__ import annotations
 
 import logging
 import time
+from math import isfinite
 
-from telegram_mcp.floodgate.rate_limit_gate import TelegramRateLimitedError
+from telegram_mcp.floodgate.rate_limit_gate import (
+    TRANSIENT_FLOOD_WAIT_MAX_SEC,
+    TelegramRateLimitedError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +131,10 @@ class FloodCircuitBreaker:
             return None
         return open_until - now
 
+    def cooldown_remaining(self, operation: str, phone: str) -> float | None:
+        """Read a running suspension without claiming the next trial."""
+        return self._cooldown_remaining((operation, phone), self._time())
+
     def check(self, operation: str, phone: str | None) -> None:
         """Raise if this operation is suspended for this account.
 
@@ -161,24 +169,51 @@ class FloodCircuitBreaker:
                 operation, phone, min(self._cooldown_seconds, 2.0)
             )
 
-    def record_flood(self, operation: str, phone: str | None) -> None:
-        """Count a flood wait against this (operation, phone)."""
+    def record_flood(
+        self,
+        operation: str,
+        phone: str | None,
+        *,
+        retry_after_sec: float | None = None,
+        respect_short_wait: bool = False,
+    ) -> None:
+        """Count a flood wait against this (operation, phone).
+
+        When Telegram returns an explicit blocking wait above
+        ``TRANSIENT_FLOOD_WAIT_MAX_SEC``, trip immediately and hold the circuit
+        open for at least ``retry_after_sec`` rather than waiting for repeated
+        multi-hour errors.
+        """
         if not phone:
             return
         key = (operation, phone)
         state = self._states.get(key, _CLOSED)
         now = self._time()
+        wait_sec = (
+            float(retry_after_sec)
+            if retry_after_sec is not None and isfinite(retry_after_sec) and retry_after_sec > 0
+            else None
+        )
+        long_wait = wait_sec is not None and wait_sec > TRANSIENT_FLOOD_WAIT_MAX_SEC
+        # A transfer may surface a short wait when automatic sleeping is disabled.
+        # Keep that deadline without turning it into the full breaker cooldown.
+        if respect_short_wait and wait_sec is not None and not long_wait:
+            self._states[key] = _OPEN
+            self._open_until[key] = max(self._open_until.get(key, now), now + wait_sec)
+            return
+        cooldown = max(self._cooldown_seconds, wait_sec) if long_wait else self._cooldown_seconds
+
         if state == _HALF_OPEN:
             # The trial flooded: the breaker reopens with a fresh cooldown, so
             # the next deadline grants a fresh trial and the pair cannot wedge.
             self._states[key] = _OPEN
-            self._open_until[key] = now + self._cooldown_seconds
+            self._open_until[key] = now + cooldown
             logger.warning(
                 "Telegram breaker OPEN: %s on %s (half-open probe flooded again); "
                 "suspending this operation for %.0fs",
                 operation,
                 phone,
-                self._cooldown_seconds,
+                cooldown,
             )
             return
         fails = self._fails.get(key, 0) + 1
@@ -187,7 +222,7 @@ class FloodCircuitBreaker:
         # must find it to clear the counter (upstream created the pybreaker
         # object here for the same reason).
         self._states[key] = state
-        if fails < self._threshold:
+        if not long_wait and fails < self._threshold:
             return
         if state != _OPEN:
             logger.warning(
@@ -196,17 +231,18 @@ class FloodCircuitBreaker:
                 operation,
                 phone,
                 fails,
-                self._cooldown_seconds,
+                cooldown,
             )
         self._states[key] = _OPEN
         # One cooldown per trip: reports from calls already in flight when the
         # breaker opened (duplicate report paths included) land while the
         # deadline still runs and must not extend it; a flood arriving after
-        # the deadline expired starts a fresh cooldown. The predicate is the
-        # negation of check()'s grant boundary on purpose — one definition in
-        # _cooldown_remaining keeps them from drifting.
-        if self._cooldown_remaining(key, now) is None:
-            self._open_until[key] = now + self._cooldown_seconds
+        # the deadline expired starts a fresh cooldown. An explicit server-side
+        # long wait may still raise a shorter default cooldown to match Telegram's
+        # reported deadline without re-extending an already-longer suspension.
+        running = self._cooldown_remaining(key, now)
+        if running is None or (long_wait and cooldown > running):
+            self._open_until[key] = now + cooldown
 
     def record_success(self, operation: str, phone: str | None) -> None:
         """Clear accumulated flood waits after a call went through."""

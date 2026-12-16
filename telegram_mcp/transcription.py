@@ -40,7 +40,7 @@ from typing import Optional
 import httpx
 from telethon.tl import functions
 
-from telegram_mcp.runtime import account_is_premium, get_marked_id, is_premium_rpc_error
+from telegram_mcp.runtime import account_is_premium, is_premium_rpc_error, logger
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -419,12 +419,21 @@ def is_transcribable(msg) -> bool:
 
 
 def voice_duration(msg) -> Optional[int]:
-    """Seconds, from the already-fetched message - no extra API call."""
+    """Seconds, from the already-fetched message - no extra API call.
+
+    Any non-numeric value counts as unknown: a malformed duration must not fail
+    the listing that happens to contain the message.
+    """
     f = getattr(msg, "file", None)
     if f is None:
         return None
     d = getattr(f, "duration", None)
-    return int(d) if d is not None else None
+    if d is None:
+        return None
+    try:
+        return int(d)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def format_duration(seconds: Optional[int]) -> str:
@@ -458,7 +467,7 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
     except Exception as e:
         if is_premium_rpc_error(e):
             return {"status": "premium_required"}
-        return {"status": "error", "error": str(e)}
+        return {"status": "error", "error": str(e), "exception": e}
 
     attempts = 0
     while getattr(result, "pending", False) and attempts < _POLL_ATTEMPTS:
@@ -467,7 +476,7 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
         try:
             result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
         except Exception as e:
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": str(e), "exception": e}
 
     if getattr(result, "pending", False):
         return {"status": "pending"}
@@ -598,9 +607,13 @@ def _load_whisper_model(settings: tuple):
     return model
 
 
-def _run_whisper(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
+def _whisper_inference(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
     model = _load_whisper_model(settings)
-    segments, info = model.transcribe(io.BytesIO(data), language=language, vad_filter=True)
+    return model.transcribe(io.BytesIO(data), language=language, vad_filter=True)
+
+
+def _run_whisper(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
+    segments, info = _whisper_inference(data, settings, language)
     # segments is a lazy generator: the actual decoding happens here, so it
     # must be consumed inside the worker thread.
     text = "".join(segment.text for segment in segments).strip()
@@ -673,8 +686,7 @@ def _segments(raw) -> list:
 
 
 def _run_whisper_segments(data: bytes, settings: tuple, language: Optional[str]) -> tuple:
-    model = _load_whisper_model(settings)
-    segments, info = model.transcribe(io.BytesIO(data), language=language, vad_filter=True)
+    segments, info = _whisper_inference(data, settings, language)
     return _segments(list(segments)), getattr(info, "language", None)
 
 
@@ -755,6 +767,10 @@ async def transcribe(cl, entity, msg, engine: str) -> dict:
     {"status": "ok", "text": ..., "lang": ...} |
     {"status": "pending"} | {"status": "premium_required"} |
     {"status": "error", "error": ...}
+
+    A telegram-engine error also carries the caught exception as "exception".
+    Callers pass it to log_and_format_error, which names a Telegram error and
+    formats a FloodWait without returning the exception text.
     """
     if engine == "telegram":
         return await _transcribe_via_telegram(cl, entity, msg)
@@ -918,7 +934,12 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
             continue
         if getattr(msg, "message", None):
             continue  # already has text, nothing to fill
-        if get_cached_transcript(chat_id, msg.id) is not None:
+        try:
+            cached = get_cached_transcript(chat_id, msg.id)
+        except (OSError, sqlite3.Error):
+            _log_cache_unavailable()
+            return
+        if cached is not None:
             continue
         duration = voice_duration(msg)
         if not budget.can_afford(duration):
@@ -935,6 +956,20 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
 # ---------------------------------------------------------------------------
 # Render helper shared by message_to_dict / format_message_line / list_messages
 # ---------------------------------------------------------------------------
+
+_CACHE_WARNED = False
+
+
+def _log_cache_unavailable() -> None:
+    """Report a cache failure once without exposing paths or raising in readers."""
+    global _CACHE_WARNED
+    if _CACHE_WARNED:
+        return
+    _CACHE_WARNED = True
+    logger.error(
+        "The transcript cache is unavailable. Message listings will continue. "
+        "Set TELEGRAM_TRANSCRIPT_CACHE_DIR to a writable path to keep transcripts."
+    )
 
 
 def voice_attachment_info(msg, chat_id: Optional[int]) -> Optional[dict]:
@@ -960,7 +995,11 @@ def voice_attachment_info(msg, chat_id: Optional[int]) -> Optional[dict]:
     }
     if chat_id is None or transcribe_mode() == "off":
         return info
-    cached = get_cached_transcript(chat_id, msg.id)
+    try:
+        cached = get_cached_transcript(chat_id, msg.id)
+    except (OSError, sqlite3.Error):
+        _log_cache_unavailable()
+        cached = None
     if cached is not None:
         info["transcript"] = cached["text"]
         info["transcript_source"] = cached["source"]

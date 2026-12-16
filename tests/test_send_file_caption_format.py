@@ -27,21 +27,9 @@ class _RecordingClient:
 
 
 @pytest.fixture
-def client_and_root(tmp_path, monkeypatch):
-    root = (tmp_path / "root").resolve()
-    root.mkdir()
-    for name in ("shot.png", "one.png", "two.png"):
-        (root / name).write_bytes(b"png")
-
+def client(setup_file_sender):
     client = _RecordingClient()
-    monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [root])
-    monkeypatch.setattr(media, "clients", {"default": client})
-    monkeypatch.setattr(media, "get_client", lambda account=None: client)
-
-    async def _resolve_entity(chat_id, cl):
-        return f"entity:{chat_id}"
-
-    monkeypatch.setattr(media, "resolve_entity", _resolve_entity)
+    setup_file_sender(client)
     return client
 
 
@@ -75,48 +63,48 @@ def _spans(entities):
 
 
 @pytest.mark.asyncio
-async def test_caption_format_is_not_passed_by_default(client_and_root, send):
+async def test_caption_format_is_not_passed_by_default(client, send):
     # Without parse_mode and custom_emojis Telethon still parses the caption with
     # its default (Markdown), exactly as before.
     await send(caption="**cap** 🍷")
 
-    assert "parse_mode" not in client_and_root.calls[0]
-    assert "formatting_entities" not in client_and_root.calls[0]
-    assert client_and_root.calls[0]["caption"] == "**cap** 🍷"
+    assert "parse_mode" not in client.calls[0]
+    assert "formatting_entities" not in client.calls[0]
+    assert client.calls[0]["caption"] == "**cap** 🍷"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["html", "md", "markdown", "HTML"])
-async def test_parse_mode_is_forwarded(client_and_root, send, mode):
+async def test_parse_mode_is_forwarded(client, send, mode):
     caption = '<b>News</b> <tg-emoji emoji-id="5368324170671202286">🍷</tg-emoji>'
 
     result = await send(caption=caption, parse_mode=mode)
 
     assert "sent to chat 42" in result
-    assert client_and_root.calls[0]["parse_mode"] == mode
-    assert client_and_root.calls[0]["caption"] == caption
-    assert "formatting_entities" not in client_and_root.calls[0]
+    assert client.calls[0]["parse_mode"] == mode
+    assert client.calls[0]["caption"] == caption
+    assert "formatting_entities" not in client.calls[0]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["plain", "PLAIN"])
-async def test_plain_disables_parsing(client_and_root, send, mode):
+async def test_plain_disables_parsing(client, send, mode):
     result = await send(caption="2 * 3 = 6, 4 * 5 = 20", parse_mode=mode)
 
     assert "sent to chat 42" in result
-    assert "parse_mode" in client_and_root.calls[0]
-    assert client_and_root.calls[0]["parse_mode"] is None
+    assert "parse_mode" in client.calls[0]
+    assert client.calls[0]["parse_mode"] is None
 
 
 @pytest.mark.asyncio
-async def test_custom_emojis_are_sent_as_entities_over_the_raw_caption(client_and_root, send):
+async def test_custom_emojis_are_sent_as_entities_over_the_raw_caption(client, send):
     caption = "🍷 List<int> && &copy; **x** ☕ 🍷"
     coffee = {"emoji": "☕", "id": COFFEE_ID}
 
     result = await send(caption=caption, custom_emojis=[WINE, coffee])
 
     assert "sent to chat 42" in result
-    call = client_and_root.calls[0]
+    call = client.calls[0]
     assert call["caption"] == caption
     assert all(isinstance(e, types.MessageEntityCustomEmoji) for e in call["formatting_entities"])
     assert _spans(call["formatting_entities"]) == [
@@ -129,22 +117,22 @@ async def test_custom_emojis_are_sent_as_entities_over_the_raw_caption(client_an
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["html", "md", "plain", "rich", "rich_html"])
-async def test_custom_emojis_refuse_parse_mode(client_and_root, send, mode):
+async def test_custom_emojis_refuse_parse_mode(client, send, mode):
     result = await send(caption="🍷", custom_emojis=[WINE], parse_mode=mode)
 
     assert result == CONFLICT
-    assert client_and_root.calls == []
+    assert client.calls == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["rich", "rich_md", "rich_markdown", "RICH_HTML"])
-async def test_rich_modes_are_refused_for_captions(client_and_root, send, mode):
+async def test_rich_modes_are_refused_for_captions(client, send, mode):
     result = await send(caption="# title", parse_mode=mode)
 
     assert result == (
         f"parse_mode='{mode}' is not supported for file captions. Use 'md', 'html' or 'plain'."
     )
-    assert client_and_root.calls == []
+    assert client.calls == []
 
 
 @pytest.mark.asyncio
@@ -159,20 +147,16 @@ async def test_rich_modes_are_refused_for_captions(client_and_root, send, mode):
         ("🍷", WINE, "custom_emojis must be a list of"),
     ],
 )
-async def test_invalid_custom_emojis_send_nothing(
-    client_and_root, send, caption, custom_emojis, expected
-):
+async def test_invalid_custom_emojis_send_nothing(client, send, caption, custom_emojis, expected):
     result = await send(caption=caption, custom_emojis=custom_emojis)
 
     assert expected in result
-    assert client_and_root.calls == []
+    assert client.calls == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("send_kind", ["send_file", "send_file_group"])
-async def test_caption_format_works_with_force_document_topic_and_schedule(
-    client_and_root, send_kind
-):
+async def test_caption_format_works_with_force_document_topic_and_schedule(client, send_kind):
     when = datetime.now(timezone.utc) + timedelta(hours=1)
 
     result = await TOOLS[send_kind](
@@ -184,7 +168,7 @@ async def test_caption_format_works_with_force_document_topic_and_schedule(
     )
 
     assert "scheduled for" in result
-    call = client_and_root.calls[0]
+    call = client.calls[0]
     assert _spans(call["formatting_entities"]) == [(0, 2, WINE_ID)]
     assert call["reply_to"] == 5
     assert call["schedule"] == when
@@ -192,7 +176,7 @@ async def test_caption_format_works_with_force_document_topic_and_schedule(
 
 
 @pytest.mark.asyncio
-async def test_album_caption_format_works_with_topic_and_schedule(client_and_root):
+async def test_album_caption_format_works_with_topic_and_schedule(client):
     when = datetime.now(timezone.utc) + timedelta(hours=1)
 
     result = await media.send_album(
@@ -205,7 +189,7 @@ async def test_album_caption_format_works_with_topic_and_schedule(client_and_roo
     )
 
     assert result.startswith("Album of 2 files scheduled for ")
-    call = client_and_root.calls[0]
+    call = client.calls[0]
     assert call["parse_mode"] == "html"
     assert call["reply_to"] == 9
     assert call["schedule"] == when
@@ -222,9 +206,7 @@ async def test_album_caption_format_works_with_topic_and_schedule(client_and_roo
         ),
     ],
 )
-async def test_video_album_keeps_caption_format(
-    client_and_root, monkeypatch, caption_args, expected
-):
+async def test_video_album_keeps_caption_format(client, monkeypatch, caption_args, expected):
     # An album with a video goes out as per-file InputMedia instead of paths;
     # the caption format must reach Telethon on that path too.
     (runtime.SERVER_ALLOWED_ROOTS[0] / "clip.mp4").write_bytes(b"mp4")
@@ -236,7 +218,7 @@ async def test_video_album_keeps_caption_format(
     result = await media.send_album(chat_id=42, file_paths=["clip.mp4", "one.png"], **caption_args)
 
     assert "sent to chat 42" in result
-    call = client_and_root.calls[0]
+    call = client.calls[0]
     assert all(not isinstance(item, str) for item in call["file"])
     assert call["caption"] == caption_args["caption"]
     if "parse_mode" in expected:
@@ -246,11 +228,11 @@ async def test_video_album_keeps_caption_format(
 
 
 @pytest.mark.asyncio
-async def test_failure_does_not_expose_exception_text(client_and_root, send):
+async def test_failure_does_not_expose_exception_text(client, send):
     async def _fail(entity, file, **kwargs):
         raise RuntimeError("caption-secret")
 
-    client_and_root.send_file = _fail
+    client.send_file = _fail
 
     result = await send(caption="<b>cap</b>", parse_mode="html")
 

@@ -104,6 +104,22 @@ def _summary(result):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [True, False])
+async def test_export_history_replaces_invalid_previous_json(monkeypatch, tmp_path, resume):
+    client = FakeChatHistoryClient()
+    _patch_export(monkeypatch, client, tmp_path)
+    out_file = tmp_path / "history.json"
+    out_file.write_text("{invalid", encoding="utf-8")
+
+    result = await messages.export_chat_history(
+        chat_id=[], output_path=str(out_file), resume=resume
+    )
+
+    assert _summary(result)["status"] == "ok"
+    assert json.loads(out_file.read_text(encoding="utf-8")) == {"chats": {}}
+
+
+@pytest.mark.asyncio
 async def test_export_chat_history_full_pagination(monkeypatch, tmp_path):
     # 250 messages: pages 100 + 100 + 50
     msgs = [_fake_message(i) for i in range(250, 0, -1)]

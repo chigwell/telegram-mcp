@@ -1,5 +1,7 @@
 """Profile MCP tools."""
 
+from telegram_mcp.photo_source import current_avatar_id as _current_avatar_id
+from telegram_mcp.photo_source import fetch_user_photo_page
 from telegram_mcp.runtime import *
 
 
@@ -81,6 +83,20 @@ async def set_profile_photo(
 _PHOTO_PAGE_SIZE = 100
 
 
+async def _find_own_profile_photo(cl, photo_id: Optional[int]):
+    """Read the current photo, or page through avatar history for a specific ID."""
+    limit = 1 if photo_id is None else _PHOTO_PAGE_SIZE
+    offset = 0
+    while True:
+        page = await fetch_user_photo_page(cl, "me", limit, offset=offset)
+        for photo in page.photos:
+            if photo_id is None or photo.id == photo_id:
+                return photo
+        if len(page.photos) < limit:
+            return None
+        offset += len(page.photos)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Delete Profile Photo", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -107,32 +123,25 @@ async def delete_profile_photo(
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        if wanted is None:
-            photos = await cl(
-                functions.photos.GetUserPhotosRequest(user_id="me", offset=0, max_id=0, limit=1)
-            )
-            if not photos.photos:
+        photo = await _find_own_profile_photo(cl, wanted)
+        if photo is None:
+            if wanted is None:
                 return "No profile photo to delete."
-            await cl(functions.photos.DeletePhotosRequest(id=[photos.photos[0]]))
-            return "Profile photo deleted."
+            return f"No profile photo with id {wanted}."
 
-        offset = 0
-        while True:
-            page = await cl(
-                functions.photos.GetUserPhotosRequest(
-                    user_id="me", offset=offset, max_id=0, limit=_PHOTO_PAGE_SIZE
-                )
-            )
-            match = next((p for p in page.photos if p.id == wanted), None)
-            if match is not None:
-                break
-            if len(page.photos) < _PHOTO_PAGE_SIZE:
-                return f"No profile photo with id {wanted}."
-            offset += len(page.photos)
-        await cl(functions.photos.DeletePhotosRequest(id=[match]))
+        await cl(functions.photos.DeletePhotosRequest(id=[photo]))
+        if wanted is None:
+            return "Profile photo deleted."
         return f"Profile photo {wanted} deleted."
     except Exception as e:
         return log_and_format_error("delete_profile_photo", e, photo_id=photo_id)
+
+
+_PRIVACY_KEY_TYPES = {
+    "status": types.InputPrivacyKeyStatusTimestamp,
+    "phone": types.InputPrivacyKeyPhoneNumber,
+    "profile_photo": types.InputPrivacyKeyProfilePhoto,
+}
 
 
 @mcp.tool(
@@ -148,12 +157,10 @@ async def get_privacy_settings(account: Optional[str] = None) -> str:
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        # Import needed types directly
-        from telethon.tl.types import InputPrivacyKeyStatusTimestamp
 
         try:
             settings = await cl(
-                functions.account.GetPrivacyRequest(key=InputPrivacyKeyStatusTimestamp())
+                functions.account.GetPrivacyRequest(key=_PRIVACY_KEY_TYPES["status"]())
             )
             return str(settings)
         except TypeError as e:
@@ -170,6 +177,25 @@ async def get_privacy_settings(account: Optional[str] = None) -> str:
 
 class _PrivacyRefusal(ValueError):
     """A deliberate refusal; its message is static text that is safe to show to the agent."""
+
+
+async def _resolve_privacy_users(identifiers, cl):
+    """Resolve user exceptions in order, returning None for an unresolved entry."""
+    users = []
+    for identifier in identifiers or []:
+        try:
+            user = await resolve_entity(identifier, cl)
+        except Exception:
+            logger.warning("Could not resolve a requested privacy-rule user")
+            return None
+        if not isinstance(user, User):
+            return None
+        if user.is_self:
+            # utils.get_input_user would give InputUserSelf, which has no user_id,
+            # and an exception for your own account means nothing anyway.
+            raise _PrivacyRefusal("Your own account cannot be a privacy exception.")
+        users.append(utils.get_input_user(user))
+    return users
 
 
 def _input_privacy_rule(rule):
@@ -198,12 +224,11 @@ def _merged_privacy_rules(current, allow, disallow):
             bucket.update((user_id, known[user_id]) for user_id in rule.users)
         else:
             rest.append(_input_privacy_rule(rule))
-    for user in allow:
-        disallowed.pop(user.user_id, None)
-        allowed[user.user_id] = user
-    for user in disallow:
-        allowed.pop(user.user_id, None)
-        disallowed[user.user_id] = user
+    # Apply disallow second so it wins when both lists name the same user.
+    for users, target, opposite in ((allow, allowed, disallowed), (disallow, disallowed, allowed)):
+        for user in users:
+            opposite.pop(user.user_id, None)
+            target[user.user_id] = user
     rules = []
     if allowed:
         rules.append(types.InputPrivacyValueAllowUsers(users=list(allowed.values())))
@@ -243,42 +268,20 @@ async def set_privacy_settings(
     """
     try:
         cl = get_client(account)
-        key_mapping = {
-            "status": types.InputPrivacyKeyStatusTimestamp,
-            "phone": types.InputPrivacyKeyPhoneNumber,
-            "profile_photo": types.InputPrivacyKeyProfilePhoto,
-        }
-        if key not in key_mapping:
+        if key not in _PRIVACY_KEY_TYPES:
             return (
                 f"Error: Unsupported privacy key '{key}'. "
-                f"Supported keys: {', '.join(key_mapping.keys())}"
+                f"Supported keys: {', '.join(_PRIVACY_KEY_TYPES)}"
             )
         if not allow_users and not disallow_users:
             return (
                 "Error: Pass allow_users and/or disallow_users. This tool only adds "
                 "exceptions; the main choice is changed in the Telegram app."
             )
-        privacy_key = key_mapping[key]()
+        privacy_key = _PRIVACY_KEY_TYPES[key]()
 
-        async def input_users(identifiers):
-            users = []
-            for identifier in identifiers or []:
-                try:
-                    user = await resolve_entity(identifier, cl)
-                except Exception:
-                    logger.warning("Could not resolve a requested privacy-rule user")
-                    return None
-                if not isinstance(user, User):
-                    return None
-                if user.is_self:
-                    # utils.get_input_user would give InputUserSelf, which has no user_id,
-                    # and an exception for your own account means nothing anyway.
-                    raise _PrivacyRefusal("Your own account cannot be a privacy exception.")
-                users.append(utils.get_input_user(user))
-            return users
-
-        allow = await input_users(allow_users)
-        disallow = await input_users(disallow_users)
+        allow = await _resolve_privacy_users(allow_users, cl)
+        disallow = await _resolve_privacy_users(disallow_users, cl)
         if allow is None or disallow is None:
             return "Error: Could not find a requested user; privacy settings were not changed."
 
@@ -307,10 +310,6 @@ def _additional_usernames(user) -> list:
     ]
 
 
-def _current_avatar_id(user):
-    return getattr(getattr(user, "photo", None), "photo_id", None)
-
-
 def _flags_that_are_set(user, flag_names) -> dict:
     return {name: True for name in flag_names if getattr(user, name, False)}
 
@@ -328,6 +327,19 @@ def _trust_flags(user) -> dict:
 
 def _relationship_flags(user) -> dict:
     return _flags_that_are_set(user, ("contact", "mutual_contact", "close_friend", "is_self"))
+
+
+def _birthday_string(full_user):
+    """Format a visible birthday as YYYY-MM-DD or --MM-DD when year is hidden."""
+    birthday = getattr(full_user, "birthday", None)
+    if birthday is None:
+        return None
+    day = getattr(birthday, "day", None)
+    month = getattr(birthday, "month", None)
+    year = getattr(birthday, "year", None)
+    if not day or not month:
+        return None
+    return f"{year:04d}-{month:02d}-{day:02d}" if year else f"--{month:02d}-{day:02d}"
 
 
 def _business_profile(full_user) -> dict:
@@ -353,6 +365,22 @@ def _business_profile(full_user) -> dict:
         )
 
     return profile
+
+
+async def _resolve_personal_channel(cl, full_user) -> Optional[str]:
+    """Return the public link, or the channel ID when the link is unavailable."""
+    channel_id = getattr(full_user, "personal_channel_id", None)
+    if not channel_id:
+        return None
+
+    try:
+        channel = await cl.get_entity(channel_id)
+        username = getattr(channel, "username", None)
+        if username:
+            return f"https://t.me/{username}"
+    except Exception:
+        pass
+    return str(channel_id)
 
 
 @mcp.tool(
@@ -383,34 +411,8 @@ async def get_full_user(username: Union[int, str], account: Optional[str] = None
         user = full.users[0] if full.users else None
         full_user = full.full_user
 
-        personal_channel_id = getattr(full_user, "personal_channel_id", None)
-        personal_channel = None
-        if personal_channel_id:
-            try:
-                ch = await cl.get_entity(personal_channel_id)
-                ch_username = getattr(ch, "username", None)
-                personal_channel = (
-                    f"https://t.me/{ch_username}" if ch_username else str(personal_channel_id)
-                )
-            except Exception:
-                personal_channel = str(personal_channel_id)
-
-        # Birthday is exposed in UserFull for Premium users who set it and allow
-        # contacts to see it. The `year` component is optional (often hidden).
-        # Returns ISO `YYYY-MM-DD` when year is present, else `--MM-DD` (vCard
-        # RFC 6350 style for year-less dates); None when not available.
-        birthday = getattr(full_user, "birthday", None)
-        birthday_str = None
-        if birthday is not None:
-            b_day = getattr(birthday, "day", None)
-            b_month = getattr(birthday, "month", None)
-            b_year = getattr(birthday, "year", None)
-            if b_day and b_month:
-                birthday_str = (
-                    f"{b_year:04d}-{b_month:02d}-{b_day:02d}"
-                    if b_year
-                    else f"--{b_month:02d}-{b_day:02d}"
-                )
+        personal_channel = await _resolve_personal_channel(cl, full_user)
+        birthday_str = _birthday_string(full_user)
 
         result = {
             "id": user.id if user else None,
@@ -553,9 +555,7 @@ async def get_user_photos(
     try:
         cl = get_client(account)
         user = await resolve_entity(user_id, cl)
-        photos = await cl(
-            functions.photos.GetUserPhotosRequest(user_id=user, offset=0, max_id=0, limit=limit)
-        )
+        photos = await fetch_user_photo_page(cl, user, limit)
         return json.dumps([p.id for p in photos.photos], indent=2, ensure_ascii=False)
     except Exception as e:
         return log_and_format_error("get_user_photos", e, user_id=user_id, limit=limit)

@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import hashlib
 import hmac
 import json
 import os
@@ -113,6 +112,37 @@ async def test_defaults_identity_persistence_rotation_and_unsubscribe(manager, r
     other["delivery"].pop("secret")
     await manager.unsubscribe(other, "owner")
     assert not manager.store.rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "refresh", "unsubscribe"])
+async def test_failed_subscription_write_restores_state(manager, receiver, monkeypatch, operation):
+    p = params()
+    await manager.start()
+    try:
+        if operation != "create":
+            await manager.subscribe(p, "owner")
+        previous_rows = manager.store.rows.copy()
+        previous_tasks = manager.tasks.copy()
+
+        def fail_save():
+            raise OSError("write failed")
+
+        monkeypatch.setattr(manager.store, "save", fail_save)
+        with pytest.raises(OSError, match="write failed"):
+            if operation == "unsubscribe":
+                p["delivery"].pop("secret")
+                await manager.unsubscribe(p, "owner")
+            else:
+                p["delivery"]["secret"] = "whsec_" + base64.b64encode(b"n" * 32).decode()
+                await manager.subscribe(p, "owner")
+
+        assert manager.store.rows == previous_rows
+        assert hooks.SubscriptionStore(manager.store.path).rows == previous_rows
+        assert manager.tasks == previous_tasks
+        assert all(not task.done() and not task.cancelling() for task in previous_tasks.values())
+    finally:
+        await manager.close()
 
 
 @pytest.mark.asyncio
@@ -239,6 +269,35 @@ async def test_restart_expiration_and_refresh(manager, receiver):
 
 
 @pytest.mark.asyncio
+async def test_restored_webhook_reports_gap_and_delivers_retained_events(
+    manager, receiver, monkeypatch
+):
+    await manager.subscribe(params(), "owner")
+    monkeypatch.setattr(events, "_event_log", deque(maxlen=2))
+    for message_id in (1, 2, 3):
+        events._append_event(record(message_id))
+
+    post_webhook = hooks.post_webhook
+    gaps = []
+
+    async def post(url, sub_id, delivery_id, body, secrets):
+        data = json.loads(body)
+        if data.get("type") == "gap":
+            gaps.append(data["cursor"])
+        return await post_webhook(url, sub_id, delivery_id, body, secrets)
+
+    monkeypatch.setattr(hooks, "post_webhook", post)
+    restored = hooks.MessageSubscriptions(manager.store.path)
+    await restored.start()
+    try:
+        await eventually(lambda: len(receiver) == 2)
+        assert gaps == [hooks.cursor(1)]
+        assert sorted(data["data"]["message_id"] for _, data, _ in receiver) == [2, 3]
+    finally:
+        await restored.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status,attempts", [(500, 4), (429, 4), (425, 4), (410, 1), (413, 1), (302, 1), (400, 1)]
 )
@@ -287,6 +346,102 @@ async def test_non_public_destinations_are_blocked(monkeypatch, ip):
     )
     with pytest.raises(hooks.EventError, match="not public"):
         await hooks.post_webhook("https://example.com/", "sub", "evt", b"{}", [SECRET])
+
+
+def test_private_callback_requires_opt_in(monkeypatch):
+    with pytest.raises(hooks.EventError):
+        hooks.callback_url("http://mymessages.home.arpa/v1/webhook/telegram")
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "1")
+    target = hooks.callback_url("http://mymessages.home.arpa/v1/webhook/telegram")
+    assert target.scheme == "http"
+    assert target.hostname == "mymessages.home.arpa"
+
+
+@pytest.mark.asyncio
+async def test_private_webhook_delivery_when_allowed(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "true")
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop,
+        "getaddrinfo",
+        AsyncMock(
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.15.18", 80))]
+        ),
+    )
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        assert request.url.host == "192.168.15.18"
+        assert request.headers["host"] == "mymessages.home.arpa"
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(
+        hooks.httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handler)
+    )
+    assert await hooks.post_webhook(
+        "http://mymessages.home.arpa/v1/webhook/telegram", "sub", "evt", b"{}", [SECRET]
+    ) == (200, b"")
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_private_webhook_keeps_non_default_port_in_host(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "1")
+    loop = asyncio.get_running_loop()
+    resolved = []
+
+    async def fake_getaddrinfo(host, port, **kwargs):
+        resolved.append((host, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.15.18", port))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        assert request.headers["host"] == "mymessages.home.arpa:8080"
+        assert request.url.host == "192.168.15.18"
+        assert request.url.port == 8080
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(
+        hooks.httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handler)
+    )
+    assert await hooks.post_webhook(
+        "http://mymessages.home.arpa:8080/v1/webhook/telegram",
+        "sub",
+        "evt",
+        b"{}",
+        [SECRET],
+    ) == (200, b"")
+    assert resolved == [("mymessages.home.arpa", 8080)]
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_private_webhook_brackets_ipv6_host(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOW_PRIVATE_WEBHOOKS", "1")
+    loop = asyncio.get_running_loop()
+
+    async def fake_getaddrinfo(host, port, **kwargs):
+        assert host == "fd00::1"
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("fd00::1", port, 0, 0))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+
+    def handler(request):
+        assert request.headers["host"] == "[fd00::1]:8080"
+        assert request.url.host == "fd00::1"
+        assert request.url.port == 8080
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(
+        hooks.httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handler)
+    )
+    assert await hooks.post_webhook(
+        "http://[fd00::1]:8080/hook", "sub", "evt", b"{}", [SECRET]
+    ) == (200, b"")
 
 
 @pytest.mark.asyncio
@@ -610,7 +765,6 @@ async def test_max_age_does_not_change_non_replay_subscription(manager, receiver
 
 def test_webhooks_belong_to_the_current_http_application(monkeypatch, tmp_path, receiver):
     from telegram_mcp.event_protocol import install_events
-    from telegram_mcp.transport.stdio import run_stdio_async
 
     monkeypatch.setenv("TELEGRAM_MCP_HTTP_TOKEN", "t" * 32)
     server = FastMCP("separate-apps", stateless_http=True)

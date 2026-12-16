@@ -183,6 +183,112 @@ async def test_calls_beyond_one_page_are_fetched_from_older_pages(serve):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["allow", "block"])
+async def test_filtered_messages_advance_the_call_log_page(serve, monkeypatch, policy):
+    non_call = types.MessageService(
+        id=50,
+        peer_id=types.PeerUser(DANA.id),
+        date=datetime(2026, 11, 11, tzinfo=timezone.utc),
+        action=types.MessageActionContactSignUp(),
+    )
+    hangup = types.PhoneCallDiscardReasonHangup()
+    client = serve(
+        [
+            non_call,
+            _call(49, CHRIS, 11, out=True, reason=hangup),
+            _call(48, DANA, 13, out=True, reason=hangup),
+            _call(47, DANA, 11, out=True, reason=hangup),
+            _call(46, DANA, 9, out=True, reason=hangup),
+            _call(45, DANA, 10, out=True, reason=hangup),
+        ],
+        paged=True,
+    )
+    if policy == "allow":
+        monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DANA.id))
+    else:
+        monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", str(CHRIS.id))
+
+    result = json.loads(
+        await messages.list_calls(limit=2, from_date="2026-11-10", to_date="2026-11-12")
+    )
+
+    assert [row["id"] for row in result["results"]] == [47, 45]
+    assert all(row["peer"] == {"id": DANA.id, "name": "Dana"} for row in result["results"])
+    assert [(r.offset_id, r.limit) for r in client.requests] == [(0, 2), (49, 2), (47, 1), (46, 1)]
+
+
+@pytest.mark.asyncio
+async def test_call_log_keeps_the_id_when_the_server_omits_the_user(serve):
+    unknown = types.User(id=703, first_name="Unreturned")
+    serve([_call(40, unknown, 11, out=False, reason=None)])
+
+    (record,) = json.loads(await messages.list_calls())["results"]
+
+    assert record["peer"] == {"id": 703, "name": ""}
+    assert record["end_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_call_log_stops_if_a_filtered_page_does_not_advance(serve, monkeypatch):
+    non_call = types.MessageService(
+        id=50,
+        peer_id=types.PeerUser(DANA.id),
+        date=datetime(2026, 11, 11, tzinfo=timezone.utc),
+        action=types.MessageActionContactSignUp(),
+    )
+
+    async def repeated_page(self, request, **kwargs):
+        self.requests.append(request)
+        return types.messages.MessagesSlice(
+            count=1, messages=[non_call], topics=[], chats=[], users=[DANA]
+        )
+
+    monkeypatch.setattr(CallServer, "__call__", repeated_page)
+    client = serve([])
+
+    result = await messages.list_calls(limit=1)
+
+    assert result == "No calls found matching the criteria."
+    assert [r.offset_id for r in client.requests] == [0, 50]
+
+
+@pytest.mark.asyncio
+async def test_call_log_preserves_error_after_a_filtered_page(serve, monkeypatch):
+    non_call = types.MessageService(
+        id=50,
+        peer_id=types.PeerUser(DANA.id),
+        date=datetime(2026, 11, 11, tzinfo=timezone.utc),
+        action=types.MessageActionContactSignUp(),
+    )
+    failure = RuntimeError("server unavailable")
+    errors = []
+
+    async def fail_on_second_page(self, request, **kwargs):
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            return types.messages.MessagesSlice(
+                count=2, messages=[non_call], topics=[], chats=[], users=[DANA]
+            )
+        raise failure
+
+    def format_error(name, error, **kwargs):
+        errors.append((name, error, kwargs))
+        return "formatted error"
+
+    monkeypatch.setattr(CallServer, "__call__", fail_on_second_page)
+    monkeypatch.setattr(messages, "log_and_format_error", format_error)
+    client = serve([])
+
+    result = await messages.list_calls(limit=1)
+
+    assert result == "formatted error"
+    assert errors == [
+        ("list_calls", failure, {"chat_id": None, "from_date": None, "to_date": None})
+    ]
+    assert [r.offset_id for r in client.requests] == [0, 50]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "kwargs",
     [{"limit": 0}, {"limit": 501}, {"from_date": "2026-11-12", "to_date": "2026-11-10"}],

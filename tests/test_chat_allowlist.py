@@ -12,8 +12,6 @@ from telethon.tl.types import Channel, Chat, User
 import main
 from telegram_mcp import runtime
 from telegram_mcp.runtime import (
-    ALLOWED_CHAT_IDS,
-    ChatAccessDeniedError,
     _parse_allowed_chat_ids,
     check_chat_access,
     get_effective_allowed_chat_ids,
@@ -921,6 +919,42 @@ async def test_get_folder_hides_unallowed_chats(monkeypatch):
     assert [c["id"] for c in res["included_chats"]] == [101]
     assert res["pinned_chats"] == []
     assert res["excluded_chats"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_peer_lists_preserve_order_and_unknowns(monkeypatch):
+    from telethon.tl.types import DialogFilter, InputPeerUser, TextWithEntities
+
+    person = User(id=101, first_name="Ivan", username="ivan")
+    known, missing = InputPeerUser(101, 0), InputPeerUser(303, 0)
+    folder = DialogFilter(
+        id=2,
+        title=TextWithEntities(text="Personal", entities=[]),
+        include_peers=[known, missing],
+        exclude_peers=[missing, known],
+        pinned_peers=[known, missing],
+    )
+
+    class FolderClient:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[folder])
+
+    async def fake_resolve(peer, cl=None):
+        if peer.user_id == 303:
+            raise ValueError("unknown peer")
+        return person
+
+    monkeypatch.delenv("TELEGRAM_BLOCKED_CHAT_IDS", raising=False)
+    monkeypatch.setattr(folders, "get_client", lambda account=None: FolderClient())
+    monkeypatch.setattr(folders, "ensure_connected", _connected)
+    monkeypatch.setattr(folders, "resolve_entity", fake_resolve)
+
+    result = json.loads(await folders.get_folder(folder_id=2, account=None))
+    known_record = {"id": 101, "name": "Ivan", "type": "User"}
+    unknown_record = {"id": str(missing), "name": "Unknown", "type": "Unknown"}
+    assert result["included_chats"] == [{**known_record, "username": "ivan"}, unknown_record]
+    assert result["excluded_chats"] == [unknown_record, known_record]
+    assert result["pinned_chats"] == [known_record, unknown_record]
 
 
 @pytest.mark.asyncio

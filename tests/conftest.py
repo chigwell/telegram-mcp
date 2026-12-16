@@ -10,6 +10,31 @@ os.environ.setdefault("TELEGRAM_SESSION_NAME", "test_session")
 
 
 @pytest.fixture
+def setup_file_sender(tmp_path, monkeypatch):
+    """Use the supplied Telegram client and return the allowed directory of test files."""
+    from telegram_mcp import runtime
+    from telegram_mcp.tools import media
+
+    root = (tmp_path / "root").resolve()
+    root.mkdir()
+    for name in ("shot.png", "one.png", "two.png"):
+        (root / name).write_bytes(b"png")
+
+    async def resolve_entity(chat_id, cl):
+        return f"entity:{chat_id}"
+
+    monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [root])
+    monkeypatch.setattr(media, "resolve_entity", resolve_entity)
+
+    def setup(client):
+        monkeypatch.setattr(media, "clients", {"default": client})
+        monkeypatch.setattr(media, "get_client", lambda account=None: client)
+        return root
+
+    return setup
+
+
+@pytest.fixture
 def transcript_cache_dir(tmp_path, monkeypatch):
     """Isolated, per-test SQLite transcript cache directory."""
     d = tmp_path / "transcripts"
@@ -18,8 +43,10 @@ def transcript_cache_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _clear_expected_username(monkeypatch):
-    """Keep a developer's TELEGRAM_EXPECTED_USERNAME* (.env) away from fake clients."""
+def _clear_local_account_settings(monkeypatch):
+    """Keep local account checks, dialog preferences and live grants out of test clients."""
+    monkeypatch.delenv("TELEGRAM_DIALOG_METADATA", raising=False)
+    monkeypatch.delenv("TELEGRAM_LOCAL_STREAM_GRANT", raising=False)
     for key in list(os.environ):
         if key.startswith("TELEGRAM_EXPECTED_USERNAME"):
             monkeypatch.delenv(key, raising=False)

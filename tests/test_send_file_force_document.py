@@ -3,7 +3,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from telegram_mcp import runtime
 from telegram_mcp.tools import media
 
 
@@ -18,21 +17,9 @@ class _RecordingClient:
 
 
 @pytest.fixture
-def client_and_root(tmp_path, monkeypatch):
-    root = (tmp_path / "root").resolve()
-    root.mkdir()
-    for name in ("shot.png", "one.png", "two.png"):
-        (root / name).write_bytes(b"png")
-
+def client_and_root(setup_file_sender):
     client = _RecordingClient()
-    monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [root])
-    monkeypatch.setattr(media, "clients", {"default": client})
-    monkeypatch.setattr(media, "get_client", lambda account=None: client)
-
-    async def _resolve_entity(chat_id, cl):
-        return f"entity:{chat_id}"
-
-    monkeypatch.setattr(media, "resolve_entity", _resolve_entity)
+    root = setup_file_sender(client)
     return client, root
 
 

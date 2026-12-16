@@ -21,6 +21,12 @@ class UnsafeInstallationError(RuntimeError):
     """Raised when installed package metadata points at the wrong project."""
 
 
+def _contact_values(package_metadata, role: str) -> tuple[str, ...]:
+    """Collect non-empty name and email fields in metadata order."""
+    values = (package_metadata.get(role), package_metadata.get(f"{role}-email"))
+    return tuple(value for value in values if value)
+
+
 @dataclass(frozen=True)
 class DistributionIdentity:
     """Small, testable view of Python package metadata."""
@@ -42,22 +48,8 @@ class DistributionIdentity:
         if homepage:
             urls += (homepage,)
 
-        authors = tuple(
-            value
-            for value in (
-                package_metadata.get("Author"),
-                package_metadata.get("Author-email"),
-            )
-            if value
-        )
-        maintainers = tuple(
-            value
-            for value in (
-                package_metadata.get("Maintainer"),
-                package_metadata.get("Maintainer-email"),
-            )
-            if value
-        )
+        authors = _contact_values(package_metadata, "Author")
+        maintainers = _contact_values(package_metadata, "Maintainer")
 
         read_text = getattr(dist, "read_text", None)
         direct_url = read_text("direct_url.json") if callable(read_text) else ""

@@ -11,17 +11,10 @@ Supports MCP protocol versions:
 from __future__ import annotations
 
 import logging
+from importlib import import_module
 from typing import Final, Sequence
 
 logger = logging.getLogger(__name__)
-
-SUPPORTED_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-    "2025-11-25",
-    "2026-07-28",
-)
 
 HANDSHAKE_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
     "2024-11-05",
@@ -31,9 +24,12 @@ HANDSHAKE_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
 )
 
 MODERN_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = ("2026-07-28",)
+SUPPORTED_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
+    HANDSHAKE_PROTOCOL_VERSIONS + MODERN_PROTOCOL_VERSIONS
+)
 
 DEFAULT_PROTOCOL_VERSION: Final[str] = "2025-11-25"
-LATEST_PROTOCOL_VERSION: Final[str] = "2026-07-28"
+LATEST_PROTOCOL_VERSION: Final[str] = SUPPORTED_PROTOCOL_VERSIONS[-1]
 OLDEST_SUPPORTED_VERSION: Final[str] = "2024-11-05"
 MCP_PROTOCOL_VERSION_HEADER: Final[str] = "mcp-protocol-version"
 
@@ -89,8 +85,8 @@ def install_protocol_compatibility() -> None:
     try:
         import mcp.shared.version
 
-        if "2026-07-28" not in mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS:
-            mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS.append("2026-07-28")
+        if LATEST_PROTOCOL_VERSION not in mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS:
+            mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS.append(LATEST_PROTOCOL_VERSION)
     except (ImportError, AttributeError) as exc:
         logger.debug("Could not patch mcp.shared.version: %s", exc)
 
@@ -101,50 +97,20 @@ def install_protocol_compatibility() -> None:
     except (ImportError, AttributeError) as exc:
         logger.debug("Could not patch mcp.types: %s", exc)
 
-    try:
-        import mcp.server.streamable_http
-
-        if hasattr(mcp.server.streamable_http, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.server.streamable_http.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.server.streamable_http.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.server.streamable_http: %s", exc)
-
-    try:
-        import mcp.server.session
-
-        if hasattr(mcp.server.session, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.server.session: %s", exc)
-
-    try:
-        import mcp.client.session
-
-        if hasattr(mcp.client.session, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.client.session: %s", exc)
+    for module_name in ("mcp.server.streamable_http", "mcp.server.session", "mcp.client.session"):
+        try:
+            module = import_module(module_name)
+            if not hasattr(module, "SUPPORTED_PROTOCOL_VERSIONS"):
+                continue
+            current = module.SUPPORTED_PROTOCOL_VERSIONS
+            if LATEST_PROTOCOL_VERSION in current:
+                continue
+            if isinstance(current, list):
+                current.append(LATEST_PROTOCOL_VERSION)
+            else:
+                module.SUPPORTED_PROTOCOL_VERSIONS = list(SUPPORTED_PROTOCOL_VERSIONS)
+        except (ImportError, AttributeError) as exc:
+            logger.debug("Could not patch %s: %s", module_name, exc)
 
     try:
         from telegram_mcp.transport.http import patch_fastmcp_streamable_http
@@ -225,10 +191,11 @@ def _install_modern_results() -> None:
 
             request = getattr(self.message_metadata, "request_context", None)
             if request is not None:
-                modern = request.headers.get("mcp-protocol-version") == LATEST_PROTOCOL_VERSION
+                requested_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
+                modern = requested_version in MODERN_PROTOCOL_VERSIONS
             else:
                 params = self._session.client_params
-                modern = getattr(params, "protocolVersion", None) == LATEST_PROTOCOL_VERSION
+                modern = getattr(params, "protocolVersion", None) in MODERN_PROTOCOL_VERSIONS
                 modern = modern or getattr(self._session, "_telegram_modern", False)
             if modern and EVENT_TRANSPORT.get() != "sse":
                 # SDK 1.x result models predate the required modern response discriminator.

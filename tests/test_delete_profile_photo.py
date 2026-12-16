@@ -109,6 +109,26 @@ async def test_unknown_photo_id_deletes_nothing(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "photos, photo_id, reads, expected",
+    [
+        ([], None, [(0, 1)], "No profile photo to delete."),
+        ([CURRENT, OLDER], "123", [(0, 2), (2, 2)], "No profile photo with id 123."),
+    ],
+)
+async def test_empty_page_ends_lookup_without_deleting(
+    client, monkeypatch, photos, photo_id, reads, expected
+):
+    monkeypatch.setattr(profile, "_PHOTO_PAGE_SIZE", 2)
+    fake = client(photos)
+
+    assert await profile.delete_profile_photo(photo_id=photo_id) == expected
+
+    assert fake.deleted == []
+    assert [(r.offset, r.limit) for r in fake.requests] == reads
+
+
+@pytest.mark.asyncio
 async def test_non_numeric_photo_id_is_rejected_before_calling_telegram(client):
     fake = client([CURRENT])
 
