@@ -1275,14 +1275,21 @@ async def test_prefetch_without_a_deadline_is_unbounded(monkeypatch, transcript_
 
 
 @pytest.mark.asyncio
-async def test_prefetch_does_not_swallow_an_outer_timeout(monkeypatch, transcript_cache_dir):
+@pytest.mark.parametrize("tool_seconds", [None, 60])
+async def test_prefetch_does_not_swallow_an_outer_timeout(
+    monkeypatch, transcript_cache_dir, tool_deadline, tool_seconds
+):
     monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
     calls = []
     monkeypatch.setattr(transcription, "transcribe", _hanging_after(calls))
 
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.1):
-            await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1)])
+            if tool_seconds is None:
+                await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1)])
+            else:  # prefetch has a deadline of its own, still far away
+                with tool_deadline(tool_seconds):
+                    await transcription.prefetch_transcripts(None, None, 7, [_voice_msg(id=1)])
 
     assert calls == [1]
     _assert_nothing_left_behind()
