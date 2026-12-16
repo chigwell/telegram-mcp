@@ -2,6 +2,32 @@
 
 Set options in `.env` at the repository root or in the environment of the MCP process. The [example environment file](https://github.com/chigwell/telegram-mcp/blob/main/.env.example) describes available variables.
 
+## Separate server configurations
+
+Set `TELEGRAM_ENV_FILE` in the server process environment to select a specific
+UTF-8 environment file. For example, run each command in a separate terminal:
+
+```sh
+TELEGRAM_ENV_FILE=.env.personal uv run main.py
+TELEGRAM_ENV_FILE=.env.work uv run main.py
+```
+
+Use an absolute path or a path relative to the process working directory.
+The server reads `TELEGRAM_ENV_FILE` before loading dotenv, so setting it inside
+`.env` has no effect. If the path is blank or the server cannot read the file
+as UTF-8, startup stops. Leave the variable unset for normal `.env` discovery.
+
+The selected file replaces implicit `.env` discovery. Existing process
+environment variables still take precedence over values in the file, so clear
+inherited Telegram variables when you need isolated configurations. With
+`PYTHON_DOTENV_DISABLED` enabled, python-dotenv does not load file values;
+the selected file must still be readable. Relative session names resolve against
+the selected file's directory, including for sessions that do not yet exist.
+Absolute session paths and `:memory:` remain unchanged.
+
+For separate HTTP or SSE server processes, select a different environment file
+for each process and configure a separate listening port for each one.
+
 ## Transports
 
 - **stdio** starts a local server process for the MCP client. This is the default transport.

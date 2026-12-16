@@ -9,6 +9,8 @@ import logging
 import math
 import unicodedata
 import inspect
+import io
+import stat
 
 # Ensure sys.stderr is reconfigured for UTF-8 on Windows where possible
 if hasattr(sys.stderr, "reconfigure"):
@@ -203,7 +205,30 @@ def _require_api_credentials() -> tuple[int, str]:
         sys.exit(1)
 
 
-load_dotenv()
+def _load_server_environment() -> Optional[str]:
+    """Load the selected dotenv file, returning its absolute path when explicit."""
+    selected = os.environ.get("TELEGRAM_ENV_FILE")
+    if selected is None:
+        load_dotenv()
+        return None
+
+    if not selected.strip():
+        raise SystemExit("Error: TELEGRAM_ENV_FILE must name a readable regular file.")
+    try:
+        path = os.path.abspath(selected)
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise ValueError("not a regular file")
+        with open(path, encoding="utf-8") as env_file:
+            content = env_file.read()
+        load_dotenv(stream=io.StringIO(content))
+    except (OSError, ValueError):
+        raise SystemExit(
+            "Error: TELEGRAM_ENV_FILE must name a readable UTF-8 regular file."
+        ) from None
+    return path
+
+
+_EXPLICIT_ENV_FILE = _load_server_environment()
 
 TELEGRAM_API_ID, TELEGRAM_API_HASH = _require_api_credentials()
 
@@ -740,6 +765,14 @@ def _resolve_session_path(session_name: str) -> str:
     if not session_name or os.path.isabs(session_name) or session_name == ":memory:":
         return session_name
 
+    if _EXPLICIT_ENV_FILE is not None:
+        return os.path.join(os.path.dirname(_EXPLICIT_ENV_FILE), session_name)
+
+    return _discover_session_path(session_name)
+
+
+def _discover_session_path(session_name: str) -> str:
+    """Find a relative session when no explicit environment file was selected."""
     candidate_roots = [PROJECT_ROOT]
     try:
         env_file = find_dotenv()
