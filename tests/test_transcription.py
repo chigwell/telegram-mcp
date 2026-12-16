@@ -353,7 +353,12 @@ class _FakeTelegramClient:
         self.handlers.append((callback, event))
 
     def remove_event_handler(self, callback, event=None):
-        self.handlers = [h for h in self.handlers if h[0] is not callback]
+        # Like Telethon: only handlers registered for this event type are removed.
+        self.handlers = [
+            h
+            for h in self.handlers
+            if not (h[0] is callback and (event is None or type(h[1]) is type(event)))
+        ]
 
     async def emit(self, update):
         for callback, event in list(self.handlers):
@@ -509,6 +514,32 @@ async def test_transcribe_via_telegram_second_request_error_is_reported(premium,
     assert result["status"] == "error"
     assert result["exception"] is failure
     assert client.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_keeps_an_update_when_the_second_request_fails(
+    premium, short_wait
+):
+    client = _FakeTelegramClient(
+        [_pending(), RuntimeError("boom")], updates={2: [_update(1, "arrived anyway")]}
+    )
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "ok", "text": "arrived anyway"}
+
+
+@pytest.mark.asyncio
+async def test_transcribe_via_telegram_takes_an_update_for_the_restarted_transcription(
+    premium, short_wait
+):
+    client = _FakeTelegramClient(
+        [_pending(1), _pending(2)], updates={2: [_update(2, "restarted")]}
+    )
+
+    result = await _via_telegram(client)
+
+    assert result == {"status": "ok", "text": "restarted"}
 
 
 @pytest.mark.asyncio

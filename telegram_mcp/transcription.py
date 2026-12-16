@@ -552,11 +552,14 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
         try:
             result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
         except Exception as e:
+            if transcription_id in finished:  # the update arrived while the request was in flight
+                return {"status": "ok", "text": finished[transcription_id]}
             return {"status": "error", "error": str(e), "exception": e}
         if not getattr(result, "pending", False):
             return {"status": "ok", "text": result.text}
-        if transcription_id in finished:  # arrived while the second request was in flight
-            return {"status": "ok", "text": finished[transcription_id]}
+        for known in (transcription_id, result.transcription_id):
+            if known in finished:  # arrived while the second request was in flight
+                return {"status": "ok", "text": finished[known]}
         return {"status": "pending"}
     finally:
         cl.remove_event_handler(_on_update, event)

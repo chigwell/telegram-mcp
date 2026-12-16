@@ -557,8 +557,8 @@ def _telegram_answer(code, message):
 class _TranscribingClient(_FakeClient):
     """Answers TranscribeAudioRequest with "pending" `pending_polls` times, then `final`.
 
-    No updateTranscribedAudio ever arrives, so every pending answer is followed by
-    the one extra request.
+    No updateTranscribedAudio ever arrives, so a pending first answer is followed by
+    the one extra request: only 0 and 1 are meaningful (the call never sends a third).
     """
 
     def __init__(self, pending_polls, final):
