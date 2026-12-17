@@ -505,13 +505,18 @@ async def _send_transcribe_request(cl, request):
 
     async def send(rpc, **kwargs):
         nonlocal dispatched
+        # _call looks at its flood cache only on entry; a flood recorded meanwhile (by a
+        # parallel call during Telethon's pause before a repeat) must stop this repeat too.
+        due = cl._flood_waited_requests.get(request.CONSTRUCTOR_ID)
+        if due and (remaining := round(due - time.time())) > 3:  # Telethon ignores shorter ones
+            raise _CachedFloodWait(remaining)
         if label:
             wait = try_floodgate_budget_admission(label, TRANSCRIBE_FLOODGATE_CATEGORY)
             if wait:
                 raise TelegramRateLimitedError(label, TRANSCRIBE_FLOODGATE_CATEGORY, wait)
         dispatched = True
         try:
-            # Read at every send: a DC migration replaces the sender.
+            # Read at every send, so a repeat always uses the client's current sender.
             return await cl._sender.send(rpc, **kwargs)
         except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
             raise _FloodWaited(error) from None

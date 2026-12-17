@@ -1119,3 +1119,43 @@ async def test_prefetch_stops_on_a_flood_wait(monkeypatch, wire, acc):
     assert len(wire.sent) == 1
     assert checked == [1]  # the other two recordings were not even looked at
     assert all(transcription.get_cached_transcript(ERR_CHAT_ID, i) is None for i in (1, 2, 3))
+
+
+@pytest.mark.asyncio
+async def test_a_flood_recorded_between_telethon_repeats_stops_the_repeat(wire, acc):
+    constructor = functions.messages.TranscribeAudioRequest.CONSTRUCTOR_ID
+    real_sleep = asyncio.sleep
+
+    async def _pause(delay, *args):
+        # A parallel call gets a flood while this one waits before its repeat.
+        wire.client._flood_waited_requests[constructor] = time.time() + 30
+        await real_sleep(0)
+
+    wire.outcomes = [_telegram_answer(500, "INTERNAL"), _ready_answer("never sent")]
+    asyncio.sleep, saved = _pause, asyncio.sleep
+    try:
+        result = await _via_wire(wire)
+    finally:
+        asyncio.sleep = saved
+
+    assert len(wire.sent) == 1
+    assert _slots_used() == 1  # no slot for the repeat that was held back
+    assert isinstance(result["exception"], runtime._CachedFloodWait)
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_after_a_dc_migration_takes_its_own_slot(wire, acc, monkeypatch):
+    switched = []
+
+    async def _switch_dc(new_dc):
+        switched.append(new_dc)
+
+    monkeypatch.setattr(wire.client, "_switch_dc", _switch_dc)
+    wire.outcomes = [_telegram_answer(303, "USER_MIGRATE_4"), _ready_answer("text")]
+
+    result = await _via_wire(wire)
+
+    assert result == {"status": "ok", "text": "text"}
+    assert switched == [4]
+    assert len(wire.sent) == 2
+    assert _slots_used() == 2
