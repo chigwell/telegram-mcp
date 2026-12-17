@@ -5250,6 +5250,8 @@ def _export_records(batch, numeric_id, include_media_metadata):
             label = get_media_label(msg)
             if label:
                 record.setdefault("media", label)
+        else:
+            record.pop("media", None)
         records.append(record)
     return records
 
