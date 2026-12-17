@@ -774,6 +774,7 @@ class _SilentTelegramClient(_FakeClient):
         super().__init__(**kwargs)
         self.handlers = []
         self.requests = 0
+        self.on_request = None  # runs on each request, before the reply
 
     def add_event_handler(self, callback, event=None):
         self.handlers.append(callback)
@@ -786,6 +787,8 @@ class _SilentTelegramClient(_FakeClient):
 
     async def __call__(self, request):
         self.requests += 1
+        if self.on_request is not None:
+            self.on_request()
         return SimpleNamespace(pending=True, text=None, transcription_id=self.requests)
 
 
@@ -794,16 +797,26 @@ class _SilentTelegramClient(_FakeClient):
 async def test_history_still_returns_when_auto_prefetch_runs_out_of_time(
     monkeypatch, transcript_cache_dir, tool
 ):
+    # The time runs out while the first recording waits for its update. The clock is moved
+    # by the fake client, so the test does not depend on how fast the machine is.
     monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
     monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
     monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
     monkeypatch.setattr(transcription, "_PREFETCH_TOOL_MARGIN_SECONDS", 0.0)
     client = _SilentTelegramClient(messages_list=[_voice_msg(id=i) for i in (1, 2, 3)])
     _patch_client(monkeypatch, client, SimpleNamespace(), 555)
-    token = runtime._TOOL_DEADLINE.set(asyncio.get_running_loop().time() + 1.0)
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+
+    def _run_out_the_time():
+        monkeypatch.setattr(loop, "time", lambda: clock() + 61)
+
+    client.on_request = _run_out_the_time
+    token = runtime._TOOL_DEADLINE.set(loop.time() + 60)
     try:
         result = await asyncio.wait_for(
-            getattr(messages, tool)(chat_id=555, limit=10, account=None), timeout=5
+            getattr(messages, tool)(chat_id=555, limit=10, account=None),
+            timeout=120,  # only stops a hang; longer than the 61 s clock jump above
         )
     finally:
         runtime._TOOL_DEADLINE.reset(token)
