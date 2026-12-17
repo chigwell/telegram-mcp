@@ -472,6 +472,63 @@ async def upgrade_group_to_supergroup(
         return log_and_format_error("upgrade_group_to_supergroup", e, chat_id=chat_id)
 
 
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Set Discussion Group",
+        openWorldHint=True,
+        destructiveHint=True,
+        idempotentHint=True,
+    )
+)
+@with_account(readonly=False)
+@validate_id("chat_id", "group_id")
+@flood_category("admin_action")
+async def set_discussion_group(
+    chat_id: Union[int, str],
+    group_id: Union[int, str, None] = None,
+    account: Optional[str] = None,
+) -> str:
+    """
+    Link a supergroup to a channel as its discussion group, which turns on
+    comments under the channel's posts. Without group_id, unlinks the current
+    discussion group and turns comments off.
+
+    Args:
+        chat_id: The ID or username of the channel.
+        group_id: The ID or username of the supergroup to link. Omit to unlink.
+    """
+    try:
+        cl = get_client(account)
+        await ensure_connected(cl)
+        channel = await resolve_entity(chat_id, cl)
+        if not (isinstance(channel, Channel) and channel.broadcast):
+            return "Error: chat_id must be a channel."
+        if group_id is None:
+            group = types.InputChannelEmpty()
+        else:
+            group = await resolve_entity(group_id, cl)
+            if not (isinstance(group, Channel) and group.megagroup):
+                return (
+                    "Error: group_id must be a supergroup. "
+                    "Convert a basic group with upgrade_group_to_supergroup first."
+                )
+        await cl(functions.channels.SetDiscussionGroupRequest(broadcast=channel, group=group))
+        if group_id is None:
+            return f"Channel {chat_id} no longer has a discussion group. Comments are off."
+        return f"Group {group_id} is now the discussion group of channel {chat_id}."
+    except telethon.errors.rpcerrorlist.LinkNotModifiedError:
+        return f"Nothing changed: channel {chat_id} already has this discussion group setting."
+    except telethon.errors.rpcerrorlist.MegagroupPrehistoryHiddenError:
+        return (
+            "Error: the group hides its history from new members. "
+            "Make the history visible before linking it."
+        )
+    except telethon.errors.rpcerrorlist.ChatAdminRequiredError:
+        return "Error: admin rights in both the channel and the group are required."
+    except Exception as e:
+        return log_and_format_error("set_discussion_group", e, chat_id=chat_id, group_id=group_id)
+
+
 def _chat_edit_request(entity, *, channel_request, group_request, **fields):
     """Use the resolved channel or the positive ID of a basic group."""
     if isinstance(entity, Channel):
@@ -1843,6 +1900,7 @@ __all__ = [
     "get_participants",
     "create_channel",
     "upgrade_group_to_supergroup",
+    "set_discussion_group",
     "edit_chat_title",
     "edit_chat_photo",
     "edit_chat_about",
