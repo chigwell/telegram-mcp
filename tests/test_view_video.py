@@ -133,6 +133,17 @@ def tool(monkeypatch, tmp_path):
     state = SimpleNamespace(msg=_video_msg(), calls=[], downloads=0, speech_delay=0.0)
 
     class _Client:
+        def __init__(self):
+            self._flood_waited_requests = {}
+
+        # Telethon's _call hands the request to a sender; delegate to the fake's own logic.
+        @property
+        def _sender(self):
+            return SimpleNamespace(send=lambda request, **kwargs: self(request))
+
+        async def _call(self, sender, request, **kwargs):
+            return await sender.send(request)
+
         async def get_messages(self, entity, ids=None):
             return state.msg
 

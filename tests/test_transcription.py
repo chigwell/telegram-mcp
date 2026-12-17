@@ -349,6 +349,15 @@ class _FakeTelegramClient:
         self.calls = 0
         self.handlers = []
         self._tasks = []
+        self._flood_waited_requests = {}
+
+    # Telethon's _call hands the request to a sender; delegate to the fake's own logic.
+    @property
+    def _sender(self):
+        return SimpleNamespace(send=lambda request, **kwargs: self(request))
+
+    async def _call(self, sender, request, **kwargs):
+        return await sender.send(request)
 
     def add_event_handler(self, callback, event=None):
         self.handlers.append((callback, event))

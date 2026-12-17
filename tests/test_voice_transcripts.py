@@ -12,15 +12,19 @@ import asyncio
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 from mcp.types import CallToolRequest, CallToolRequestParams
+from telethon import TelegramClient
 from telethon.errors import RPCError, rpc_message_to_error
+from telethon.sessions import MemorySession
 from telethon.tl import functions, types
 
 from telegram_mcp import runtime, transcription
+from telegram_mcp.floodgate import TelegramRateLimitedError
 from telegram_mcp.tools import messages
 from telegram_mcp.tools.messages import format_message_line, message_to_dict
 
@@ -60,6 +64,15 @@ class _FakeClient:
         self._list = messages_list or []
         self._by_id = messages_by_id or {}
         self.download_calls = []
+        self._flood_waited_requests = {}
+
+    # Telethon's _call hands the request to a sender; delegate to the fake's own logic.
+    @property
+    def _sender(self):
+        return SimpleNamespace(send=lambda request, **kwargs: self(request))
+
+    async def _call(self, sender, request, **kwargs):
+        return await sender.send(request)
 
     async def get_messages(self, entity, limit=None, ids=None, **kwargs):
         if ids is not None:
@@ -725,6 +738,12 @@ async def test_list_messages_in_auto_mode_survives_a_paced_transcription(
         entity_lookups = 0
         requests = 0
 
+        def add_event_handler(self, callback, event=None):
+            pass
+
+        def remove_event_handler(self, callback, event=None):
+            pass
+
         async def get_input_entity(self, entity):
             self.entity_lookups += 1
             return "peer"
@@ -857,3 +876,246 @@ async def test_the_deadline_is_reset_when_the_tool_times_out(monkeypatch):
     assert result.isError
     assert "GEN-TIMEOUT" in result.content[0].text
     assert runtime.tool_time_left() is None
+
+
+# ---------------------------------------------------------------------------
+# every send of TranscribeAudioRequest by Telethon takes a slot; a flood is not slept through
+# ---------------------------------------------------------------------------
+
+
+class _OfflineClient(TelegramClient):
+    """A real Telethon client (so the real ``_call`` runs) with nothing to connect to."""
+
+    voice = None
+
+    async def get_messages(self, entity, ids=None, **kwargs):
+        return self.voice
+
+
+@pytest.fixture
+def wire(monkeypatch, transcript_cache_dir):
+    """A real offline client whose sender answers from ``wire.outcomes``.
+
+    Sleeps (Telethon waits 2 s before it repeats a request after a server error) are
+    recorded in ``wire.sleeps`` instead of waited for.
+    """
+    real_sleep = asyncio.sleep
+
+    async def _sleep(delay, *args):
+        wire.sleeps.append(delay)
+        await real_sleep(0)
+
+    async def _send(request, **kwargs):
+        wire.sent.append(request)
+        outcome = wire.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    client = _OfflineClient(
+        MemorySession(), 12345, "dummy_hash", request_retries=2, flood_sleep_threshold=60
+    )
+    client.voice = _voice_msg(id=ERR_MESSAGE_ID)
+    client._sender.send = _send
+    wire = SimpleNamespace(client=client, sent=[], sleeps=[], outcomes=[])
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    monkeypatch.setattr(transcription, "account_is_premium", _async_return(True))
+    monkeypatch.setattr(transcription, "_UPDATE_WAIT_SECONDS", 0.05)
+    return wire
+
+
+@pytest.fixture
+def acc():
+    token = runtime._CURRENT_ACCOUNT.set("acc")
+    yield "acc"
+    runtime._CURRENT_ACCOUNT.reset(token)
+
+
+def _ready_answer(text="done"):
+    return types.messages.TranscribedAudio(transcription_id=1, text=text)
+
+
+def _pending_answer(transcription_id=1):
+    return types.messages.TranscribedAudio(
+        transcription_id=transcription_id, text="", pending=True
+    )
+
+
+def _slots_used(label="acc"):
+    gate, _ = runtime._floodgate()
+    return gate.snapshot(label)["categories"].get("transcribe", {}).get("used", 0)
+
+
+async def _via_wire(wire):
+    return await transcription._transcribe_via_telegram(
+        wire.client, _transcribe_request().peer, SimpleNamespace(id=ERR_MESSAGE_ID)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_telethon_repeat_after_a_server_error_takes_its_own_slot(wire, acc):
+    wire.outcomes = [_telegram_answer(500, "INTERNAL"), _ready_answer("text")]
+
+    result = await _via_wire(wire)
+
+    assert result == {"status": "ok", "text": "text"}
+    assert len(wire.sent) == 2
+    assert _slots_used() == 2
+    assert wire.sleeps == [2]  # Telethon's own pause before the repeat, here not waited for
+
+
+@pytest.mark.asyncio
+async def test_no_slot_for_the_repeat_means_no_second_send(wire, acc):
+    for _ in range(8):
+        assert not runtime.try_floodgate_budget_admission("acc", "transcribe")
+    wire.outcomes = [_telegram_answer(500, "INTERNAL"), _ready_answer("never sent")]
+
+    result = await _via_wire(wire)
+
+    assert len(wire.sent) == 1
+    assert result["status"] == "error"
+    assert isinstance(result["exception"], TelegramRateLimitedError)
+    assert "acc" not in result["error"]
+    assert _slots_used() == 9
+
+
+@pytest.mark.asyncio
+async def test_transcribe_voice_answers_with_the_floodgate_text_when_a_repeat_is_refused(
+    monkeypatch, wire, caplog
+):
+    for _ in range(8):
+        assert not runtime.try_floodgate_budget_admission("acc", "transcribe")
+    wire.outcomes = [_telegram_answer(500, "INTERNAL"), _ready_answer("never sent")]
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "on-demand")
+    _patch_client(monkeypatch, wire.client, _transcribe_request().peer, ERR_CHAT_ID)
+
+    with caplog.at_level(logging.DEBUG, logger="telegram_mcp"):
+        reply = await messages.transcribe_voice(
+            chat_id=ERR_CHAT_ID, message_id=ERR_MESSAGE_ID, engine="telegram", account="acc"
+        )
+
+    assert reply.startswith("Rate limit exceeded (FloodGate)")
+    assert "Do NOT retry immediately" in reply
+    assert len(wire.sent) == 1
+    assert transcription.get_cached_transcript(ERR_CHAT_ID, ERR_MESSAGE_ID) is None
+    assert str(ERR_CHAT_ID) not in reply and str(ERR_MESSAGE_ID) not in reply
+    # Telethon logs its own warning about the server error; ours is one fixed line.
+    ours = [r for r in caplog.records if r.name == "telegram_mcp"]
+    assert [(r.getMessage(), r.exc_info) for r in ours] == [
+        ("Floodgate defers internal operation; returning a rate-limit reply.", None)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_without_an_account_label_takes_no_slot(wire):
+    wire.outcomes = [_telegram_answer(500, "INTERNAL"), _ready_answer("text")]
+
+    result = await _via_wire(wire)
+
+    assert result == {"status": "ok", "text": "text"}
+    assert len(wire.sent) == 2
+    assert _slots_used() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_flood_wait_is_returned_at_once_and_remembered_by_telethon(wire, acc):
+    wire.outcomes = [_telegram_answer(420, "FLOOD_WAIT_30"), _ready_answer("never sent")]
+    constructor = functions.messages.TranscribeAudioRequest.CONSTRUCTOR_ID
+    before = time.time()
+
+    first = await _via_wire(wire)
+
+    assert wire.sleeps == []  # 30 s is under the client's threshold of 60, and still not slept
+    assert len(wire.sent) == 1
+    assert first["status"] == "error" and first["exception"].seconds == 30
+    assert before + 30 <= wire.client._flood_waited_requests[constructor] <= time.time() + 30
+
+    second = await _via_wire(wire)
+
+    assert len(wire.sent) == 1  # turned away by Telethon's cache, nothing sent
+    assert _slots_used() == 1  # and no slot taken for it
+    assert isinstance(second["exception"], runtime._CachedFloodWait)
+    assert 1 <= second["exception"].seconds <= 30
+    assert wire.sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_a_flood_wait_of_zero_seconds_is_raised_to_one(wire, acc):
+    wire.outcomes = [_telegram_answer(420, "FLOOD_WAIT_0")]
+
+    result = await _via_wire(wire)
+
+    assert result["exception"].seconds == 1
+    assert wire.sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_the_client_settings_are_untouched_by_any_path(wire, acc):
+    wire.outcomes = [
+        _telegram_answer(500, "INTERNAL"),
+        _ready_answer("a"),
+        _telegram_answer(420, "FLOOD_WAIT_30"),
+    ]
+
+    await _via_wire(wire)
+    await _via_wire(wire)
+
+    assert wire.client.flood_sleep_threshold == 60
+    assert wire.client._request_retries == 2
+
+
+@pytest.mark.asyncio
+async def test_without_failures_a_message_takes_at_most_two_slots(wire, acc):
+    wire.outcomes = [_pending_answer(), _pending_answer(2)]  # no final update ever arrives
+
+    result = await _via_wire(wire)
+
+    assert result == {"status": "pending"}
+    assert len(wire.sent) == 2
+    assert _slots_used() == 2
+
+
+@pytest.mark.asyncio
+async def test_transcribe_voice_on_a_flood_wait_answers_with_the_flood_wait_text(
+    monkeypatch, wire, caplog
+):
+    wire.outcomes = [_telegram_answer(420, "FLOOD_WAIT_30")]
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "on-demand")
+    _patch_client(monkeypatch, wire.client, _transcribe_request().peer, ERR_CHAT_ID)
+
+    with caplog.at_level(logging.DEBUG, logger="telegram_mcp"):
+        reply = await messages.transcribe_voice(
+            chat_id=ERR_CHAT_ID, message_id=ERR_MESSAGE_ID, engine="telegram", account="acc"
+        )
+
+    assert reply.startswith(
+        "Rate limit exceeded (FloodWait): Telegram requires waiting 30 seconds"
+    )
+    assert "Do NOT retry immediately" in reply
+    assert wire.sleeps == []
+    assert transcription.get_cached_transcript(ERR_CHAT_ID, ERR_MESSAGE_ID) is None
+    _assert_private_context_stays_out(
+        reply, caplog, "Telegram FloodWait; retry only after the reported delay."
+    )
+
+
+@pytest.mark.asyncio
+async def test_prefetch_stops_on_a_flood_wait(monkeypatch, wire, acc):
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE", "auto")
+    monkeypatch.setenv("TELEGRAM_TRANSCRIBE_ENGINE", "telegram")
+    checked = []
+
+    async def _premium(cl):
+        checked.append(1)
+        return True
+
+    monkeypatch.setattr(transcription, "account_is_premium", _premium)
+    wire.outcomes = [_telegram_answer(420, "FLOOD_WAIT_30"), _ready_answer("never sent")]
+
+    await transcription.prefetch_transcripts(
+        wire.client, _transcribe_request().peer, ERR_CHAT_ID, [_voice_msg(id=i) for i in (1, 2, 3)]
+    )
+
+    assert len(wire.sent) == 1
+    assert checked == [1]  # the other two recordings were not even looked at
+    assert all(transcription.get_cached_transcript(ERR_CHAT_ID, i) is None for i in (1, 2, 3))

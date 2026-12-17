@@ -7,7 +7,9 @@ Four engines behind one interface (see ``transcribe``):
   per-segment timestamps against a local Whisper run on 2026-08-20 - see
   ``~/Workspace/AI Playground/docs/2026-08-20-telegram-voice-transcripts.md``).
   Async: a long recording comes back ``pending=True``; the final text is
-  pushed as ``updateTranscribedAudio`` and waited for, not polled.
+  pushed as ``updateTranscribedAudio`` and waited for, not polled. Every send,
+  including Telethon's own repeats, takes a floodgate slot; a FloodWait is not
+  slept through.
 * ``groq`` - Groq-hosted ``whisper-large-v3-turbo``. Does not drop the tail,
   but costs a download+upload per voice message and sends the audio to a
   third party. Primary engine by owner decision (2026-08-20); ``telegram``
@@ -32,20 +34,24 @@ import importlib.util
 import io
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import httpx
-from telethon import events
+from telethon import errors, events
 from telethon.tl import functions, types
 
 from telegram_mcp.floodgate import TelegramRateLimitedError
 from telegram_mcp.runtime import (
     _CURRENT_ACCOUNT,
+    FLOOD_WAIT_ERRORS,
     TRANSCRIBE_FLOODGATE_CATEGORY,
+    _CachedFloodWait,
     account_is_premium,
     is_premium_rpc_error,
     logger,
@@ -469,24 +475,68 @@ def format_duration(seconds: Optional[int]) -> str:
 _UPDATE_WAIT_SECONDS = 30.0
 
 
-def _transcribe_slot_refusal() -> Optional[dict]:
-    """Reserve one floodgate slot for the next ``TranscribeAudioRequest``.
+class _FloodWaited(Exception):
+    """A FloodWait seen inside the sender, carried past Telethon's own handling of it."""
 
-    Returns None when the request may go out, otherwise the error result that
-    carries the refusal (rendered by ``log_and_format_error`` as the usual
-    floodgate reply). Outside a ``with_account`` call there is no account label
-    to meter, so no slot is taken.
+    def __init__(self, error):
+        super().__init__(error)
+        self.error = error
+
+
+async def _send_transcribe_request(cl, request):
+    """Send one ``TranscribeAudioRequest`` so that every send takes a floodgate slot.
+
+    Telethon's ``_call`` may send the same request several times (it repeats on server
+    errors and after a DC migration), and a plain ``await cl(request)`` would count that
+    as one call. So ``_call`` gets a sender that takes a ``transcribe`` slot right before
+    each real send - the same approach as ``media_stream._PartClient``. Outside a
+    ``with_account`` call there is no account label to meter, so no slot is taken.
+
+    A FloodWait is not slept through: the slot budget is meant to keep this account
+    below Telegram's limit, so a real FloodWait means somebody else used the window, and
+    sleeping inside a tool call would end in the tool timeout instead of a clear "wait N
+    seconds". The sender raises it past ``_call`` and it is recorded in Telethon's own
+    flood cache here, as ``_call`` would have done, so the next request is turned away
+    locally. The threshold of 0 makes ``_call`` raise on a cached flood instead of
+    sleeping for it; that one is reported as ``_CachedFloodWait`` (nothing was sent).
     """
     label = _CURRENT_ACCOUNT.get()
-    if not label:
-        return None
-    wait = try_floodgate_budget_admission(label, TRANSCRIBE_FLOODGATE_CATEGORY)
-    if not wait:
-        return None
+    dispatched = False
+
+    async def send(rpc, **kwargs):
+        nonlocal dispatched
+        if label:
+            wait = try_floodgate_budget_admission(label, TRANSCRIBE_FLOODGATE_CATEGORY)
+            if wait:
+                raise TelegramRateLimitedError(label, TRANSCRIBE_FLOODGATE_CATEGORY, wait)
+        dispatched = True
+        try:
+            # Read at every send: a DC migration replaces the sender.
+            return await cl._sender.send(rpc, **kwargs)
+        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+            raise _FloodWaited(error) from None
+
+    try:
+        return await cl._call(SimpleNamespace(send=send), request, flood_sleep_threshold=0)
+    except _FloodWaited as flood:
+        error = flood.error
+        cl._flood_waited_requests[request.CONSTRUCTOR_ID] = time.time() + error.seconds
+        if error.seconds == 0:  # Telethon does the same for FLOOD_WAIT_0 on test servers
+            error.seconds = 1
+        raise error from None
+    except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+        # Telethon rejected it from its flood cache before sending anything.
+        if dispatched:
+            raise
+        raise _CachedFloodWait(error.seconds) from None
+
+
+def _slot_refusal(error: TelegramRateLimitedError) -> dict:
+    """The error result for a request the floodgate did not let out."""
     return {
         "status": "error",
         "error": "local rate limit for native transcription",
-        "exception": TelegramRateLimitedError(label, TRANSCRIBE_FLOODGATE_CATEGORY, wait),
+        "exception": error,
     }
 
 
@@ -502,7 +552,8 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
     One request per message in the normal case; if no final update arrives in
     ``_UPDATE_WAIT_SECONDS`` (updates are best-effort) one more request asks for
     the text again, and the message stays ``pending`` if it is still not ready.
-    Every request takes a floodgate slot right before it goes out.
+    Every send, including Telethon's own repeats, takes a floodgate slot right
+    before it goes out, and a FloodWait is returned at once instead of slept through.
     """
     if not await account_is_premium(cl):
         return {"status": "premium_required"}
@@ -519,13 +570,15 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
         finished[update.transcription_id] = update.text
         arrived.set()
 
-    if (refused := _transcribe_slot_refusal()) is not None:
-        return refused
     event = events.Raw(types=types.UpdateTranscribedAudio)
     cl.add_event_handler(_on_update, event)
     try:
         try:
-            result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
+            result = await _send_transcribe_request(
+                cl, functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id)
+            )
+        except TelegramRateLimitedError as e:
+            return _slot_refusal(e)
         except Exception as e:
             if is_premium_rpc_error(e):
                 return {"status": "premium_required"}
@@ -548,13 +601,15 @@ async def _transcribe_via_telegram(cl, entity, msg) -> dict:
             return {"status": "ok", "text": finished[transcription_id]}
 
         # No final update in time: ask once more.
-        if (refused := _transcribe_slot_refusal()) is not None:
-            return refused
         try:
-            result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
+            result = await _send_transcribe_request(
+                cl, functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id)
+            )
         except Exception as e:
             if transcription_id in finished:  # the update arrived while the request was in flight
                 return {"status": "ok", "text": finished[transcription_id]}
+            if isinstance(e, TelegramRateLimitedError):
+                return _slot_refusal(e)
             return {"status": "error", "error": str(e), "exception": e}
         if not getattr(result, "pending", False):
             return {"status": "ok", "text": result.text}
@@ -1060,9 +1115,9 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
             continue
         except Exception:
             continue
-        # Paced out: every further recording would only pay get_me and
+        # Paced out or flooded: every further recording would only pay get_me and
         # get_input_entity for a certain refusal. Leave them "pending".
-        if isinstance(outcome.get("exception"), TelegramRateLimitedError):
+        if isinstance(outcome.get("exception"), (TelegramRateLimitedError, FLOOD_WAIT_ERRORS)):
             return
 
 
