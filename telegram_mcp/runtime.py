@@ -272,6 +272,22 @@ def _tool_timeout_seconds(value: Optional[str] = None) -> Optional[float]:
     return timeout if timeout > 0 else None
 
 
+# loop.time() at which the running tool call times out; None when it has no limit.
+_TOOL_DEADLINE: ContextVar[Optional[float]] = ContextVar("tool_deadline", default=None)
+
+
+def tool_time_left() -> Optional[float]:
+    """Seconds until the running MCP tool call times out; None without a limit.
+
+    Set by the MCP handler that applies the timeout, so it is None for direct calls
+    (tests, scripts) and when TELEGRAM_TOOL_TIMEOUT_SECONDS is 0 or negative.
+    """
+    deadline = _TOOL_DEADLINE.get()
+    if deadline is None:
+        return None
+    return deadline - asyncio.get_running_loop().time()
+
+
 def _install_annotation_hook() -> None:
     from mcp.types import CallToolRequest, ServerResult, CallToolResult
 
@@ -286,6 +302,7 @@ def _install_annotation_hook() -> None:
         if timeout is None:
             response = await original_handler(req)
         else:
+            deadline_token = _TOOL_DEADLINE.set(asyncio.get_running_loop().time() + timeout)
             try:
                 response = await asyncio.wait_for(original_handler(req), timeout=timeout)
             except asyncio.TimeoutError:
@@ -306,6 +323,8 @@ def _install_annotation_hook() -> None:
                         isError=True,
                     )
                 )
+            finally:
+                _TOOL_DEADLINE.reset(deadline_token)
         if isinstance(response, ServerResult) and isinstance(response.root, CallToolResult):
             content = response.root.content
             if content:
@@ -1029,6 +1048,11 @@ def _get_floodgate_enabled() -> bool:
     return True
 
 
+# Floodgate category of messages.transcribeAudio (native Telegram transcription).
+# One constant so a typo cannot silently fall back to the 1000/60 "default" bucket.
+TRANSCRIBE_FLOODGATE_CATEGORY = "transcribe"
+
+
 def _floodgate():
     """Lazily build the shared gate+breaker pair (module globals so tests can patch)."""
     global _floodgate_gate, _floodgate_breaker
@@ -1044,7 +1068,13 @@ def _floodgate():
                     window_sec=60.0,
                     sustained_max_calls=60,
                     sustained_window_sec=3600.0,
-                )
+                ),
+                # messages.transcribeAudio empirical boundary: 10 requests in
+                # ~31s per account pass, the 11th gets FLOOD_WAIT_X where X is
+                # the rest of the window. Cached and fresh recordings, short and
+                # long, count alike. 9/32s keeps one request and ~1s of margin;
+                # Telegram does not publish this quota.
+                TRANSCRIBE_FLOODGATE_CATEGORY: RateLimitSpec(max_calls=9, window_sec=32.0),
             },
             flood_backoff=True,
         )

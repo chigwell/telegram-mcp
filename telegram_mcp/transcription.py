@@ -6,7 +6,10 @@ Four engines behind one interface (see ``transcribe``):
   the last speech segment in roughly 2 of 3 real recordings (proven with
   per-segment timestamps against a local Whisper run on 2026-08-20 - see
   ``~/Workspace/AI Playground/docs/2026-08-20-telegram-voice-transcripts.md``).
-  Async: a long recording comes back ``pending=True`` and must be polled.
+  Async: a long recording comes back ``pending=True``; the final text is
+  pushed as ``updateTranscribedAudio`` and waited for, not polled. Every send,
+  including Telethon's own repeats, takes a floodgate slot; a FloodWait is not
+  slept through.
 * ``groq`` - Groq-hosted ``whisper-large-v3-turbo``. Does not drop the tail,
   but costs a download+upload per voice message and sends the audio to a
   third party. Primary engine by owner decision (2026-08-20); ``telegram``
@@ -31,16 +34,30 @@ import importlib.util
 import io
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import httpx
-from telethon.tl import functions
+from telethon import errors, events
+from telethon.tl import functions, types
 
-from telegram_mcp.runtime import account_is_premium, is_premium_rpc_error, logger
+from telegram_mcp.floodgate import TelegramRateLimitedError
+from telegram_mcp.runtime import (
+    _CURRENT_ACCOUNT,
+    FLOOD_WAIT_ERRORS,
+    TRANSCRIBE_FLOODGATE_CATEGORY,
+    _CachedFloodWait,
+    account_is_premium,
+    is_premium_rpc_error,
+    logger,
+    tool_time_left,
+    try_floodgate_budget_admission,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -451,36 +468,162 @@ def format_duration(seconds: Optional[int]) -> str:
 # Engines
 # ---------------------------------------------------------------------------
 
-_POLL_ATTEMPTS = 10
-_POLL_INTERVAL_SECONDS = 2.0
+# How long to wait for the final updateTranscribedAudio before asking again.
+# Measured live: 27 of 28 updates for recordings up to 219 s arrived within
+# 22.4 s; the rest of the way (9-12 minute recordings take 40-95 s) is covered
+# by returning "pending" and asking again later - Telegram keeps the text.
+_UPDATE_WAIT_SECONDS = 30.0
+
+
+class _FloodWaited(Exception):
+    """A FloodWait seen inside the sender, carried past Telethon's own handling of it."""
+
+    def __init__(self, error):
+        super().__init__(error)
+        self.error = error
+
+
+async def _send_transcribe_request(cl, request):
+    """Send one ``TranscribeAudioRequest`` so that every send takes a floodgate slot.
+
+    Telethon's ``_call`` may send the same request several times (it repeats on server
+    errors and after a DC migration), and a plain ``await cl(request)`` would count that
+    as one call. So ``_call`` gets a sender that takes a ``transcribe`` slot right before
+    each real send - the same approach as ``media_stream._PartClient``. Outside a
+    ``with_account`` call there is no account label to meter, so no slot is taken.
+
+    A FloodWait is not slept through: the slot budget is meant to keep this account
+    below Telegram's limit, so a real FloodWait means somebody else used the window, and
+    sleeping inside a tool call would end in the tool timeout instead of a clear "wait N
+    seconds". The sender raises it past ``_call`` and it is recorded in Telethon's own
+    flood cache here, as ``_call`` would have done, so the next request is turned away
+    locally. The threshold of 0 makes ``_call`` raise on a cached flood instead of
+    sleeping for it; that one is reported as ``_CachedFloodWait`` (nothing was sent).
+    """
+    label = _CURRENT_ACCOUNT.get()
+    dispatched = False
+
+    async def send(rpc, **kwargs):
+        nonlocal dispatched
+        # _call looks at its flood cache only on entry; a flood recorded meanwhile (by a
+        # parallel call during Telethon's pause before a repeat) must stop this repeat too.
+        due = cl._flood_waited_requests.get(request.CONSTRUCTOR_ID)
+        if due and (remaining := round(due - time.time())) > 3:  # Telethon ignores shorter ones
+            raise _CachedFloodWait(remaining)
+        if label:
+            wait = try_floodgate_budget_admission(label, TRANSCRIBE_FLOODGATE_CATEGORY)
+            if wait:
+                raise TelegramRateLimitedError(label, TRANSCRIBE_FLOODGATE_CATEGORY, wait)
+        dispatched = True
+        try:
+            # Read at every send, so a repeat always uses the client's current sender.
+            return await cl._sender.send(rpc, **kwargs)
+        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+            raise _FloodWaited(error) from None
+
+    try:
+        return await cl._call(SimpleNamespace(send=send), request, flood_sleep_threshold=0)
+    except _FloodWaited as flood:
+        error = flood.error
+        cl._flood_waited_requests[request.CONSTRUCTOR_ID] = time.time() + error.seconds
+        if error.seconds == 0:  # Telethon does the same for FLOOD_WAIT_0 on test servers
+            error.seconds = 1
+        raise error from None
+    except (errors.FloodWaitError, errors.FloodPremiumWaitError) as error:
+        # Telethon rejected it from its flood cache before sending anything.
+        if dispatched:
+            raise
+        raise _CachedFloodWait(error.seconds) from None
+
+
+def _slot_refusal(error: TelegramRateLimitedError) -> dict:
+    """The error result for a request the floodgate did not let out."""
+    return {
+        "status": "error",
+        "error": "local rate limit for native transcription",
+        "exception": error,
+    }
 
 
 async def _transcribe_via_telegram(cl, entity, msg) -> dict:
-    """Native Premium transcription. Polls while pending=True - proven live on
-    2026-08-20: an 83s recording matured after 3 polls (~6.6s); without
-    polling, long voice messages come back empty."""
+    """Native Premium transcription.
+
+    A short recording comes back ready. A long one comes back ``pending=True``
+    and Telegram pushes the final text as ``updateTranscribedAudio`` with the
+    same ``transcription_id`` (intermediate updates keep ``pending=True`` and
+    carry a growing prefix, so they are never taken for the result). Without
+    waiting for it, long voice messages come back empty.
+
+    One request per message in the normal case; if no final update arrives in
+    ``_UPDATE_WAIT_SECONDS`` (updates are best-effort) one more request asks for
+    the text again, and the message stays ``pending`` if it is still not ready.
+    Every send, including Telethon's own repeats, takes a floodgate slot right
+    before it goes out, and a FloodWait is returned at once instead of slept through.
+    """
     if not await account_is_premium(cl):
         return {"status": "premium_required"}
     peer = await cl.get_input_entity(entity)
+
+    # Final texts by transcription_id. The handler is installed before the
+    # request: the update may be dispatched before the reply is awaited.
+    finished: dict = {}
+    arrived = asyncio.Event()
+
+    async def _on_update(update) -> None:
+        if getattr(update, "pending", None):
+            return
+        finished[update.transcription_id] = update.text
+        arrived.set()
+
+    event = events.Raw(types=types.UpdateTranscribedAudio)
+    cl.add_event_handler(_on_update, event)
     try:
-        result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
-    except Exception as e:
-        if is_premium_rpc_error(e):
-            return {"status": "premium_required"}
-        return {"status": "error", "error": str(e), "exception": e}
-
-    attempts = 0
-    while getattr(result, "pending", False) and attempts < _POLL_ATTEMPTS:
-        await asyncio.sleep(_POLL_INTERVAL_SECONDS)
-        attempts += 1
         try:
-            result = await cl(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id))
+            result = await _send_transcribe_request(
+                cl, functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id)
+            )
+        except TelegramRateLimitedError as e:
+            return _slot_refusal(e)
         except Exception as e:
+            if is_premium_rpc_error(e):
+                return {"status": "premium_required"}
             return {"status": "error", "error": str(e), "exception": e}
+        if not getattr(result, "pending", False):
+            return {"status": "ok", "text": result.text}
 
-    if getattr(result, "pending", False):
+        transcription_id = result.transcription_id
+        deadline = asyncio.get_running_loop().time() + _UPDATE_WAIT_SECONDS
+        while transcription_id not in finished:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            arrived.clear()
+            try:
+                await asyncio.wait_for(arrived.wait(), remaining)
+            except asyncio.TimeoutError:
+                break
+        if transcription_id in finished:
+            return {"status": "ok", "text": finished[transcription_id]}
+
+        # No final update in time: ask once more.
+        try:
+            result = await _send_transcribe_request(
+                cl, functions.messages.TranscribeAudioRequest(peer=peer, msg_id=msg.id)
+            )
+        except Exception as e:
+            if transcription_id in finished:  # the update arrived while the request was in flight
+                return {"status": "ok", "text": finished[transcription_id]}
+            if isinstance(e, TelegramRateLimitedError):
+                return _slot_refusal(e)
+            return {"status": "error", "error": str(e), "exception": e}
+        if not getattr(result, "pending", False):
+            return {"status": "ok", "text": result.text}
+        for known in (transcription_id, result.transcription_id):
+            if known in finished:  # arrived while the second request was in flight
+                return {"status": "ok", "text": finished[known]}
         return {"status": "pending"}
-    return {"status": "ok", "text": result.text}
+    finally:
+        cl.remove_event_handler(_on_update, event)
 
 
 async def _download_audio(cl, msg, limit: Optional[int], cfg=None):
@@ -918,15 +1061,28 @@ def _max_seconds_env() -> int:
         return 300
 
 
+# The tools that prefetch still look up topics and format the reply afterwards, so prefetch
+# stops this long before the tool timeout (same margin as the event-wait tools).
+_PREFETCH_TOOL_MARGIN_SECONDS = 5.0
+
+
 async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
     """Fill the cache for cache-miss voice/video-note messages, within budget.
 
     Only called for TELEGRAM_TRANSCRIBE=auto. on-demand mode leaves cache
     misses to render as "transcript pending" - callers must invoke
     transcribe_voice explicitly to pay for them.
+
+    Besides the voice/seconds budget, prefetch is bounded by the time left for the tool
+    call (see runtime.tool_time_left): once that, minus a margin for the rest of the
+    tool, is spent it stops and the remaining recordings stay "transcript pending", so
+    the message history still comes back. Without a tool timeout there is no such bound.
     """
     if transcribe_mode() != "auto":
         return
+    left = tool_time_left()
+    loop = asyncio.get_running_loop()
+    stop_at = None if left is None else loop.time() + left - _PREFETCH_TOOL_MARGIN_SECONDS
     budget = TranscribeBudget()
     engine = default_engine()
     for msg in messages:
@@ -944,13 +1100,30 @@ async def prefetch_transcripts(cl, entity, chat_id: int, messages) -> None:
         duration = voice_duration(msg)
         if not budget.can_afford(duration):
             continue
+        if stop_at is not None and loop.time() >= stop_at:
+            return
         budget.charge(duration)
         try:
             # Shares the lock with transcribe_voice: a prefetch and an explicit
             # call for the same recording pay for it once between them.
-            await transcribe_cached(cl, entity, msg, engine, chat_id, duration=duration)
+            deadline = asyncio.timeout_at(stop_at)
+            async with deadline:
+                outcome = await transcribe_cached(
+                    cl, entity, msg, engine, chat_id, duration=duration
+                )
+        except TimeoutError:
+            # TimeoutError is an Exception, so this has to come before the catch-all
+            # below. An outer timeout or cancel never gets here (it propagates as
+            # CancelledError); a TimeoutError raised by an engine is an ordinary error.
+            if deadline.expired():
+                return
+            continue
         except Exception:
             continue
+        # Paced out or flooded: every further recording would only pay get_me and
+        # get_input_entity for a certain refusal. Leave them "pending".
+        if isinstance(outcome.get("exception"), (TelegramRateLimitedError, FLOOD_WAIT_ERRORS)):
+            return
 
 
 # ---------------------------------------------------------------------------

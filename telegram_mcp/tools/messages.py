@@ -2179,8 +2179,9 @@ async def transcribe_voice(
       leaves Telegram, but empirically drops the last speech segment in
       roughly 2 of 3 recordings (proven with per-segment timestamps). Use for
       chats you don't want sent to a third party, or when Groq is unavailable.
-      Requires Telegram Premium on this account; polls briefly (up to ~20s)
-      while Telegram finishes a long recording.
+      Requires Telegram Premium on this account; waits up to ~30s for
+      Telegram to finish a long recording, then asks once more and otherwise
+      reports it as pending (call again later).
     - "openai": any OpenAI-compatible transcription endpoint
       (TELEGRAM_TRANSCRIBE_OPENAI_URL, optional API key), e.g. OpenAI or a
       self-hosted Parakeet/speaches server.
