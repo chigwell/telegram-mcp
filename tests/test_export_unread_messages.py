@@ -154,9 +154,13 @@ async def test_export_unread_pages(tmp_path, monkeypatch, unread, available, cal
 
 
 @pytest.mark.asyncio
-async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("include_media_metadata", [True, False])
+async def test_export_creates_output_file_with_messages(
+    tmp_path, monkeypatch, include_media_metadata
+):
     chat_id = -100123
     msgs = [_fake_message(1, "first"), _fake_message(2, "second")]
+    msgs[0].photo = object()
     client = FakeExportClient(
         dialogs=[_dialog(chat_id, unread_count=2)],
         messages_by_chat={chat_id: msgs},
@@ -164,7 +168,9 @@ async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
     _patch_export(monkeypatch, client, tmp_path)
 
     out = tmp_path / "out.json"
-    result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
+    result = await messages.export_unread_messages(
+        chat_ids=[chat_id], output_path=str(out), include_media_metadata=include_media_metadata
+    )
     summary = _summary(result)
 
     assert out.exists()
@@ -173,6 +179,10 @@ async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
     chat_entry = data["chats"][str(chat_id)]
     assert chat_entry["messages_exported"] == 2
     assert len(chat_entry["messages"]) == 2
+    if include_media_metadata:
+        assert chat_entry["messages"][0]["media"] == "photo"
+    else:
+        assert "media" not in chat_entry["messages"][0]
     assert summary["messages_exported"] == 2
     assert summary["chats_processed"] == 1
 

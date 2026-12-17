@@ -120,6 +120,28 @@ async def test_export_history_replaces_invalid_previous_json(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_media_metadata", [True, False])
+async def test_export_media_label(monkeypatch, tmp_path, include_media_metadata):
+    photo = _fake_message(10, "A caption")
+    photo.photo = object()
+    client = FakeChatHistoryClient(messages_by_chat={1001: [photo]})
+    _patch_export(monkeypatch, client, tmp_path)
+    out = tmp_path / "history.json"
+
+    result = await messages.export_chat_history(
+        chat_id=1001, output_path=str(out), include_media_metadata=include_media_metadata
+    )
+
+    assert _summary(result)["messages_exported"] == 1
+    record = json.loads(out.read_text(encoding="utf-8"))["chats"]["1001"]["messages"][0]
+    assert record["text"] == "A caption"
+    if include_media_metadata:
+        assert record["media"] == "photo"
+    else:
+        assert "media" not in record
+
+
+@pytest.mark.asyncio
 async def test_export_chat_history_full_pagination(monkeypatch, tmp_path):
     # 250 messages: pages 100 + 100 + 50
     msgs = [_fake_message(i) for i in range(250, 0, -1)]
