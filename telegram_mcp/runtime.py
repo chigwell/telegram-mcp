@@ -1,3 +1,4 @@
+import base64
 import argparse
 import os
 import re
@@ -100,6 +101,7 @@ from functools import lru_cache, wraps
 import telethon.errors.rpcerrorlist
 from sanitize import (
     MESSAGE_BODY_MAX_LENGTH,
+    sanitize_user_content_with_offsets,
     sanitize_user_content,
     sanitize_name,
 )
@@ -107,6 +109,7 @@ from sanitize import (  # noqa: F401 - shared helpers exported to tool modules
     sanitize_dict,
     format_tool_result,
 )
+from telegram_mcp.formatting import date_time_format, project_entities
 from telegram_mcp.client_identity import client_identity_kwargs
 
 
@@ -2619,6 +2622,748 @@ def rich_message_media(msg) -> List[Dict[str, Any]]:
 
     _walk(blocks)
     return out
+
+
+# --- structured rich messages ---------------------------------------------
+# A block-format post is a tree of PageBlock / RichText objects. The flat
+# `text` field stays for legacy callers; `rich_message` carries the tree so
+# headings, lists, tables, quotations and captions keep their boundaries.
+# Node types use the TL constructor names of the installed Telethon schema
+# (pageBlockParagraph, textBold ...), which is what Telegram sends. A node this
+# build cannot project keeps its flattened text and makes the tree explicitly
+# incomplete instead of silently disappearing.
+
+_RICH_MAX_DEPTH = 32
+
+
+def _tl_name(node) -> str:
+    """TL constructor name of a schema object (PageBlockParagraph -> pageBlockParagraph)."""
+    name = type(node).__name__
+    return name[:1].lower() + name[1:]
+
+
+def _rich_issue(issues: List[str], reason: str) -> None:
+    if reason not in issues:
+        issues.append(reason)
+
+
+def _rich_plain(node, issues: List[str]) -> str:
+    raw = rich_text_to_str(node)
+    if not raw and not isinstance(node, _RICH_TEXT_TYPES):
+        # An unknown block may hide its words in nested blocks/captions; keep
+        # whatever _page_lines can still expose.
+        raw = "\n".join(_page_lines(node))
+    if not raw:
+        return ""
+    text, _offsets, _covered, truncated = sanitize_user_content_with_offsets(raw)
+    if truncated:
+        _rich_issue(issues, "rich_text_truncated")
+    return text
+
+
+def _check_rich_fields(node, out: dict, consumed, issues: List[str]) -> None:
+    for field, value in getattr(node, "__dict__", {}).items():
+        if value is None or field in consumed:
+            continue
+        _rich_issue(issues, "unprojected_field:" + _tl_name(node) + "." + field)
+
+
+def _rich_text(node, issues: List[str], depth: int = 0):
+    if node is None:
+        return None
+    if isinstance(node, str):
+        return {"type": "textPlain", "text": _rich_plain(node, issues)}
+    if depth >= _RICH_MAX_DEPTH:
+        _rich_issue(issues, "rich_structure_too_deep")
+        return {"type": _tl_name(node), "unknown": True, "plain_text": _rich_plain(node, issues)}
+    handler = _RICH_TEXT_HANDLERS.get(type(node))
+    if handler is None:
+        _rich_issue(issues, "unknown_rich_text:" + type(node).__name__)
+        return {"type": _tl_name(node), "unknown": True, "plain_text": _rich_plain(node, issues)}
+    out, consumed = handler(node, issues, depth)
+    _check_rich_fields(node, out, consumed, issues)
+    return out
+
+
+def _rich_caption(caption, issues: List[str], depth: int):
+    if caption is None:
+        return None
+    out = {"type": "pageCaption", "text": _rich_text(caption.text, issues, depth + 1)}
+    if not isinstance(getattr(caption, "credit", None), types.TextEmpty):
+        out["credit"] = _rich_text(caption.credit, issues, depth + 1)
+    return out
+
+
+def _rich_button_type(node, issues: List[str]) -> dict:
+    """A safe JSON view of an inline-button target; never drops unknown payloads silently."""
+    out = {"type": _tl_name(node)}
+    for field in ("url", "query", "copy_text", "fwd_text"):
+        value = getattr(node, field, None)
+        if value is not None:
+            out[field] = value
+    for field in ("user_id", "button_id"):
+        value = getattr(node, field, None)
+        if value is not None:
+            out[field] = str(value)
+    data = getattr(node, "data", None)
+    if data:
+        out["data_b64"] = base64.b64encode(data).decode("ascii")
+    for flag in ("requires_password", "same_peer"):
+        if getattr(node, flag, False):
+            out[flag] = True
+    known = {
+        "url",
+        "query",
+        "copy_text",
+        "fwd_text",
+        "user_id",
+        "button_id",
+        "data",
+        "requires_password",
+        "same_peer",
+    }
+    for field, value in getattr(node, "__dict__", {}).items():
+        if value is None or field in known:
+            continue
+        _rich_issue(issues, "unprojected_button_field:" + _tl_name(node) + "." + field)
+    return out
+
+
+def _rich_button(node, issues: List[str], depth: int):
+    out = {"type": _tl_name(node)}
+    if getattr(node, "text", None) is not None:
+        out["text"] = _rich_text(node.text, issues, depth + 1)
+    button_type = getattr(node, "type", None)
+    if button_type is not None:
+        out["button"] = _rich_button_type(button_type, issues)
+    style = getattr(node, "style", None)
+    if style is not None:
+        flags = [
+            field
+            for field in ("bg_primary", "bg_danger", "bg_success", "link")
+            if getattr(style, field, False)
+        ]
+        if flags:
+            out["style"] = flags
+    return out, {"text", "type", "style"}
+
+
+# RichText nodes -----------------------------------------------------------
+
+
+def _rt_plain(node, issues, depth):
+    return {"type": "textPlain", "text": _rich_plain(node, issues)}, {"text"}
+
+
+def _rt_empty(node, issues, depth):
+    return {"type": "textEmpty"}, set()
+
+
+def _rt_concat(node, issues, depth):
+    return {
+        "type": "textConcat",
+        "items": [_rich_text(item, issues, depth + 1) for item in node.texts],
+    }, {"texts"}
+
+
+def _rt_wrapper(node, issues, depth):
+    return {
+        "type": _tl_name(node),
+        "text": _rich_text(node.text, issues, depth + 1),
+    }, {"text"}
+
+
+def _rt_url(node, issues, depth):
+    out = {"type": "textUrl", "text": _rich_text(node.text, issues, depth + 1), "url": node.url}
+    consumed = {"text", "url", "webpage_id"}
+    if getattr(node, "webpage_id", None):
+        out["webpage_id"] = str(node.webpage_id)
+    return out, consumed
+
+
+def _rt_email(node, issues, depth):
+    return {
+        "type": "textEmail",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "email": node.email,
+    }, {"text", "email"}
+
+
+def _rt_phone(node, issues, depth):
+    return {
+        "type": "textPhone",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "phone": node.phone,
+    }, {"text", "phone"}
+
+
+def _rt_anchor(node, issues, depth):
+    return {
+        "type": "textAnchor",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "name": node.name,
+    }, {"text", "name"}
+
+
+def _rt_mention_name(node, issues, depth):
+    return {
+        "type": "textMentionName",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "user_id": int(node.user_id),
+    }, {"text", "user_id"}
+
+
+def _rt_custom_emoji(node, issues, depth):
+    return {
+        "type": "textCustomEmoji",
+        "text": sanitize_user_content(node.alt, max_length=64, preserve_emoji=True),
+        "document_id": str(node.document_id),
+    }, {"alt", "document_id"}
+
+
+def _rt_date(node, issues, depth):
+    out = {"type": "textDate", "text": _rich_text(node.text, issues, depth + 1)}
+    if node.date is None:
+        _rich_issue(issues, "rich_date_time_missing_unix_time")
+    else:
+        out["unix_time"] = int(node.date.timestamp())
+        out["date"] = node.date.isoformat()
+    fmt, consistent = date_time_format(node)
+    out["date_time_format"] = fmt
+    if not consistent:
+        _rich_issue(issues, "rich_date_time_format_conflict")
+    consumed = {"text", "date"} | {
+        field
+        for field in (
+            "relative",
+            "short_time",
+            "long_time",
+            "short_date",
+            "long_date",
+            "day_of_week",
+        )
+    }
+    return out, consumed
+
+
+def _rt_diff(node, issues, depth):
+    return {
+        "type": "textDiff",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "old_text": _rich_text(node.old_text, issues, depth + 1),
+    }, {"text", "old_text"}
+
+
+def _rt_math(node, issues, depth):
+    return {"type": "textMath", "source": _rich_plain(node.source, issues)}, {"source"}
+
+
+def _rt_image(node, issues, depth):
+    return {
+        "type": "textImage",
+        "document_id": str(node.document_id),
+        "w": node.w,
+        "h": node.h,
+    }, {"document_id", "w", "h"}
+
+
+def _rt_with_entities(node, issues, depth):
+    text, offsets, covered, truncated = sanitize_user_content_with_offsets(node.text)
+    entities, entity_issues = project_entities(
+        node.entities or [], node.text, offsets, covered, truncated=truncated
+    )
+    for reason in entity_issues:
+        _rich_issue(issues, "rich_entities:" + reason)
+    out = {"type": "textWithEntities", "text": text}
+    if node.entities:
+        out["entities"] = entities
+    return out, {"text", "entities"}
+
+
+# PageBlock / caption / list / table nodes --------------------------------
+
+
+def _rb_text(node, issues, depth):
+    return {"type": _tl_name(node), "text": _rich_text(node.text, issues, depth + 1)}, {"text"}
+
+
+def _rb_preformatted(node, issues, depth):
+    return {
+        "type": "pageBlockPreformatted",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "language": node.language,
+    }, {"text", "language"}
+
+
+def _rb_math(node, issues, depth):
+    return {"type": "pageBlockMath", "source": _rich_plain(node.source, issues)}, {"source"}
+
+
+def _rb_divider(node, issues, depth):
+    return {"type": "pageBlockDivider"}, set()
+
+
+def _rb_anchor(node, issues, depth):
+    return {"type": "pageBlockAnchor", "name": node.name}, {"name"}
+
+
+def _rb_author_date(node, issues, depth):
+    out = {"type": "pageBlockAuthorDate", "author": _rich_text(node.author, issues, depth + 1)}
+    if node.published_date is not None:
+        out["unix_time"] = int(node.published_date)
+    return out, {"author", "published_date"}
+
+
+def _rb_list(node, issues, depth):
+    return {
+        "type": "pageBlockList",
+        "items": [_rich_list_item(item, issues, depth + 1) for item in node.items],
+    }, {"items"}
+
+
+def _rb_ordered_list(node, issues, depth):
+    out = {
+        "type": "pageBlockOrderedList",
+        "items": [_rich_list_item(item, issues, depth + 1) for item in node.items],
+    }
+    for flag in ("reversed",):
+        if getattr(node, flag, False):
+            out[flag] = True
+    if getattr(node, "start", None) is not None:
+        out["start"] = int(node.start)
+    if getattr(node, "type", None):
+        out["counter_type"] = node.type
+    return out, {"items", "reversed", "start", "type"}
+
+
+def _rich_list_item(node, issues: List[str], depth: int) -> dict:
+    out = {"type": _tl_name(node)}
+    if getattr(node, "text", None) is not None:
+        out["text"] = _rich_text(node.text, issues, depth + 1)
+    if getattr(node, "blocks", None) is not None:
+        out["blocks"] = [_rich_block(block, issues, depth + 1) for block in node.blocks]
+    for flag in ("checkbox", "checked"):
+        value = getattr(node, flag, None)
+        if value is not None:
+            out[flag] = bool(value)
+    if getattr(node, "num", None):
+        out["num"] = str(node.num)
+    if getattr(node, "value", None) is not None:
+        out["value"] = int(node.value)
+    if getattr(node, "type", None):
+        out["counter_type"] = node.type
+    _check_rich_fields(
+        node, out, {"text", "blocks", "checkbox", "checked", "num", "value", "type"}, issues
+    )
+    return out
+
+
+def _rb_blockquote(node, issues, depth):
+    out = {
+        "type": "pageBlockBlockquote",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "caption": _rich_text(node.caption, issues, depth + 1),
+    }
+    if getattr(node, "collapsed", None) is not None:
+        out["collapsed"] = bool(node.collapsed)
+    return out, {"text", "caption", "collapsed"}
+
+
+def _rb_blockquote_blocks(node, issues, depth):
+    return {
+        "type": "pageBlockBlockquoteBlocks",
+        "blocks": [_rich_block(block, issues, depth + 1) for block in node.blocks],
+        "caption": _rich_text(node.caption, issues, depth + 1),
+    }, {"blocks", "caption"}
+
+
+def _rb_pullquote(node, issues, depth):
+    return {
+        "type": "pageBlockPullquote",
+        "text": _rich_text(node.text, issues, depth + 1),
+        "caption": _rich_text(node.caption, issues, depth + 1),
+    }, {"text", "caption"}
+
+
+def _rb_details(node, issues, depth):
+    out = {
+        "type": "pageBlockDetails",
+        "title": _rich_text(node.title, issues, depth + 1),
+        "blocks": [_rich_block(block, issues, depth + 1) for block in node.blocks],
+    }
+    if getattr(node, "open", None) is not None:
+        out["open"] = bool(node.open)
+    return out, {"title", "blocks", "open"}
+
+
+def _rb_table(node, issues, depth):
+    out = {
+        "type": "pageBlockTable",
+        "title": _rich_text(node.title, issues, depth + 1),
+        "rows": [
+            {
+                "type": "pageTableRow",
+                "cells": [_rich_table_cell(cell, issues, depth + 2) for cell in row.cells],
+            }
+            for row in node.rows
+        ],
+    }
+    for flag in ("bordered", "striped", "compact"):
+        if getattr(node, flag, False):
+            out[flag] = True
+    return out, {"title", "rows", "bordered", "striped", "compact"}
+
+
+def _rich_table_cell(cell, issues: List[str], depth: int) -> dict:
+    out = {"type": "pageTableCell"}
+    if cell.text is not None:
+        out["text"] = _rich_text(cell.text, issues, depth + 1)
+    if getattr(cell, "header", False):
+        out["header"] = True
+    if getattr(cell, "align_center", False):
+        out["align"] = "center"
+    elif getattr(cell, "align_right", False):
+        out["align"] = "right"
+    if getattr(cell, "valign_middle", False):
+        out["valign"] = "middle"
+    elif getattr(cell, "valign_bottom", False):
+        out["valign"] = "bottom"
+    for field in ("colspan", "rowspan"):
+        if getattr(cell, field, None) is not None:
+            out[field] = int(getattr(cell, field))
+    consumed = {
+        "text",
+        "header",
+        "align_center",
+        "align_right",
+        "valign_middle",
+        "valign_bottom",
+        "colspan",
+        "rowspan",
+    }
+    _check_rich_fields(cell, out, consumed, issues)
+    return out
+
+
+def _rb_photo(node, issues, depth):
+    out = {
+        "type": "pageBlockPhoto",
+        "photo_id": str(node.photo_id),
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }
+    if getattr(node, "spoiler", False):
+        out["spoiler"] = True
+    if getattr(node, "url", None):
+        out["url"] = node.url
+    if getattr(node, "webpage_id", None):
+        out["webpage_id"] = str(node.webpage_id)
+    return out, {"photo_id", "caption", "spoiler", "url", "webpage_id"}
+
+
+def _rb_video(node, issues, depth):
+    out = {
+        "type": "pageBlockVideo",
+        "video_id": str(node.video_id),
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }
+    for flag in ("autoplay", "loop", "spoiler"):
+        if getattr(node, flag, False):
+            out[flag] = True
+    return out, {"video_id", "caption", "autoplay", "loop", "spoiler"}
+
+
+def _rb_audio(node, issues, depth):
+    return {
+        "type": "pageBlockAudio",
+        "audio_id": str(node.audio_id),
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }, {"audio_id", "caption"}
+
+
+def _rb_document(node, issues, depth):
+    return {
+        "type": "pageBlockDocument",
+        "document_id": str(node.document_id),
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }, {"document_id", "caption"}
+
+
+def _rb_cover(node, issues, depth):
+    return {"type": "pageBlockCover", "cover": _rich_block(node.cover, issues, depth + 1)}, {
+        "cover"
+    }
+
+
+def _rb_embed(node, issues, depth):
+    out = {
+        "type": "pageBlockEmbed",
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }
+    for flag in ("full_width", "allow_scrolling"):
+        if getattr(node, flag, False):
+            out[flag] = True
+    for field in ("url", "html"):
+        value = getattr(node, field, None)
+        if value:
+            out[field] = sanitize_user_content(value)
+    if getattr(node, "poster_photo_id", None):
+        out["poster_photo_id"] = str(node.poster_photo_id)
+    for field in ("w", "h"):
+        if getattr(node, field, None) is not None:
+            out[field] = int(getattr(node, field))
+    return out, {
+        "caption",
+        "full_width",
+        "allow_scrolling",
+        "url",
+        "html",
+        "poster_photo_id",
+        "w",
+        "h",
+    }
+
+
+def _rb_embed_post(node, issues, depth):
+    out = {
+        "type": "pageBlockEmbedPost",
+        "url": node.url,
+        "webpage_id": str(node.webpage_id),
+        "author_photo_id": str(node.author_photo_id),
+        "author": sanitize_name(node.author),
+        "blocks": [_rich_block(block, issues, depth + 1) for block in node.blocks],
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }
+    if node.date is not None:
+        out["unix_time"] = int(node.date.timestamp())
+    return out, {"url", "webpage_id", "author_photo_id", "author", "date", "blocks", "caption"}
+
+
+def _rb_collage(node, issues, depth):
+    return {
+        "type": "pageBlockCollage",
+        "items": [_rich_block(item, issues, depth + 1) for item in node.items],
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }, {"items", "caption"}
+
+
+def _rb_slideshow(node, issues, depth):
+    return {
+        "type": "pageBlockSlideshow",
+        "items": [_rich_block(item, issues, depth + 1) for item in node.items],
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }, {"items", "caption"}
+
+
+def _rb_channel(node, issues, depth):
+    channel = node.channel
+    out = {"type": "pageBlockChannel", "channel": {"id": utils.get_peer_id(channel)}}
+    title = getattr(channel, "title", None)
+    if title:
+        out["channel"]["title"] = sanitize_name(title)
+    username = getattr(channel, "username", None)
+    if username:
+        out["channel"]["username"] = username
+    return out, {"channel"}
+
+
+def _rb_related_articles(node, issues, depth):
+    return {
+        "type": "pageBlockRelatedArticles",
+        "title": _rich_text(node.title, issues, depth + 1),
+        "articles": [_rich_related_article(article, issues) for article in node.articles],
+    }, {"title", "articles"}
+
+
+def _rich_related_article(article, issues: List[str]) -> dict:
+    out = {"type": "pageRelatedArticle", "url": article.url, "webpage_id": str(article.webpage_id)}
+    for field in ("title", "description", "author"):
+        value = getattr(article, field, None)
+        if value:
+            out[field] = sanitize_user_content(value)
+    if getattr(article, "photo_id", None):
+        out["photo_id"] = str(article.photo_id)
+    if article.published_date is not None:
+        out["unix_time"] = int(article.published_date.timestamp())
+    consumed = {
+        "url",
+        "webpage_id",
+        "title",
+        "description",
+        "author",
+        "photo_id",
+        "published_date",
+    }
+    _check_rich_fields(article, out, consumed, issues)
+    return out
+
+
+def _rb_map(node, issues, depth):
+    geo = node.geo
+    geo_out = {"type": _tl_name(geo)}
+    for field in ("lat", "long"):
+        value = getattr(geo, field, None)
+        if value is not None:
+            geo_out[field] = float(value)
+    if getattr(geo, "accuracy_radius", None) is not None:
+        geo_out["accuracy_radius"] = int(geo.accuracy_radius)
+    return {
+        "type": "pageBlockMap",
+        "geo": geo_out,
+        "zoom": node.zoom,
+        "w": node.w,
+        "h": node.h,
+        "caption": _rich_caption(node.caption, issues, depth + 1),
+    }, {"geo", "zoom", "w", "h", "caption"}
+
+
+def _rb_button_row(node, issues, depth):
+    out = {
+        "type": "pageBlockButtonRow",
+        "buttons": [_rich_button(button, issues, depth + 1)[0] for button in node.buttons],
+    }
+    if getattr(node, "align_center", False):
+        out["align"] = "center"
+    elif getattr(node, "align_right", False):
+        out["align"] = "right"
+    elif getattr(node, "align_left", False):
+        out["align"] = "left"
+    return out, {"buttons", "align_left", "align_center", "align_right"}
+
+
+def _rb_unsupported(node, issues, depth):
+    _rich_issue(issues, "unsupported_block")
+    return {"type": "pageBlockUnsupported", "unknown": True}, set()
+
+
+def _rich_block(node, issues: List[str], depth: int = 0) -> dict:
+    if depth >= _RICH_MAX_DEPTH:
+        _rich_issue(issues, "rich_structure_too_deep")
+        return {"type": _tl_name(node), "unknown": True, "plain_text": _rich_plain(node, issues)}
+    handler = _RICH_BLOCK_HANDLERS.get(type(node))
+    if handler is None:
+        _rich_issue(issues, "unknown_block:" + type(node).__name__)
+        out = {"type": _tl_name(node), "unknown": True}
+        plain = _rich_plain(node, issues)
+        if plain:
+            out["plain_text"] = plain
+        return out
+    out, consumed = handler(node, issues, depth)
+    _check_rich_fields(node, out, consumed, issues)
+    return out
+
+
+_RICH_TEXT_HANDLERS = {
+    types.TextPlain: _rt_plain,
+    types.TextEmpty: _rt_empty,
+    types.TextConcat: _rt_concat,
+}
+_RICH_TEXT_HANDLERS.update(
+    {
+        cls: _rt_wrapper
+        for cls in (
+            types.TextBold,
+            types.TextItalic,
+            types.TextUnderline,
+            types.TextStrike,
+            types.TextSpoiler,
+            types.TextMarked,
+            types.TextSubscript,
+            types.TextSuperscript,
+            types.TextFixed,
+            types.TextAutoEmail,
+            types.TextAutoPhone,
+            types.TextAutoUrl,
+            types.TextBankCard,
+            types.TextBotCommand,
+            types.TextCashtag,
+            types.TextHashtag,
+            types.TextMention,
+        )
+    }
+)
+_RICH_TEXT_HANDLERS.update(
+    {
+        types.TextUrl: _rt_url,
+        types.TextEmail: _rt_email,
+        types.TextPhone: _rt_phone,
+        types.TextAnchor: _rt_anchor,
+        types.TextMentionName: _rt_mention_name,
+        types.TextCustomEmoji: _rt_custom_emoji,
+        types.TextDate: _rt_date,
+        types.TextDiff: _rt_diff,
+        types.TextMath: _rt_math,
+        types.TextImage: _rt_image,
+        types.TextWithEntities: _rt_with_entities,
+        types.TextButton: _rich_button,
+    }
+)
+
+_RICH_BLOCK_HANDLERS = {
+    types.PageBlockParagraph: _rb_text,
+    types.PageBlockTitle: _rb_text,
+    types.PageBlockSubtitle: _rb_text,
+    types.PageBlockSubheader: _rb_text,
+    types.PageBlockHeader: _rb_text,
+    types.PageBlockFooter: _rb_text,
+    types.PageBlockKicker: _rb_text,
+    types.PageBlockThinking: _rb_text,
+    types.PageBlockHeading1: _rb_text,
+    types.PageBlockHeading2: _rb_text,
+    types.PageBlockHeading3: _rb_text,
+    types.PageBlockHeading4: _rb_text,
+    types.PageBlockHeading5: _rb_text,
+    types.PageBlockHeading6: _rb_text,
+    types.PageBlockPreformatted: _rb_preformatted,
+    types.PageBlockMath: _rb_math,
+    types.PageBlockDivider: _rb_divider,
+    types.PageBlockAnchor: _rb_anchor,
+    types.PageBlockAuthorDate: _rb_author_date,
+    types.PageBlockList: _rb_list,
+    types.PageBlockOrderedList: _rb_ordered_list,
+    types.PageBlockBlockquote: _rb_blockquote,
+    types.PageBlockBlockquoteBlocks: _rb_blockquote_blocks,
+    types.PageBlockPullquote: _rb_pullquote,
+    types.PageBlockDetails: _rb_details,
+    types.PageBlockTable: _rb_table,
+    types.PageBlockPhoto: _rb_photo,
+    types.PageBlockVideo: _rb_video,
+    types.PageBlockAudio: _rb_audio,
+    types.PageBlockDocument: _rb_document,
+    types.PageBlockCover: _rb_cover,
+    types.PageBlockEmbed: _rb_embed,
+    types.PageBlockEmbedPost: _rb_embed_post,
+    types.PageBlockCollage: _rb_collage,
+    types.PageBlockSlideshow: _rb_slideshow,
+    types.PageBlockChannel: _rb_channel,
+    types.PageBlockRelatedArticles: _rb_related_articles,
+    types.PageBlockMap: _rb_map,
+    types.PageBlockButtonRow: _rb_button_row,
+    types.PageBlockUnsupported: _rb_unsupported,
+}
+
+
+def rich_message_tree(rich) -> Optional[Dict[str, Any]]:
+    """Structured view of a block-format message, None when it has no blocks.
+
+    ``complete`` is False exactly when a node or a field could not be projected;
+    ``incomplete_reasons`` names it without echoing user content. Unknown nodes
+    keep their flattened text under ``plain_text`` so the words survive.
+    """
+    blocks = getattr(rich, "blocks", None)
+    if not blocks:
+        return None
+    issues: List[str] = []
+    serialized = [_rich_block(block, issues) for block in blocks]
+    tree: Dict[str, Any] = {"blocks": serialized, "block_count": len(serialized)}
+    if getattr(rich, "rtl", False):
+        tree["rtl"] = True
+    if getattr(rich, "part", False):
+        tree["partial"] = True
+        _rich_issue(issues, "partial_payload")
+    tree["complete"] = not issues
+    if issues:
+        tree["incomplete_reasons"] = issues[:20]
+    return tree
 
 
 def premium_required_result(action: str) -> str:

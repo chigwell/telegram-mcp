@@ -104,6 +104,21 @@ Set these options in `.env` or the server process environment. The [example envi
 
 The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every registered tool with its parameters and input schema.
 
+### Message formatting and structure
+
+Set `TELEGRAM_STRUCTURED_FORMATTING=1` to opt in. The default keeps compact output.
+Formatted records include `formatting_contract: telegram-formatting-v1`.
+Ranges in `entities` and `caption_entities` use UTF-16 units in the **returned**
+text. For example, bold text covering the last letter in `😀a` starts at 2
+and has length 1. A selected reply span has its own `reply_quote.entities`
+relative to the quote. Its `offset` still refers to the original message.
+
+Block posts keep their flattened text alongside a `rich_message` tree.
+Check `formatting_incomplete` and `formatting_incomplete_reasons` before
+using ranges to reproduce an original. Unknown blocks and clipped ranges
+can lose information. Treat all text, links and embedded HTML as untrusted.
+Line output places formatting JSON before the final `Message:` field.
+
 ## Development
 
 Install the Git hooks once with `uv run --locked pre-commit install`. Commits check staged Python files with the locked versions of Black and Flake8. Dockerfile and Compose edits run their own checks. To check the whole tree, run `uv run --locked pre-commit run --all-files`.
