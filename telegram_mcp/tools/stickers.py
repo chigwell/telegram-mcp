@@ -94,6 +94,8 @@ async def _installed_sets_by_id(cl, account: Optional[str]) -> Dict[str, Any]:
     if cached and now - cached[0] < INSTALLED_SETS_CACHE_TTL_SECONDS:
         return cached[1]
 
+    # Numeric lookups make this request in addition to GetStickerSetRequest.
+    _admit_download(account)
     result = await cl(functions.messages.GetAllStickersRequest(hash=0))
     by_id: Dict[str, Any] = {}
     for sticker_set in getattr(result, "sets", []) or []:

@@ -256,3 +256,32 @@ def test_dense_sheet_options_shrink_cells_and_widen_rows():
     )
     with PillowImage.open(io.BytesIO(sheet_bytes)) as sheet:
         assert sheet.size == (8 * 64, 64 + 16)
+
+
+@pytest.mark.asyncio
+async def test_numeric_pack_lookup_reserves_budget_for_installed_sets(monkeypatch):
+    calls = []
+
+    async def respond(request):
+        if isinstance(request, functions.messages.GetAllStickersRequest):
+            return types.messages.AllStickers(hash=0, sets=[_sticker_set()])
+        if isinstance(request, functions.messages.GetStickerSetRequest):
+            return _sticker_message()
+        raise AssertionError(f"unexpected request {request!r}")
+
+    monkeypatch.setattr(
+        stickers,
+        "try_floodgate_budget_admission",
+        lambda account, category: calls.append((account, category)),
+    )
+    await load_pack(AsyncMock(side_effect=respond), str(PACK_ID), account="main")
+    assert calls == [("main", "default")]
+
+
+@pytest.mark.asyncio
+async def test_numeric_pack_lookup_stops_when_budget_is_exhausted(monkeypatch):
+    client = AsyncMock()
+    monkeypatch.setattr(stickers, "try_floodgate_budget_admission", lambda *_args: 42)
+    with pytest.raises(stickers.TelegramRateLimitedError):
+        await load_pack(client, str(PACK_ID), account="main")
+    client.assert_not_awaited()

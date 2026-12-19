@@ -375,11 +375,14 @@ def _group_event(
 
 @pytest.mark.asyncio
 async def test_group_message_is_queued_apart_from_private(monkeypatch):
+    client = object()
+    monkeypatch.setattr(events, "clients", {"main": client})
+    monkeypatch.setattr(events, "get_client", lambda account=None: client)
     monkeypatch.setattr(events, "_wait_target", _target(-100))
     await events._on_new_incoming(_group_event(42, 1, "private", is_private=True))
-    await events._on_new_incoming(_group_event(-100, 9, "в чате", media="photo"))
+    await events._on_new_incoming(_group_event(-100, 9, "в чате", media="photo"), "main")
 
-    assert -100 in events._pending_group_msgs
+    assert ("main", -100) in events._pending_group_msgs
     assert 42 not in events._pending_group_msgs
     assert 42 in events._pending_msgs
 
@@ -391,14 +394,17 @@ async def test_group_message_is_queued_apart_from_private(monkeypatch):
     assert hit["text"] == "в чате"
     assert hit["media"] == "photo"
     assert hit["sender_id"] == 111
-    assert -100 not in events._pending_group_msgs
+    assert ("main", -100) not in events._pending_group_msgs
 
 
 @pytest.mark.asyncio
 async def test_group_wait_skips_seen_self_and_bots(monkeypatch):
+    client = object()
+    monkeypatch.setattr(events, "clients", {"main": client})
+    monkeypatch.setattr(events, "get_client", lambda account=None: client)
     monkeypatch.setattr(events, "_wait_target", _target(-100))
     me = SimpleNamespace
-    await events._on_new_incoming(_group_event(-100, 5, "старое"))
+    await events._on_new_incoming(_group_event(-100, 5, "старое"), "main")
     await events._on_new_incoming(
         _group_event(-100, 6, "я", sender=me(bot=False, is_self=True, id=1, username="me"))
     )
@@ -415,11 +421,14 @@ async def test_group_wait_skips_seen_self_and_bots(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_group_wait_negative_timeout_does_not_expire(monkeypatch):
+    client = object()
+    monkeypatch.setattr(events, "clients", {"main": client})
+    monkeypatch.setattr(events, "get_client", lambda account=None: client)
     monkeypatch.setattr(events, "_wait_target", _target(-100))
 
     async def speak_later():
         await asyncio.sleep(0.2)
-        await events._on_new_incoming(_group_event(-100, 3, "позже"))
+        await events._on_new_incoming(_group_event(-100, 3, "позже"), "main")
 
     task = asyncio.create_task(speak_later())
     hit = json.loads(
@@ -429,3 +438,25 @@ async def test_group_wait_negative_timeout_does_not_expire(monkeypatch):
     assert hit["event"] is True
     assert hit["message_id"] == 3
     assert hit["text"] == "позже"
+
+
+@pytest.mark.asyncio
+async def test_group_queues_are_isolated_and_shared_only_on_request(monkeypatch):
+    first, second = object(), object()
+    monkeypatch.setattr(events, "clients", {"first": first, "second": second})
+    monkeypatch.setattr(
+        events, "get_client", lambda account=None: {"first": first, "second": second}[account]
+    )
+    monkeypatch.setattr(events, "_wait_target", _target(-100))
+    await events._on_new_incoming(_group_event(-100, 1, "first"), "first")
+    await events._on_new_incoming(_group_event(-100, 2, "second"), "second")
+
+    one = json.loads(await events.wait_for_chat_message(-100, account="first"))
+    assert one["text"] == "first"
+    empty = json.loads(await events.wait_for_chat_message(-100, account="first", timeout=0))
+    assert empty["event"] is False
+    shared = json.loads(await events.wait_for_chat_message(-100, account="first", shared_queue=True))
+    assert shared["text"] == "second"
+    assert shared["account"] == "second"
+    empty = json.loads(await events.wait_for_chat_message(-100, account="second", timeout=0))
+    assert empty["event"] is False
