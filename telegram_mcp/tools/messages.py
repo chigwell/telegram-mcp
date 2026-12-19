@@ -3824,6 +3824,81 @@ async def mark_messages_read(
 
 
 @mcp.tool(
+    annotations=ToolAnnotations(title="Get Read Status", openWorldHint=True, readOnlyHint=True)
+)
+@with_account(readonly=True)
+@validate_id("chat_id")
+@flood_category("history")
+async def get_read_status(
+    chat_id: Union[int, str], message_id: int, account: Optional[str] = None
+) -> str:
+    """
+    Check whether a message has been read, using the chat's read markers.
+
+    For your outgoing messages, "read" is true once the other side has read up
+    to this message. In private chats the result also has "read_at" when
+    Telegram reports it; it is null, with a reason, when the other user hides
+    it or the message is too old. In groups, "read" means at least one member
+    read it; use get_message_read_by for who and when. For incoming messages,
+    "read" says whether you have read it. Broadcast channels and forum chats
+    are not supported: channels have no read markers and forums track them per
+    topic. Telegram has no separate delivery receipt: a message that exists in
+    the chat has reached Telegram's servers.
+
+    Args:
+        chat_id: The ID or username of the chat.
+        message_id: The message ID to check.
+    """
+    try:
+        cl = get_client(account)
+        await ensure_connected(cl)
+        entity = await resolve_entity(chat_id, cl)
+        if isinstance(entity, types.Channel) and not getattr(entity, "megagroup", False):
+            return (
+                f"Read status is not tracked in broadcast channel {chat_id}; "
+                "use the message's views count instead."
+            )
+        if getattr(entity, "forum", False) or getattr(entity, "monoforum", False):
+            return f"Read status in forum chat {chat_id} is per topic and not supported."
+
+        message = await cl.get_messages(entity, ids=message_id)
+        if message is None:
+            return f"Message {message_id} not found in chat {chat_id}."
+
+        marked_id = get_marked_id(entity)
+        peer = await cl.get_input_entity(entity)
+        dialog = await _get_read_dialog(cl, peer, marked_id)
+        outgoing = bool(getattr(message, "out", False))
+        read_max_id = dialog.read_outbox_max_id if outgoing else dialog.read_inbox_max_id
+        private = isinstance(entity, types.User)
+        result = {
+            "chat_id": marked_id,
+            "message_id": message_id,
+            "chat_type": "private" if private else "group",
+            "direction": "outgoing" if outgoing else "incoming",
+            "read": message_id <= read_max_id,
+            "read_max_id": read_max_id,
+        }
+        if outgoing and result["read"] and private:
+            try:
+                read_date = await cl(
+                    functions.messages.GetOutboxReadDateRequest(peer=peer, msg_id=message_id)
+                )
+                result["read_at"] = read_date.date.isoformat()
+            except telethon.errors.RPCError as error:
+                result["read_at"] = None
+                result["read_at_unavailable"] = getattr(error, "message", None) or str(error)
+        if outgoing and not private:
+            result["note"] = (
+                "In groups, read means at least one member read it; "
+                "use get_message_read_by for who and when."
+            )
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as e:
+        return log_and_format_error("get_read_status", e, chat_id=chat_id, message_id=message_id)
+
+
+@mcp.tool(
     annotations=ToolAnnotations(title="Reply To Message", openWorldHint=True, destructiveHint=True)
 )
 @with_account(readonly=False)
