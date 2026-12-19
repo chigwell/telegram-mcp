@@ -628,6 +628,10 @@ async def send_sticker(
 
 
 __all__ = [
+    "extract_pack_short_name",
+    "get_custom_emoji_pack",
+    "get_custom_emoji_packs",
+    "preview_custom_emoji",
     "get_sticker_sets",
     "get_sticker_pack",
     "preview_sticker",
