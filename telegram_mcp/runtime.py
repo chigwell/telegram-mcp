@@ -1,4 +1,5 @@
 import argparse
+import weakref
 import os
 import re
 import sys
@@ -3086,6 +3087,51 @@ async def _call_resolver_for_identifier(
     return await get(identifier)
 
 
+_DIALOG_WARM_RETRY_SECONDS = 600
+_RECENT_DIALOG_WARM_SECONDS = 60
+_dialog_warm_attempts = weakref.WeakKeyDictionary()
+_recent_dialog_warm = weakref.WeakKeyDictionary()
+
+
+def record_dialog_warm(client):
+    """Record a completed full scan so an immediate cache miss does not rescan."""
+    _recent_dialog_warm[client] = time.monotonic() + _RECENT_DIALOG_WARM_SECONDS
+
+
+async def _warm_dialogs_for_resolution(client, identifier):
+    """Coalesce and pace full dialog scans for an unresolved numeric peer."""
+    if type(identifier) is not int:
+        await client.get_dialogs()
+        return
+    attempts = _dialog_warm_attempts.setdefault(client, {})
+    current = time.monotonic()
+    if len(attempts) >= 512 and identifier not in attempts:
+        oldest = next((key for key, (_, task) in attempts.items() if task is None), None)
+        if oldest is not None:
+            attempts.pop(oldest)
+    attempt = attempts.get(identifier)
+    if attempt and (attempt[1] is not None or attempt[0] > current):
+        if attempt[1] is not None:
+            await asyncio.shield(attempt[1])
+        return
+    if _recent_dialog_warm.get(client, 0) > current:
+        return
+
+    async def scan():
+        try:
+            await client.get_dialogs()
+            record_dialog_warm(client)
+        except Exception:
+            # Best effort, as for non-numeric lookups. Retry the resolver either way.
+            return
+        finally:
+            attempts[identifier] = (time.monotonic() + _DIALOG_WARM_RETRY_SECONDS, None)
+
+    task = asyncio.create_task(scan())
+    attempts[identifier] = (current + _DIALOG_WARM_RETRY_SECONDS, task)
+    await asyncio.shield(task)
+
+
 async def _resolve_with_cache_warmup(
     getter: str, get: Any, client: Any, identifier: Union[int, str]
 ) -> Any:
@@ -3099,7 +3145,7 @@ async def _resolve_with_cache_warmup(
         return await _call_resolver_for_identifier(getter, get, client, identifier)
     except ValueError:
         try:
-            await client.get_dialogs()
+            await _warm_dialogs_for_resolution(client, identifier)
         except (BotMethodInvalidError, Exception):
             pass
         return await _call_resolver_for_identifier(getter, get, client, identifier)
