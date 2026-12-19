@@ -21,12 +21,13 @@ import httpx
 import anyio
 
 from telegram_mcp.event_source import (
-    EVENT_NAME,
     EventError,
     capture_replay_window,
+    check_event_name,
     earliest_replay_position,
+    event_log,
     event_allowed,
-    message_event,
+    log_event,
     normalize_arguments,
     utc_timestamp,
     cursor,
@@ -37,7 +38,7 @@ from telegram_mcp.event_source import (
     require_scope,
 )
 
-from telegram_mcp.event_source import event_definition  # noqa: F401 - public re-export
+from telegram_mcp.event_source import EVENT_NAME, event_definition  # noqa: F401 - public re-export
 
 logger = logging.getLogger(__name__)
 DEFAULT_TTL_MS = 3_600_000
@@ -235,7 +236,8 @@ class MessageSubscriptions:
                     continue
                 from telegram_mcp.tools import events
 
-                after = earliest_replay_position(events._event_log, events._event_seq)
+                records = event_log(row["arguments"])
+                after = earliest_replay_position(records, events._event_seq)
                 self._start_worker(sub_id, after, gap=True)
             self.store.save()
         except Exception:
@@ -269,12 +271,9 @@ class MessageSubscriptions:
         allowed_params = {"name", "arguments", "delivery", "cursor", "ttlMs", "maxAgeMs"}
         if not isinstance(params, dict) or set(params) - allowed_params:
             raise EventError("Invalid subscription parameters.")
-        if not isinstance(params.get("name"), str):
-            raise EventError("Select an event name.")
-        if params["name"] != EVENT_NAME:
-            raise EventError("Unknown event name.", -32023, data={"kind": "event"})
+        name = check_event_name(params.get("name"))
         arguments = params.get("arguments", {})
-        await normalize_arguments(arguments, resolve=False)
+        await normalize_arguments(arguments, resolve=False, name=name)
         delivery = params.get("delivery")
         allowed = {"mode", "url", "secret"} if subscribe else {"mode", "url"}
         if not isinstance(delivery, dict) or set(delivery) - allowed:
@@ -288,12 +287,13 @@ class MessageSubscriptions:
             )
         callback_url(delivery.get("url"))
         identity = json.dumps(
-            [principal, delivery["url"], EVENT_NAME, arguments],
+            [principal, delivery["url"], name, arguments],
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
         )
-        return "sub_" + hashlib.sha256(identity.encode()).hexdigest(), arguments, delivery
+        sub_id = "sub_" + hashlib.sha256(identity.encode()).hexdigest()
+        return sub_id, name, arguments, delivery
 
     def safe_cursor(self, sub_id):
         reader = self.readers.get(sub_id)
@@ -304,10 +304,10 @@ class MessageSubscriptions:
         return cursor(min(reader["pending"]) - 1 if reader["pending"] else reader["after"])
 
     async def subscribe(self, params, principal):
-        sub_id, arguments, delivery = await self.identity(params, True, principal)
+        sub_id, name, arguments, delivery = await self.identity(params, True, principal)
         secret_key(delivery.get("secret"))
         resume_cursor = params.get("cursor")
-        after, gap = position(resume_cursor)
+        position(resume_cursor)  # Reject a malformed cursor before any state changes.
         max_age = replay_options(params)
         replay_window = capture_replay_window(resume_cursor, max_age)
         ttl = params.get("ttlMs", DEFAULT_TTL_MS)
@@ -320,8 +320,13 @@ class MessageSubscriptions:
             old = self.store.rows.get(sub_id)
             expired = old is not None and old["expires"] <= time.time()
             active = old if not expired else None
-            bound = dict(active["arguments"]) if active else await normalize_arguments(arguments)
+            bound = (
+                dict(active["arguments"])
+                if active
+                else await normalize_arguments(arguments, name=name)
+            )
             require_scope(bound)
+            after, gap = position(resume_cursor, bound)
             after, clipped = replay_start(bound, after, **replay_window)
             gap = gap or clipped
             if (
@@ -449,7 +454,7 @@ class MessageSubscriptions:
             raise EventError("Callback verification failed.", -32027, "challenge_failed") from None
 
     async def unsubscribe(self, params, principal):
-        sub_id, _, _ = await self.identity(params, False, principal)
+        sub_id, _, _, _ = await self.identity(params, False, principal)
         async with self.lock:
             old = self.store.rows.pop(sub_id, None)
             if old is None:
@@ -562,7 +567,7 @@ class MessageSubscriptions:
 
     async def _deliver(self, sub_id, record):
         reader = self.readers.get(sub_id)
-        event = message_event(record, self.safe_cursor(sub_id))
+        event = log_event(record, self.safe_cursor(sub_id))
         delivery_id = "msg_" + secrets.token_hex(16)
         body = json.dumps(event, separators=(",", ":"), ensure_ascii=False).encode()
         try:

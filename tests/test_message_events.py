@@ -255,7 +255,7 @@ async def test_group_messages_stay_out_of_the_private_debounce_tools():
     assert events._pending_msgs == {}
 
 
-def test_both_handlers_registered_per_client(monkeypatch):
+def test_message_and_read_handlers_registered_per_client(monkeypatch):
     added = []
 
     class FakeClient:
@@ -265,10 +265,13 @@ def test_both_handlers_registered_per_client(monkeypatch):
     monkeypatch.setattr(events, "clients", {"default": FakeClient()})
     events.register_incoming_handlers()
 
-    assert len(added) == 2
+    assert len(added) == 4
     assert added[0][0] is events._on_new_incoming
     assert added[0][1].incoming is True
     assert added[1][1].incoming is None  # outgoing messages from other devices too
+    # Read markers: others reading the owner's messages, and the owner's own reads.
+    assert [type(e).__name__ for _, e in added[2:]] == ["MessageRead", "MessageRead"]
+    assert [e.inbox for _, e in added[2:]] == [False, True]
 
 
 # --- wait_for_events -------------------------------------------------------

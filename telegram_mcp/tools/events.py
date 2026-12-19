@@ -373,6 +373,9 @@ def _event_log_size() -> int:
 
 _EVENT_LOG_SIZE = _event_log_size()
 _event_log: deque = deque(maxlen=_EVENT_LOG_SIZE or 1)
+# Read markers get a ring of their own, of the same size and sharing the sequence:
+# a burst of reads must not evict message events that subscribers have not seen.
+_read_log: deque = deque(maxlen=_EVENT_LOG_SIZE or 1)
 _event_seq: int = 0
 _event_boot: str = secrets.token_hex(8)
 _event_signal: Optional[asyncio.Event] = None
@@ -393,7 +396,7 @@ def _append_event(record: Dict[str, Any]) -> Dict[str, Any]:
     record = dict(record, seq=_event_seq)
     if not record.get("date"):
         record["date"] = datetime.now(timezone.utc).isoformat()
-    _event_log.append(record)
+    (_read_log if record.get("type") == "read" else _event_log).append(record)
     signal, _event_signal = _event_signal, None
     if signal is not None:
         signal.set()
@@ -519,6 +522,62 @@ async def _on_message_event(event, account: Optional[str] = None) -> None:
         )
     except Exception:
         logging.getLogger("telegram_mcp").error("Error in message event handler")
+
+
+async def _read_chat_kind(event) -> Tuple[Optional[str], Any]:
+    """Chat kind and cached entity of a read update; channels need the entity."""
+    chat = getattr(event, "chat", None)
+    chat_id = event.chat_id
+    if chat_id is not None and chat_id > 0:
+        return "private", chat
+    if chat is None and not str(chat_id).startswith("-100"):
+        return "group", None
+    if chat is None:
+        try:
+            chat = await event.get_chat()
+        except Exception:
+            return None, None
+    if getattr(chat, "forum", False) or getattr(chat, "monoforum", False):
+        return None, chat
+    return _chat_kind(chat), chat
+
+
+async def _on_read_event(event, account: Optional[str] = None) -> None:
+    """Record one event per moved read marker of a private chat or group.
+
+    Forums are skipped: their read markers are per topic. Read contents updates
+    (a voice note played) carry no marker and are skipped as well.
+    """
+    try:
+        if _EVENT_LOG_SIZE == 0 or getattr(event, "contents", False) or not event.max_id:
+            return
+        if event.chat_id is None:
+            return
+        kind, chat = await _read_chat_kind(event)
+        if kind is None:
+            return
+        chat_id = event.chat_id
+        if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+            if chat is None:
+                try:
+                    chat = await event.get_chat()
+                except Exception:
+                    pass
+            if is_chat_blocked(chat_id, chat) or not is_chat_allowed(chat_id, chat):
+                return
+        _append_event(
+            {
+                "type": "read",
+                "account": account,
+                "chat_id": chat_id,
+                "chat_type": kind,
+                "max_id": event.max_id,
+                "outgoing": bool(event.outbox),
+                "_chat": chat,
+            }
+        )
+    except Exception:
+        logging.getLogger("telegram_mcp").error("Error in read event handler")
 
 
 def _public_event(rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -881,6 +940,13 @@ def _message_event_handler(label: Optional[str]):
     return handler
 
 
+def _read_event_handler(label: Optional[str]):
+    async def handler(event) -> None:
+        await _on_read_event(event, label)
+
+    return handler
+
+
 def register_incoming_handlers() -> None:
     """Attach the incoming-message handlers to every configured client.
 
@@ -895,6 +961,8 @@ def register_incoming_handlers() -> None:
         try:
             cl.add_event_handler(_on_new_incoming, _events.NewMessage(incoming=True))
             cl.add_event_handler(_message_event_handler(label), _events.NewMessage())
+            for inbox in (False, True):
+                cl.add_event_handler(_read_event_handler(label), _events.MessageRead(inbox=inbox))
         except Exception:
             logging.getLogger("telegram_mcp").error("Failed to register incoming handler")
 
