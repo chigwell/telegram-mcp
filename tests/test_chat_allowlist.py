@@ -548,10 +548,11 @@ async def test_send_message_blocks_unallowed_chat(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_messages_blocks_unallowed_chat(monkeypatch):
+@pytest.mark.parametrize("cursor_args", [{}, {"after_id": 0}])
+async def test_get_messages_blocks_unallowed_chat(monkeypatch, cursor_args):
     monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-100123456789")
 
-    res = await messages.get_messages(chat_id=-100999999999, account=None)
+    res = await messages.get_messages(chat_id=-100999999999, account=None, **cursor_args)
     assert "restricted by privacy policy" in res
     assert "-100999999999" in res
 

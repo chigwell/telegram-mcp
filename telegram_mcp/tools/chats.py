@@ -22,6 +22,80 @@ from telegram_mcp.tools.messages import (
 LAST_MESSAGE_TOPIC_WINDOW = 20
 
 
+_DIALOG_SNAPSHOT_TTL_SECONDS = 15 * 60
+_DIALOG_SNAPSHOT_LIMIT = 8
+_dialog_snapshots: Dict[str, dict] = {}
+
+
+def _prune_dialog_snapshots(now: float) -> None:
+    expired = [
+        snapshot_id
+        for snapshot_id, snapshot in _dialog_snapshots.items()
+        if now - snapshot["stored_at"] > _DIALOG_SNAPSHOT_TTL_SECONDS
+    ]
+    for snapshot_id in expired:
+        _dialog_snapshots.pop(snapshot_id, None)
+
+    while len(_dialog_snapshots) > _DIALOG_SNAPSHOT_LIMIT:
+        oldest = min(_dialog_snapshots, key=lambda key: _dialog_snapshots[key]["stored_at"])
+        _dialog_snapshots.pop(oldest, None)
+
+
+def _snapshot_dialog(dialog) -> dict:
+    entity = dialog.entity
+    title = getattr(entity, "title", None)
+    if not title:
+        title = (
+            " ".join(
+                part
+                for part in (
+                    getattr(entity, "first_name", None),
+                    getattr(entity, "last_name", None),
+                )
+                if part
+            )
+            or "Unknown"
+        )
+
+    message = getattr(dialog, "message", None)
+    chat_id = get_marked_id(entity)
+    if not in_allowed_topics(message, get_allowed_topics(chat_id, entity)):
+        message = None
+    last_message_id = getattr(message, "id", None)
+    last_message_date = getattr(message, "date", None)
+    normalized_type = get_entity_filter_type(entity) or get_entity_type(entity).lower()
+    inner_dialog = getattr(dialog, "dialog", None)
+
+    return {
+        "id": chat_id,
+        "title": sanitize_name(title),
+        "type": normalized_type,
+        "bot": bool(getattr(entity, "bot", False)),
+        "pinned": bool(getattr(dialog, "pinned", False) or getattr(inner_dialog, "pinned", False)),
+        "archived": bool(
+            getattr(dialog, "archived", False)
+            or getattr(dialog, "folder_id", None) == 1
+            or getattr(inner_dialog, "folder_id", None) == 1
+        ),
+        "last_message_id": last_message_id,
+        "last_message_date": (
+            last_message_date.isoformat() if last_message_date is not None else None
+        ),
+    }
+
+
+def _snapshot_policy():
+    return (get_effective_allowed_chat_ids(), get_blocked_chat_ids(), _effective_allowed_topics())
+
+
+def _snapshot_account_key(account: Optional[str]) -> str:
+    if account is not None:
+        return canonical_account_label(account)
+    if len(clients) == 1:
+        return next(iter(clients)).lower()
+    return "default"
+
+
 class GetForumTopicsRequest(TLRequest):
     """Raw request for channels.getForumTopics missing in Telethon 1.42-1.43."""
 
@@ -309,6 +383,126 @@ async def get_chats(  # noqa: C901
         return format_tool_result(records)
     except Exception as e:
         return log_and_format_error("get_chats", e)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Get Dialogs Snapshot", openWorldHint=True, readOnlyHint=True
+    )
+)
+@with_account(readonly=True, returns_chat_data=True)
+async def get_dialogs_snapshot(
+    snapshot_id: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 200,
+    account: Optional[str] = None,
+) -> str:
+    """Return a stable, paginated snapshot of every Telegram dialog.
+
+    The first call (without ``snapshot_id``) performs one complete Telegram
+    ``get_dialogs`` request. Subsequent pages are served from the frozen
+    in-process snapshot so new messages cannot move page boundaries.
+
+    Args:
+        snapshot_id: ID returned by the first page. Omit to collect a new snapshot.
+        page: One-based page number within the frozen snapshot.
+        page_size: Number of dialogs to return (1-1000).
+    """
+    try:
+        if not isinstance(page, int) or page < 1:
+            return json.dumps({"error": "page must be a positive integer"}, ensure_ascii=False)
+        if not isinstance(page_size, int) or not 1 <= page_size <= 1000:
+            return json.dumps(
+                {"error": "page_size must be between 1 and 1000"}, ensure_ascii=False
+            )
+
+        now = time.monotonic()
+        _prune_dialog_snapshots(now)
+
+        if snapshot_id is None:
+            account_key = _snapshot_account_key(account)
+            collected_at = datetime.now(timezone.utc).isoformat()
+            cl = get_client(account)
+            await ensure_connected(cl)
+            dialogs = await cl.get_dialogs(limit=None)
+            dialogs = [
+                dialog
+                for dialog in dialogs
+                if is_chat_allowed(get_marked_id(dialog.entity), dialog.entity)
+            ]
+            completed_at = datetime.now(timezone.utc).isoformat()
+            snapshot_id = secrets.token_hex(16)
+            snapshot = {
+                "snapshot_id": snapshot_id,
+                "account_key": account_key,
+                "collected_at": collected_at,
+                "completed_at": completed_at,
+                "complete": True,
+                "dialogs": [_snapshot_dialog(dialog) for dialog in dialogs],
+                "stored_at": now,
+                "policy": _snapshot_policy(),
+            }
+            _dialog_snapshots[snapshot_id] = snapshot
+            _prune_dialog_snapshots(now)
+        else:
+            if not isinstance(snapshot_id, str) or not re.fullmatch(r"[0-9a-f]{32}", snapshot_id):
+                return json.dumps({"error": "invalid snapshot_id"}, ensure_ascii=False)
+            snapshot = _dialog_snapshots.get(snapshot_id)
+            if snapshot is None:
+                return json.dumps(
+                    {
+                        "error": "snapshot_not_found",
+                        "snapshot_id": snapshot_id,
+                        "detail": "Collect a new snapshot without snapshot_id.",
+                    },
+                    ensure_ascii=False,
+                )
+            account_key = _snapshot_account_key(account)
+            if snapshot["account_key"] != account_key:
+                return json.dumps(
+                    {
+                        "error": "snapshot_account_mismatch",
+                        "snapshot_id": snapshot_id,
+                        "account_key": account_key,
+                    },
+                    ensure_ascii=False,
+                )
+
+        if snapshot["policy"] != _snapshot_policy():
+            return json.dumps({"error": "snapshot_access_changed"}, ensure_ascii=False)
+        start = (page - 1) * page_size
+        end = min(start + page_size, len(snapshot["dialogs"]))
+        page_dialogs = snapshot["dialogs"][start:end] if start < end else []
+        has_more = end < len(snapshot["dialogs"])
+        return json.dumps(
+            {
+                "snapshot_id": snapshot["snapshot_id"],
+                "account_key": snapshot["account_key"],
+                "collected_at": snapshot["collected_at"],
+                "completed_at": snapshot["completed_at"],
+                "complete": snapshot["complete"],
+                "page": page,
+                "page_size": page_size,
+                "total": len(snapshot["dialogs"]),
+                "has_more": has_more,
+                "next_page": page + 1 if has_more else None,
+                "dialogs": page_dialogs,
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        detail = log_and_format_error(
+            "get_dialogs_snapshot",
+            e,
+            snapshot_id=snapshot_id,
+            page=page,
+            page_size=page_size,
+            account=account,
+        )
+        return json.dumps(
+            {"error": "get_dialogs_snapshot_failed", "detail": detail},
+            ensure_ascii=False,
+        )
 
 
 @mcp.tool(
