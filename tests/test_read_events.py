@@ -26,6 +26,7 @@ def isolated(monkeypatch):
     monkeypatch.setattr(rt, "clients", {"default": object()})
     monkeypatch.setattr(events, "_EVENT_LOG_SIZE", 100)
     monkeypatch.setattr(events, "_event_log", deque(maxlen=100))
+    monkeypatch.setattr(events, "_read_log", deque(maxlen=100))
     monkeypatch.setattr(events, "_event_seq", 0)
     monkeypatch.setattr(events, "_event_signal", None)
     monkeypatch.setattr(rt, "resolve_entity", AsyncMock(return_value=User(id=123)))
@@ -202,13 +203,13 @@ async def test_handler_records_reads_and_skips_unsupported_chats():
     await events._on_read_event(read_update(-1000000000007, chat=forum), "default")
     await events._on_read_event(read_update(123, outbox=False, contents=True), "default")
 
-    recorded = [(r["chat_id"], r["chat_type"], r["outgoing"]) for r in events._event_log]
+    recorded = [(r["chat_id"], r["chat_type"], r["outgoing"]) for r in events._read_log]
     assert recorded == [
         (123, "private", True),
         (-10, "group", False),
         (-1000000000005, "supergroup", True),
     ]
-    assert all(r["type"] == "read" and r["max_id"] == 5 for r in events._event_log)
+    assert all(r["type"] == "read" and r["max_id"] == 5 for r in events._read_log)
 
 
 @pytest.mark.asyncio
@@ -217,4 +218,38 @@ async def test_handler_respects_blocklist(monkeypatch):
 
     await events._on_read_event(read_update(123), "default")
 
-    assert not events._event_log
+    assert not events._read_log
+
+
+@pytest.mark.asyncio
+async def test_reads_do_not_evict_message_events(monkeypatch):
+    monkeypatch.setattr(events, "_event_log", deque(maxlen=3))
+    monkeypatch.setattr(events, "_read_log", deque(maxlen=3))
+    events._append_event(message(1))
+    events._append_event(message(2))
+    for max_id in range(1, 7):
+        events._append_event(read(max_id))
+
+    messages = await poll(source.EVENT_NAME)
+    assert [e["data"]["message_id"] for e in messages["events"]] == [1, 2]
+    assert messages["truncated"] is False
+    waited = json.loads(await events.wait_for_events(after_seq=0, timeout=0))
+    assert [e["message_id"] for e in waited["events"]] == [1, 2]
+    assert waited["gap"] is False
+
+    reads = await poll(source.READ_EVENT_NAME)
+    assert [e["data"]["max_id"] for e in reads["events"]] == [4, 5, 6]
+    assert reads["truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_messages_do_not_evict_read_events(monkeypatch):
+    monkeypatch.setattr(events, "_event_log", deque(maxlen=3))
+    monkeypatch.setattr(events, "_read_log", deque(maxlen=3))
+    events._append_event(read(1))
+    for message_id in range(1, 7):
+        events._append_event(message(message_id))
+
+    reads = await poll(source.READ_EVENT_NAME)
+    assert [e["data"]["max_id"] for e in reads["events"]] == [1]
+    assert reads["truncated"] is False

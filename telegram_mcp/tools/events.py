@@ -373,6 +373,9 @@ def _event_log_size() -> int:
 
 _EVENT_LOG_SIZE = _event_log_size()
 _event_log: deque = deque(maxlen=_EVENT_LOG_SIZE or 1)
+# Read markers get a ring of their own, of the same size and sharing the sequence:
+# a burst of reads must not evict message events that subscribers have not seen.
+_read_log: deque = deque(maxlen=_EVENT_LOG_SIZE or 1)
 _event_seq: int = 0
 _event_boot: str = secrets.token_hex(8)
 _event_signal: Optional[asyncio.Event] = None
@@ -393,7 +396,7 @@ def _append_event(record: Dict[str, Any]) -> Dict[str, Any]:
     record = dict(record, seq=_event_seq)
     if not record.get("date"):
         record["date"] = datetime.now(timezone.utc).isoformat()
-    _event_log.append(record)
+    (_read_log if record.get("type") == "read" else _event_log).append(record)
     signal, _event_signal = _event_signal, None
     if signal is not None:
         signal.set()
@@ -602,7 +605,7 @@ def _select_events(
     label = canonical_account_label(account) if account is not None else None
     picked = []
     for rec in _event_log:
-        if rec["seq"] <= after_seq or rec.get("type") == "read":
+        if rec["seq"] <= after_seq:
             continue
         if target is not None and rec["chat_id"] != target:
             continue
