@@ -12,7 +12,7 @@ from PIL import Image as PillowImage
 from telethon import functions, types
 
 from telegram_mcp.contact_sheet import build_contact_sheet
-from telegram_mcp.runtime import _CURRENT_ACCOUNT, mcp
+from telegram_mcp.runtime import mcp
 from telegram_mcp.tools import stickers
 from telegram_mcp.tools.stickers import get_sticker_sheet, load_pack
 
@@ -125,11 +125,8 @@ async def test_sticker_sheet_reserves_floodgate_budget_per_download(monkeypatch)
         "try_floodgate_budget_admission",
         lambda account, category: calls.append((account, category)),
     )
-    token = _CURRENT_ACCOUNT.set("main")
-    try:
-        await _get_sticker_sheet("Memes", columns=8)
-    finally:
-        _CURRENT_ACCOUNT.reset(token)
+
+    await _get_sticker_sheet("Memes", columns=8, account="main")
 
     assert calls == [("main", "default")] * 5
 
@@ -143,11 +140,8 @@ async def test_sticker_sheet_stops_when_download_budget_is_exhausted(monkeypatch
     monkeypatch.setattr(stickers, "get_client", lambda account=None: cl)
     monkeypatch.setattr(stickers, "ensure_connected", AsyncMock())
     monkeypatch.setattr(stickers, "try_floodgate_budget_admission", lambda *_args: 42)
-    token = _CURRENT_ACCOUNT.set("main")
-    try:
-        response = await _get_sticker_sheet("Memes", columns=8)
-    finally:
-        _CURRENT_ACCOUNT.reset(token)
+
+    response = await _get_sticker_sheet("Memes", columns=8, account="main")
 
     assert "Rate limit exceeded (FloodGate)" in response
     assert cl.download_media.await_count == 0

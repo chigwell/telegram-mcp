@@ -401,7 +401,7 @@ async def preview_sticker(
             return error
         position, doc = selected
 
-        data = await _sticker_preview_bytes(cl, doc, thumbnail)
+        data = await _sticker_preview_bytes(cl, doc, thumbnail, account)
         if not data:
             return f"Failed to download sticker {doc.id}."
 
@@ -417,8 +417,8 @@ async def preview_sticker(
         )
 
 
-def _admit_download() -> None:
-    label = _CURRENT_ACCOUNT.get()
+def _admit_download(account: Optional[str] = None) -> None:
+    label = _CURRENT_ACCOUNT.get() or account
     if not label:
         return
     wait = try_floodgate_budget_admission(label, "default")
@@ -426,17 +426,19 @@ def _admit_download() -> None:
         raise TelegramRateLimitedError(label, "default", wait)
 
 
-async def _sticker_preview_bytes(cl, doc, thumbnail: bool) -> Optional[bytes]:
+async def _sticker_preview_bytes(
+    cl, doc, thumbnail: bool, account: Optional[str] = None
+) -> Optional[bytes]:
     """Download one sticker, preferring a static thumbnail for video formats."""
     if thumbnail and document_format(doc) != "static":
-        _admit_download()
+        _admit_download(account)
         try:
             data = await cl.download_media(doc, file=bytes, thumb=-1)
             if data:
                 return data
         except Exception:
             pass
-    _admit_download()
+    _admit_download(account)
     try:
         return await cl.download_media(doc, file=bytes)
     except Exception:
@@ -457,13 +459,13 @@ def _sheet_range(total: int, start: int, count: Optional[int]):
     return (start, min(total, start + count - 1)), None
 
 
-async def _download_sticker_tiles(cl, selection):
+async def _download_sticker_tiles(cl, selection, account: Optional[str] = None):
     """Fetch stickers concurrently, returning (position, doc, bytes) triples."""
     semaphore = asyncio.Semaphore(STICKER_SHEET_CONCURRENCY)
 
     async def fetch(position, doc):
         async with semaphore:
-            data = await _sticker_preview_bytes(cl, doc, True)
+            data = await _sticker_preview_bytes(cl, doc, True, account)
         return position, doc, data
 
     fetched = await asyncio.gather(*(fetch(position, doc) for position, doc in selection))
@@ -530,7 +532,7 @@ async def get_sticker_sheet(
         first, last = bounds
         selection = list(enumerate(documents, 1))[first - 1 : last]
 
-        fetched, tiles = await _download_sticker_tiles(cl, selection)
+        fetched, tiles = await _download_sticker_tiles(cl, selection, account)
         if not tiles:
             return f"No stickers could be downloaded from pack '{pack}'."
 
