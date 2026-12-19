@@ -255,8 +255,15 @@ async def test_group_messages_stay_out_of_the_private_debounce_tools():
     assert events._pending_msgs == {}
 
 
-def test_both_handlers_registered_per_client(monkeypatch):
+@pytest.mark.asyncio
+async def test_both_handlers_registered_per_client(monkeypatch):
     added = []
+    received = []
+
+    async def incoming(event, account):
+        received.append((event, account))
+
+    monkeypatch.setattr(events, "_on_new_incoming", incoming)
 
     class FakeClient:
         def add_event_handler(self, callback, event):
@@ -266,7 +273,9 @@ def test_both_handlers_registered_per_client(monkeypatch):
     events.register_incoming_handlers()
 
     assert len(added) == 2
-    assert added[0][0] is events._on_new_incoming
+    marker = object()
+    await added[0][0](marker)
+    assert received == [(marker, "default")]
     assert added[0][1].incoming is True
     assert added[1][1].incoming is None  # outgoing messages from other devices too
 

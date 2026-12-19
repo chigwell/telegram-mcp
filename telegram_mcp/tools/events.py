@@ -49,7 +49,7 @@ from telegram_mcp.tools.messages import (
 # chat_id -> {first_ts, last_ts, count, first_id, last_id, name, username}
 _pending_msgs: Dict[int, Dict[str, Any]] = {}
 # Groups and supergroups only. Private waits never read this queue.
-_pending_group_msgs: Dict[int, List[Dict[str, Any]]] = {}
+_pending_group_msgs: Dict[Tuple[Optional[str], int], List[Dict[str, Any]]] = {}
 _GROUP_QUEUE_CAP = 200
 _activity_event: Optional[asyncio.Event] = None
 
@@ -231,7 +231,7 @@ def _maybe_autostart_feed() -> None:
         _start_feed(_feed_settle_ms)
 
 
-async def _on_new_incoming(event) -> None:
+async def _on_new_incoming(event, account: Optional[str] = None) -> None:
     """Record incoming non-bot, non-self messages for the wait tools."""
     try:
         sender = await event.get_sender()
@@ -247,7 +247,7 @@ async def _on_new_incoming(event) -> None:
         ):
             return
         if not event.is_private:
-            _enqueue_group_message(event, sender)
+            _enqueue_group_message(event, sender, account)
             _get_activity_event().set()
             return
         now = time.monotonic()
@@ -276,7 +276,7 @@ async def _on_new_incoming(event) -> None:
         logging.getLogger("telegram_mcp").error("Error in incoming-message handler")
 
 
-def _enqueue_group_message(event, sender) -> None:
+def _enqueue_group_message(event, sender, account: Optional[str]) -> None:
     from telegram_mcp.tools.messages import get_media_label
 
     msg = event.message
@@ -295,7 +295,7 @@ def _enqueue_group_message(event, sender) -> None:
     media = get_media_label(msg)
     if media:
         record["media"] = media
-    queue = _pending_group_msgs.setdefault(event.chat_id, [])
+    queue = _pending_group_msgs.setdefault((account, event.chat_id), [])
     queue.append(record)
     if len(queue) > _GROUP_QUEUE_CAP:
         del queue[: len(queue) - _GROUP_QUEUE_CAP]
@@ -914,6 +914,13 @@ def _message_event_handler(label: Optional[str]):
     return handler
 
 
+def _incoming_handler(label: str):
+    async def handler(event) -> None:
+        await _on_new_incoming(event, label)
+
+    return handler
+
+
 def register_incoming_handlers() -> None:
     """Attach the incoming-message handlers to every configured client.
 
@@ -926,7 +933,7 @@ def register_incoming_handlers() -> None:
     """
     for label, cl in clients.items():
         try:
-            cl.add_event_handler(_on_new_incoming, _events.NewMessage(incoming=True))
+            cl.add_event_handler(_incoming_handler(label), _events.NewMessage(incoming=True))
             cl.add_event_handler(_message_event_handler(label), _events.NewMessage())
         except Exception:
             logging.getLogger("telegram_mcp").error("Failed to register incoming handler")
@@ -1091,6 +1098,7 @@ async def wait_for_chat_message(
     timeout: float = 50.0,
     after_message_id: int = 0,
     account: Optional[str] = None,
+    shared_queue: bool = False,
 ) -> str:
     """
     Block until a new incoming message arrives in one group or supergroup.
@@ -1100,7 +1108,11 @@ async def wait_for_chat_message(
     Own messages and bots are ignored. `timeout` is seconds; pass -1 to wait
     with no deadline (the call returns only when a message arrives).
     `after_message_id` drops anything already seen — pass the last id you
-    handled, then the returned message_id on the next call.
+    handled, then the returned message_id on the next call. By default only
+    messages received by the selected account are returned. Set shared_queue
+    to true to consume messages from any account for this chat; the response
+    then includes the source account. Shared reads also consume messages from
+    that account's queue.
 
     On a hit, returns the message itself: message_id, sender_id, sender,
     username, text (truncated), reply_to, date, and media when the message
@@ -1111,13 +1123,24 @@ async def wait_for_chat_message(
     {"event": false, "reason": "timeout"}.
     """
     try:
+        client = get_client(account)
+        label = next(label for label, candidate in clients.items() if candidate is client)
         target = await _wait_target(chat_id, account)
         if target is None:
             return json.dumps({"event": False, "reason": "chat_id_required"}, ensure_ascii=False)
         ev = _get_activity_event()
         deadline = None if timeout < 0 else time.monotonic() + timeout
         while True:
-            hit = _take_group_message(target, after_message_id)
+            keys = [(label, target)]
+            if shared_queue:
+                keys = [key for key in _pending_group_msgs if key[1] == target]
+            hit = None
+            for source, chat in keys:
+                hit = _take_group_message((source, chat), after_message_id)
+                if hit is not None:
+                    if shared_queue:
+                        hit["account"] = source
+                    break
             if hit is not None:
                 hit["event"] = True
                 hit["chat_id"] = target
@@ -1143,8 +1166,10 @@ async def wait_for_chat_message(
         return log_and_format_error("wait_for_chat_message", e, chat_id=chat_id)
 
 
-def _take_group_message(chat_id: int, after_message_id: int) -> Optional[Dict[str, Any]]:
-    queue = _pending_group_msgs.get(chat_id)
+def _take_group_message(
+    key: Tuple[Optional[str], int], after_message_id: int
+) -> Optional[Dict[str, Any]]:
+    queue = _pending_group_msgs.get(key)
     if not queue:
         return None
     kept = []
@@ -1157,12 +1182,12 @@ def _take_group_message(chat_id: int, after_message_id: int) -> Optional[Dict[st
         else:
             kept.append(rec)
     if chosen is None:
-        _pending_group_msgs[chat_id] = [r for r in queue if r["message_id"] > after_message_id]
+        _pending_group_msgs[key] = [r for r in queue if r["message_id"] > after_message_id]
         return None
     if kept:
-        _pending_group_msgs[chat_id] = kept
+        _pending_group_msgs[key] = kept
     else:
-        _pending_group_msgs.pop(chat_id, None)
+        _pending_group_msgs.pop(key, None)
     return chosen
 
 
