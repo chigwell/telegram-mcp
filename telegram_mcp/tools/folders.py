@@ -7,6 +7,26 @@ from urllib.parse import parse_qs, urlparse
 from telegram_mcp.runtime import *
 
 
+def _unresolved_peer(peer, error):
+    # repr(InputPeerChannel) includes an access hash. The marked ID is enough
+    # to preserve folder membership and never grants or claims source access.
+    kind = (
+        "User"
+        if isinstance(peer, types.InputPeerUser)
+        else (
+            "Channel"
+            if isinstance(peer, types.InputPeerChannel)
+            else "Chat" if isinstance(peer, types.InputPeerChat) else "Unknown"
+        )
+    )
+    return {
+        "id": utils.get_peer_id(peer),
+        "name": "Unknown",
+        "type": kind,
+        "resolution_error": source_error_reason(error) or "unknown",
+    }
+
+
 class _FolderValidationError(ValidationError):
     """Validation messages authored here contain no caller or provider payload."""
 
@@ -541,11 +561,48 @@ def _missing_folder_message(folder_id: int) -> str:
     return f"Folder with ID {folder_id} not found. Use list_folders to see available folders."
 
 
-async def _folder_chats(peers, cl, include_username=False):
+async def _resolve_folder_peers(folder, client, skipped):
+    """Batch marked peers across lists, falling back for individual misses."""
+    if (
+        not hasattr(client, "get_entity")
+        or is_chat_allowlist_enabled()
+        or is_chat_blocklist_enabled()
+    ):
+        return {}
+    unique = {}
+    for field in ("include_peers", "exclude_peers", "pinned_peers"):
+        for peer in getattr(folder, field, []):
+            if isinstance(
+                peer, (types.InputPeerUser, types.InputPeerChat, types.InputPeerChannel)
+            ):
+                key = utils.get_peer_id(peer)
+                if key not in skipped:
+                    unique[key] = peer
+    peers = list(unique.values())
+    resolved = {}
+    for offset in range(0, len(peers), 50):
+        try:
+            rows = await client.get_entity(peers[offset : offset + 50])
+            resolved.update((utils.get_peer_id(row), row) for row in rows)
+        except FLOOD_WAIT_ERRORS:
+            raise
+        except (ValueError, TypeError, RPCError):
+            continue
+    return resolved
+
+
+async def _folder_chats(peers, cl, resolved, skipped, include_username=False):
     chats = []
     for peer in peers:
         try:
-            entity = await resolve_entity(peer, cl)
+            key = utils.get_peer_id(peer)
+            if key in skipped and not is_chat_allowlist_enabled():
+                if not _hidden_unknown_peer(peer):
+                    row = _unresolved_peer(peer, ValueError())
+                    row.pop("resolution_error")
+                    chats.append({**row, "resolution_skipped": True})
+                continue
+            entity = resolved.get(key) or await resolve_entity(peer, cl)
             if _hidden_by_allowlist(entity):
                 continue
             chat_info = {
@@ -555,25 +612,38 @@ async def _folder_chats(peers, cl, include_username=False):
                 ),
                 "type": get_entity_type(entity),
             }
+            if isinstance(entity, types.Chat) and entity.deactivated is True:
+                chat_info["deactivated"] = True
             if include_username and hasattr(entity, "username") and entity.username:
                 chat_info["username"] = entity.username
             chats.append(chat_info)
-        except Exception:
+        except Exception as error:
             if not _hidden_unknown_peer(peer):
-                chats.append({"id": str(peer), "name": "Unknown", "type": "Unknown"})
+                chats.append(_unresolved_peer(peer, error))
     return chats
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Get Folder", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
-async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
+async def get_folder(
+    folder_id: int, account: Optional[str] = None, skip_resolve_ids: Optional[List[int]] = None
+) -> str:
     """
     Get detailed information about a specific folder including all included chats.
 
     Args:
         folder_id: The folder ID (get from list_folders)
+        skip_resolve_ids: Marked peer IDs whose membership should be returned
+            without resolving or reading those chats. This does not change the folder.
     """
     try:
+        if skip_resolve_ids is not None and (
+            not isinstance(skip_resolve_ids, list)
+            or len(skip_resolve_ids) > 256
+            or any(type(value) is not int or value == 0 for value in skip_resolve_ids)
+        ):
+            return "skip_resolve_ids must contain at most 256 nonzero marked peer IDs."
+        skipped = set(skip_resolve_ids or [])
         cl = get_client(account)
         await ensure_connected(cl)
         target_folder = await _load_folder(cl, folder_id)
@@ -581,11 +651,20 @@ async def get_folder(folder_id: int, account: Optional[str] = None) -> str:
         if not target_folder:
             return _missing_folder_message(folder_id)
 
+        resolved = await _resolve_folder_peers(target_folder, cl, skipped)
         included_chats = await _folder_chats(
-            getattr(target_folder, "include_peers", []), cl, include_username=True
+            getattr(target_folder, "include_peers", []),
+            cl,
+            resolved,
+            skipped,
+            include_username=True,
         )
-        excluded_chats = await _folder_chats(getattr(target_folder, "exclude_peers", []), cl)
-        pinned_chats = await _folder_chats(getattr(target_folder, "pinned_peers", []), cl)
+        excluded_chats = await _folder_chats(
+            getattr(target_folder, "exclude_peers", []), cl, resolved, skipped
+        )
+        pinned_chats = await _folder_chats(
+            getattr(target_folder, "pinned_peers", []), cl, resolved, skipped
+        )
 
         folder_data = {
             **_folder_display_fields(target_folder),

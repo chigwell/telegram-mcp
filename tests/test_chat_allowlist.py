@@ -951,7 +951,7 @@ async def test_get_folder_peer_lists_preserve_order_and_unknowns(monkeypatch):
 
     result = json.loads(await folders.get_folder(folder_id=2, account=None))
     known_record = {"id": 101, "name": "Ivan", "type": "User"}
-    unknown_record = {"id": str(missing), "name": "Unknown", "type": "Unknown"}
+    unknown_record = {"id": 303, "name": "Unknown", "type": "User", "resolution_error": "unknown"}
     assert result["included_chats"] == [{**known_record, "username": "ivan"}, unknown_record]
     assert result["excluded_chats"] == [unknown_record, known_record]
     assert result["pinned_chats"] == [known_record, unknown_record]

@@ -1078,6 +1078,19 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
 
         record = {"id": get_marked_id(entity)}
 
+        # Source-native migration is evidence; a matching title is not. Expose
+        # only the stable marked destination ID, never the access hash.
+        if isinstance(entity, (types.Chat, types.Channel)):
+            for flag in ("deactivated", "left", "kicked"):
+                value = getattr(entity, flag, None)
+                if isinstance(value, bool):
+                    record[flag] = value
+            migrated_to = getattr(entity, "migrated_to", None)
+            if isinstance(migrated_to, types.InputChannel):
+                record["migrated_to_chat_id"] = utils.get_peer_id(
+                    types.PeerChannel(migrated_to.channel_id)
+                )
+
         is_user = isinstance(entity, User)
 
         if hasattr(entity, "title"):
