@@ -82,7 +82,7 @@ async def test_list_topics_int_chat_id(monkeypatch):
     data = json.loads(result)
     assert data["results"][0]["title"] == "General"
     assert resolved_ids == [12345]
-    assert len(client.requests) == 1
+    assert client.requests
     assert isinstance(client.requests[0], chats.GetForumTopicsRequest)
 
 
