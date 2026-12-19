@@ -1019,7 +1019,7 @@ class _CachedFloodWait(Exception):
 FLOOD_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError, _CachedFloodWait)
 _LOCAL_TRANSFERS = {"prepare_media_stream", "send_local_document"}
 # Both transfer commands read history before requesting a grant.
-_TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages"}
+_TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages", "start_media_download"}
 _floodgate_gate: Optional[TelegramRateLimitGate] = None
 _floodgate_breaker: Optional[FloodCircuitBreaker] = None
 

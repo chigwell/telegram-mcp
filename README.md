@@ -104,6 +104,20 @@ Set these options in `.env` or the server process environment. The [example envi
 
 The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every registered tool with its parameters and input schema.
 
+### Background attachment downloads
+
+For a regular attachment, call `start_media_download(chat_id, message_id)`
+and poll `get_media_download(job_id=...)` with the same account and roots.
+Repeat the start call to retry an interrupted job. Completed downloads are
+reused after path and size checks. The server keeps job records under
+`downloads/.telegram-mcp-media-jobs` in the first allowed root. Use a private
+root per server. Records and downloaded files remain until removed by the
+operator. Run one worker per root. Jobs do not resume automatically on restart.
+
+Two jobs can transfer concurrently. Documents of at least 1 MiB use up to
+four simultaneous part requests shared by the jobs. The existing synchronous
+`download_media` workflow is unchanged.
+
 ## Development
 
 Install the Git hooks once with `uv run --locked pre-commit install`. Commits check staged Python files with the locked versions of Black and Flake8. Dockerfile and Compose edits run their own checks. To check the whole tree, run `uv run --locked pre-commit run --all-files`.
