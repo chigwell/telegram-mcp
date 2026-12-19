@@ -12,15 +12,19 @@ from telethon.errors.rpcerrorlist import StickersetInvalidError
 
 from sanitize import sanitize_name, sanitize_user_content
 from telegram_mcp.contact_sheet import ContactSheetUnavailable, build_contact_sheet
+from telegram_mcp.floodgate import TelegramRateLimitedError
 from telegram_mcp.runtime import (
+    _CURRENT_ACCOUNT,
     _resolve_readable_file_path,
     _resolve_writable_file_path,
     ensure_connected,
+    flood_category,
     get_client,
     json_serializer,
     log_and_format_error,
     mcp,
     resolve_entity,
+    try_floodgate_budget_admission,
     validate_id,
     with_account,
 )
@@ -413,15 +417,26 @@ async def preview_sticker(
         )
 
 
+def _admit_download() -> None:
+    label = _CURRENT_ACCOUNT.get()
+    if not label:
+        return
+    wait = try_floodgate_budget_admission(label, "default")
+    if wait:
+        raise TelegramRateLimitedError(label, "default", wait)
+
+
 async def _sticker_preview_bytes(cl, doc, thumbnail: bool) -> Optional[bytes]:
     """Download one sticker, preferring a static thumbnail for video formats."""
     if thumbnail and document_format(doc) != "static":
+        _admit_download()
         try:
             data = await cl.download_media(doc, file=bytes, thumb=-1)
             if data:
                 return data
         except Exception:
             pass
+    _admit_download()
     try:
         return await cl.download_media(doc, file=bytes)
     except Exception:
@@ -557,6 +572,7 @@ async def get_sticker_sheet(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("send")
 async def send_sticker(
     chat_id: Union[int, str],
     file_path: Optional[str] = None,
@@ -566,6 +582,7 @@ async def send_sticker(
     topic_id: Optional[int] = None,
     ctx: Optional[Context] = None,
     account: Optional[str] = None,
+    silent: bool = False,
 ) -> str:
     """
     Send a sticker to a chat, either from a local .webp file or straight from
@@ -585,6 +602,7 @@ async def send_sticker(
             topic in a forum-enabled community/supergroup. Also works as
             reply_to for a message.
         account: Optional account alias or phone number.
+        silent: Send without a notification sound (default False).
     """
     try:
         if file_path and (pack or document_id is not None):
@@ -605,7 +623,7 @@ async def send_sticker(
             if error:
                 return error
             position, doc = selected
-            await cl.send_file(entity, doc, force_document=False, reply_to=topic_id)
+            await cl.send_file(entity, doc, force_document=False, reply_to=topic_id, silent=silent)
             return (
                 f"Sticker {position} of {getattr(set_meta, 'short_name', pack)} "
                 f"(document {doc.id}) sent to chat {chat_id}."
@@ -619,11 +637,19 @@ async def send_sticker(
         if path_error:
             return path_error
 
-        await cl.send_file(entity, str(safe_path), force_document=False, reply_to=topic_id)
+        await cl.send_file(
+            entity, str(safe_path), force_document=False, reply_to=topic_id, silent=silent
+        )
         return f"Sticker sent to chat {chat_id} from {safe_path}."
     except Exception as e:
         return log_and_format_error(
-            "send_sticker", e, chat_id=chat_id, file_path=file_path, pack=pack, index=index
+            "send_sticker",
+            e,
+            chat_id=chat_id,
+            file_path=file_path,
+            pack=pack,
+            index=index,
+            silent=silent,
         )
 
 

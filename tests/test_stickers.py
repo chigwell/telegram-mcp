@@ -9,6 +9,7 @@ import pytest
 from mcp.server.fastmcp import Image
 from telethon import types
 
+from telegram_mcp import runtime
 from telegram_mcp.tools import stickers
 
 _get_sticker_sets = inspect.unwrap(stickers.get_sticker_sets)
@@ -137,10 +138,15 @@ async def test_send_sticker_from_pack_sends_document(monkeypatch):
     cl.send_file = AsyncMock()
     monkeypatch.setattr(stickers, "resolve_entity", AsyncMock(return_value=object()))
 
-    res = await _send_sticker(-100, pack="DuckPack", index=1)
+    res = await _send_sticker(-100, pack="DuckPack", index=1, silent=True)
     assert "Sticker 1 of DuckPack" in res
     sent = cl.send_file.await_args.args[1]
     assert sent.id == 558
+    assert cl.send_file.await_args.kwargs["silent"] is True
+
+
+def test_send_sticker_uses_send_flood_category():
+    assert runtime.category_for_tool("send_sticker") == "send"
 
 
 @pytest.mark.asyncio
