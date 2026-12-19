@@ -11,6 +11,7 @@ from telegram_mcp.tools.folders import *  # noqa: F401
 from telegram_mcp.tools.events import *  # noqa: F401
 from telegram_mcp.tools.communities import *  # noqa: F401
 from telegram_mcp.tools.custom_emoji import *  # noqa: F401
+from telegram_mcp.tools.stickers import *  # noqa: F401
 from telegram_mcp.tools.stats import *  # noqa: F401
 from telegram_mcp.tools.quick_replies import *  # noqa: F401
 from telegram_mcp.tools.stories import *  # noqa: F401

@@ -51,6 +51,21 @@ def extract_pack_short_name(pack: str) -> str:
     return clean
 
 
+def image_format(data: bytes):
+    """Classify downloaded bytes as (extension, Pillow format or None)."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "jpeg"
+    if data.startswith(b"\x89PNG"):
+        return ".png", "png"
+    if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
+        return ".webp", "webp"
+    if data.startswith(b"\x1f\x8b"):
+        return ".tgs", None
+    if data.startswith(b"\x1aE\xdf\xa3"):
+        return ".webm", None
+    return ".webp", None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Custom Emoji Packs", openWorldHint=True, readOnlyHint=True
