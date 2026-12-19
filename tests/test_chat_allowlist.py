@@ -5,13 +5,13 @@ from types import SimpleNamespace
 from typing import Optional, Union
 
 import pytest
+from telethon.errors.rpcerrorlist import UsernameInvalidError
+from telethon.tl import functions, types
 from telethon.tl.types import Channel, Chat, User
 
 import main
 from telegram_mcp import runtime
 from telegram_mcp.runtime import (
-    ALLOWED_CHAT_IDS,
-    ChatAccessDeniedError,
     _parse_allowed_chat_ids,
     check_chat_access,
     get_effective_allowed_chat_ids,
@@ -37,8 +37,9 @@ def _reset_chat_allowlist_global_state(monkeypatch):
 
 
 class FakeDialog:
-    def __init__(self, entity, unread_count=0, archived=False):
+    def __init__(self, entity, unread_count=0, archived=False, name=None):
         self.entity = entity
+        self.name = name if name is not None else getattr(entity, "title", None)
         self.unread_count = unread_count
         self.archived = archived
         self.dialog = SimpleNamespace(
@@ -71,6 +72,8 @@ class FakeAllowlistClient:
         )
 
     async def __call__(self, request):
+        if isinstance(request, functions.messages.SearchGlobalRequest):
+            return SimpleNamespace(messages=self._messages, users=[], chats=[])
         return SimpleNamespace(
             chats=[], users=[], dialogs=[SimpleNamespace(unread_count=0, folder_id=0)]
         )
@@ -88,17 +91,22 @@ def test_parse_allowed_chat_ids_none_and_empty():
     assert _parse_allowed_chat_ids(" , ,  ") is None
 
 
-def test_parse_allowed_chat_ids_integers_and_marked_variants():
-    # User ID: 12345678 -> also indexes supergroup (-1000000012345678) and group (-12345678)
-    parsed = _parse_allowed_chat_ids("12345678, -100123456789")
-    assert parsed is not None
-    assert 12345678 in parsed
-    assert -100123456789 in parsed
-    # Unmarked variant of supergroup is 123456789
-    assert 123456789 in parsed
-    # Variants of 12345678
-    assert (-1000000000000 - 12345678) in parsed
-    assert -12345678 in parsed
+def test_parse_allowed_chat_ids_keeps_marked_ids_exact():
+    """Each numeric entry is kept as written, never widened to another peer type."""
+    parsed = _parse_allowed_chat_ids("12345678, -100123456789, -4567")
+    assert parsed == {12345678, -100123456789, -4567}
+    # Users, basic groups and channels have separate ID namespaces: allowing one
+    # must not allow the unrelated chat that shares its bare number (#378).
+    assert 123456789 not in parsed  # user sharing the channel's bare id
+    assert 4567 not in parsed  # user sharing the basic group's bare id
+    assert -12345678 not in parsed  # basic group sharing the user's id
+    assert (-1000000000000 - 12345678) not in parsed  # channel sharing the user's id
+
+
+def test_parse_allowed_chat_ids_phone_like_token_is_not_an_id():
+    parsed = _parse_allowed_chat_ids("+79991234567")
+    assert parsed == {"+79991234567"}
+    assert 79991234567 not in parsed
 
 
 def test_parse_allowed_chat_ids_usernames_and_handles():
@@ -152,7 +160,7 @@ def test_is_chat_allowed_when_enabled(monkeypatch):
     assert is_chat_allowed(12345678) is True
     assert is_chat_allowed("12345678") is True
     assert is_chat_allowed(-100123456789) is True
-    assert is_chat_allowed(123456789) is True  # Unmarked variant
+    assert is_chat_allowed("-100123456789") is True
     assert is_chat_allowed("@allowed_handle") is True
     assert is_chat_allowed("allowed_handle") is True
     assert check_chat_access(12345678) is None
@@ -161,6 +169,13 @@ def test_is_chat_allowed_when_enabled(monkeypatch):
     assert is_chat_allowed(99999999) is False
     assert is_chat_allowed(-100999999999) is False
     assert is_chat_allowed("secret_group") is False
+    # Same bare numbers in another namespace are different chats (#378).
+    assert is_chat_allowed(123456789) is False  # user, not channel -100123456789
+    assert is_chat_allowed("123456789") is False
+    assert is_chat_allowed(-12345678) is False  # basic group, not user 12345678
+    assert is_chat_allowed(-1000012345678) is False  # channel, not user 12345678
+    assert is_chat_allowed("+12345678") is False  # phone number, not user 12345678
+    assert is_chat_allowed(True) is False
     err = check_chat_access(99999999)
     assert err is not None
     assert "restricted by privacy policy" in err
@@ -179,6 +194,96 @@ def test_is_chat_allowed_with_telethon_entities(monkeypatch):
 
     forbidden_channel = SimpleNamespace(id=9999, title="Secret Channel", username="secret_ch")
     assert is_chat_allowed(999999, forbidden_channel) is False
+
+
+def _typed_channel(channel_id: int, title: str = "Channel", username=None) -> Channel:
+    from datetime import datetime, timezone
+
+    from telethon.tl.types import ChatPhotoEmpty
+
+    return Channel(
+        id=channel_id,
+        title=title,
+        photo=ChatPhotoEmpty(),
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        username=username,
+        access_hash=1,
+    )
+
+
+def _typed_basic_group(chat_id: int, title: str = "Group") -> Chat:
+    from datetime import datetime, timezone
+
+    from telethon.tl.types import ChatPhotoEmpty
+
+    return Chat(
+        id=chat_id,
+        title=title,
+        photo=ChatPhotoEmpty(),
+        participants_count=2,
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        version=1,
+    )
+
+
+def test_allowed_channel_does_not_allow_user_with_same_bare_id(monkeypatch):
+    """CWE-863 (#378): allowing channel -100N must not open the private chat with user N."""
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1001234567890")
+
+    assert is_chat_allowed(None, _typed_channel(1234567890)) is True
+    colliding_user = User(id=1234567890, first_name="Stranger")
+    assert is_chat_allowed(None, colliding_user) is False
+    assert is_chat_allowed(1234567890, colliding_user) is False
+    assert is_chat_allowed("1234567890", colliding_user) is False
+
+
+def test_allowed_user_does_not_allow_chats_with_same_bare_id(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "4242")
+
+    assert is_chat_allowed(None, User(id=4242, first_name="Friend")) is True
+    assert is_chat_allowed(None, _typed_channel(4242)) is False
+    assert is_chat_allowed(None, _typed_basic_group(4242)) is False
+    assert is_chat_allowed(-1000000004242, _typed_channel(4242)) is False
+    assert is_chat_allowed(-4242, _typed_basic_group(4242)) is False
+
+
+def test_allowed_basic_group_does_not_allow_user_with_same_bare_id(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-777")
+
+    assert is_chat_allowed(None, _typed_basic_group(777)) is True
+    assert is_chat_allowed(None, User(id=777, first_name="Stranger")) is False
+    assert is_chat_allowed(777) is False
+
+
+def test_forbidden_chat_types_are_matched_by_marked_id(monkeypatch):
+    """ChannelForbidden/ChatForbidden must not fall back to the bare (user-namespace) id."""
+    from telethon.tl.types import ChannelForbidden, ChatForbidden
+
+    channel = ChannelForbidden(id=555, access_hash=1, title="Gone")
+    group = ChatForbidden(id=556, title="Gone")
+    assert get_marked_id(channel) == -1000000000555
+    assert get_marked_id(group) == -556
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "555, 556")
+    assert is_chat_allowed(None, channel) is False
+    assert is_chat_allowed(None, group) is False
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1000000000555, -556")
+    assert is_chat_allowed(None, channel) is True
+    assert is_chat_allowed(None, group) is True
+
+
+@pytest.mark.asyncio
+async def test_validate_id_blocks_user_colliding_with_allowed_typed_channel(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1001234567890")
+
+    @validate_id("chat_id")
+    async def send(chat_id: Union[int, str], account: Optional[str] = None):
+        return f"sent:{chat_id}"
+
+    assert await send(chat_id=-1001234567890) == "sent:-1001234567890"
+    blocked = await send(chat_id=1234567890)
+    assert "restricted by privacy policy" in blocked
 
 
 # ==============================================================================
@@ -222,6 +327,109 @@ async def test_validate_id_blocks_batch_from_and_to_chats(monkeypatch):
     res_blocked = await sample_forward(from_chat_id=-100111111111, to_chat_id=-100999999999)
     assert "restricted by privacy policy" in res_blocked
     assert "-100999999999" in res_blocked
+
+
+# Issue #431: a chat named by its dialog title
+DEV_NEWS_ID = -1001234567890
+
+
+def _titled_dialogs(monkeypatch, *dialogs):
+    """Serve ``dialogs`` from the only account; no username resolves."""
+    monkeypatch.setattr(runtime, "clients", {"main": FakeAllowlistClient(dialogs=list(dialogs))})
+
+    async def _connected(client=None):
+        return None
+
+    async def _no_username(identifier, client=None):
+        raise ValueError(f'No user has "{identifier}" as username')
+
+    monkeypatch.setattr(runtime, "ensure_connected", _connected)
+    monkeypatch.setattr(runtime, "resolve_entity", _no_username)
+
+
+@validate_id("chat_id")
+async def _read_chat(chat_id: Union[int, str], account: Optional[str] = None):
+    return f"read:{chat_id}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "dev news", "  DEV   News "])
+async def test_validate_id_resolves_an_allowlisted_chat_by_its_title(
+    monkeypatch, tmp_path, reference
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    title = "Dev_News" if "_" in reference else "Dev News"
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, title, "devnews")))
+
+    assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "  dEV_nEWS  "])
+async def test_validate_id_resolves_a_title_telegram_rejects_as_a_username(
+    monkeypatch, tmp_path, reference
+):
+    # Seen live: Telegram answers USERNAME_INVALID, not USERNAME_NOT_OCCUPIED, for some
+    # handle-like titles, and Telethon turns only the latter into ValueError.
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, "Dev_News", "devnews")))
+
+    async def _invalid_username(identifier, client=None):
+        raise UsernameInvalidError(functions.contacts.ResolveUsernameRequest(identifier))
+
+    monkeypatch.setattr(runtime, "resolve_entity", _invalid_username)
+
+    assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "Dev News"])
+async def test_validate_id_asks_the_user_when_a_title_is_ambiguous(
+    monkeypatch, tmp_path, reference
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", f"{DEV_NEWS_ID}, -1009876543210")
+    _titled_dialogs(
+        monkeypatch,
+        FakeDialog(_typed_channel(1234567890, reference)),
+        FakeDialog(_typed_channel(9876543210, reference)),
+    )
+
+    payload = json.loads(await _read_chat(chat_id=reference))
+    assert payload["error"] == "unknown_contact"
+    assert payload["reference"] == reference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["No_Such_Chat", "Dev_New", "Dev New"])
+async def test_validate_id_asks_the_user_about_an_unidentified_reference(
+    monkeypatch, tmp_path, reference
+):
+    # A near miss is never used, and a chat never identified is not reported as
+    # blocked by the allowlist.
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, "Dev_News")))
+
+    payload = json.loads(await _read_chat(chat_id=reference))
+    assert payload["error"] == "unknown_contact"
+    assert payload["reference"] == reference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["Other_Chat", "Other Chat"])
+async def test_validate_id_denies_a_titled_chat_outside_the_allowlist(
+    monkeypatch, tmp_path, title
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(5555555555, title)))
+
+    denied = await _read_chat(chat_id=title)
+    assert "restricted by privacy policy" in denied
+    assert "read:" not in denied
 
 
 # ==============================================================================
@@ -394,6 +602,8 @@ async def test_search_global_filters_unallowed_chats(monkeypatch):
 
     m1 = SimpleNamespace(
         id=1,
+        peer_id=types.PeerUser(111),
+        _finish_init=lambda *args: None,
         chat_id=111,
         chat=allowed_chat,
         date=datetime.now(timezone.utc),
@@ -402,6 +612,8 @@ async def test_search_global_filters_unallowed_chats(monkeypatch):
     )
     m2 = SimpleNamespace(
         id=2,
+        peer_id=types.PeerUser(999),
+        _finish_init=lambda *args: None,
         chat_id=999,
         chat=forbidden_chat,
         date=datetime.now(timezone.utc),
@@ -699,6 +911,7 @@ async def test_get_folder_hides_unallowed_chats(monkeypatch):
 
     monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "101")
     monkeypatch.setattr(folders, "get_client", lambda account=None: FolderClient())
+    monkeypatch.setattr(folders, "ensure_connected", _connected)
     monkeypatch.setattr(folders, "resolve_entity", fake_resolve)
 
     res = json.loads(await folders.get_folder(folder_id=2, account=None))
@@ -706,3 +919,98 @@ async def test_get_folder_hides_unallowed_chats(monkeypatch):
     assert [c["id"] for c in res["included_chats"]] == [101]
     assert res["pinned_chats"] == []
     assert res["excluded_chats"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_peer_lists_preserve_order_and_unknowns(monkeypatch):
+    from telethon.tl.types import DialogFilter, InputPeerUser, TextWithEntities
+
+    person = User(id=101, first_name="Ivan", username="ivan")
+    known, missing = InputPeerUser(101, 0), InputPeerUser(303, 0)
+    folder = DialogFilter(
+        id=2,
+        title=TextWithEntities(text="Personal", entities=[]),
+        include_peers=[known, missing],
+        exclude_peers=[missing, known],
+        pinned_peers=[known, missing],
+    )
+
+    class FolderClient:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[folder])
+
+    async def fake_resolve(peer, cl=None):
+        if peer.user_id == 303:
+            raise ValueError("unknown peer")
+        return person
+
+    monkeypatch.delenv("TELEGRAM_BLOCKED_CHAT_IDS", raising=False)
+    monkeypatch.setattr(folders, "get_client", lambda account=None: FolderClient())
+    monkeypatch.setattr(folders, "ensure_connected", _connected)
+    monkeypatch.setattr(folders, "resolve_entity", fake_resolve)
+
+    result = json.loads(await folders.get_folder(folder_id=2, account=None))
+    known_record = {"id": 101, "name": "Ivan", "type": "User"}
+    unknown_record = {"id": str(missing), "name": "Unknown", "type": "Unknown"}
+    assert result["included_chats"] == [{**known_record, "username": "ivan"}, unknown_record]
+    assert result["excluded_chats"] == [unknown_record, known_record]
+    assert result["pinned_chats"] == [known_record, unknown_record]
+
+
+@pytest.mark.asyncio
+async def test_get_folder_reconnects_disconnected_client(monkeypatch):
+    """Folder retrieval must recover a disconnected Telegram client."""
+    from telethon.tl.types import DialogFilter, TextWithEntities
+
+    folder = DialogFilter(
+        id=2,
+        title=TextWithEntities(text="Test", entities=[]),
+        pinned_peers=[],
+        include_peers=[],
+        exclude_peers=[],
+    )
+
+    class DisconnectedFolderClient:
+        def __init__(self):
+            self.connected = False
+            self.calls = []
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.calls.append("disconnect")
+            self.connected = False
+
+        async def connect(self):
+            self.calls.append("connect")
+            self.connected = True
+
+        async def is_user_authorized(self):
+            return True
+
+        async def catch_up(self):
+            pass
+
+        async def __call__(self, request):
+            self.calls.append("request")
+
+            if not self.connected:
+                raise ConnectionError("Telegram client disconnected")
+
+            assert isinstance(request, functions.messages.GetDialogFiltersRequest)
+
+            return SimpleNamespace(filters=[folder])
+
+    client = DisconnectedFolderClient()
+
+    monkeypatch.setattr(runtime, "_last_conn_verified", {})
+    monkeypatch.setattr(runtime, "_conn_locks", {})
+    monkeypatch.setattr(runtime, "_last_reconnect_failure", {})
+    monkeypatch.setattr(folders, "get_client", lambda account=None: client)
+
+    result = await folders.get_folder(folder_id=2, account=None)
+
+    assert client.connected, "get_folder must recover disconnected Telegram client"
+    assert client.calls == ["disconnect", "connect", "request"]
+    assert json.loads(result)["id"] == 2

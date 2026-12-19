@@ -1,0 +1,145 @@
+name: Release and publish documentation
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-release
+  queue: max
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  lint:
+    uses: ./.github/workflows/python-lint-format.yml
+
+  docker:
+    uses: ./.github/workflows/docker-build.yml
+
+  merged-pr:
+    name: Identify the merged pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.lookup.outputs.number }}
+    steps:
+      - id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          select_merge='
+            flatten
+            | map(select(.merged_at and .base.ref == "main" and .merge_commit_sha == $sha))
+            | first.number // empty
+          '
+          pulls="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")"
+          number="$(jq -r --arg sha "$GITHUB_SHA" "$select_merge" <<< "$pulls")"
+          if [[ -z "$number" ]]; then
+            echo "Checking closed pull requests on main for merge commit $GITHUB_SHA."
+            pulls="$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=closed -f base=main -f sort=updated -f direction=desc -F per_page=100)"
+            number="$(jq -r --arg sha "$GITHUB_SHA" "$select_merge" <<< "$pulls")"
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: [merged-pr, tests, lint, docker]
+    if: needs.merged-pr.outputs.number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      commit: ${{ steps.publish.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_BOT_SSH_KEY }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v5
+      - name: Update main, tag the release and generate release notes
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_AUTHOR_NAME: 'github-actions[bot]'
+          GIT_AUTHOR_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com'
+          GIT_COMMITTER_NAME: 'github-actions[bot]'
+          GIT_COMMITTER_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com'
+        run: python scripts/release.py
+
+  docs:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    uses: ./.github/workflows/docs.yml
+    with:
+      commit: ${{ needs.release.outputs.commit }}
+      tag: ${{ needs.release.outputs.tag }}
+
+  deploy:
+    name: Publish to Cloudflare Pages
+    needs: [release, docs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ needs.release.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.release.outputs.commit }}
+    steps:
+      - name: Check that this is the latest published release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [[ "$latest" == "$RELEASE_TAG" ]]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping $RELEASE_TAG because $latest is the latest published release."
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.deploy == 'true'
+        with:
+          name: docs-site
+          path: site/
+      - uses: actions/setup-node@v4
+        if: steps.version.outputs.deploy == 'true'
+        with:
+          node-version: '24'
+      - name: Install Wrangler
+        if: steps.version.outputs.deploy == 'true'
+        run: npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/docs-deploy" wrangler@4.169.1
+      - name: Upload production documentation
+        if: steps.version.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          "$RUNNER_TEMP/docs-deploy/node_modules/.bin/wrangler" pages deploy site \
+            --project-name telegram-mcp-docs --branch main \
+            --commit-hash "$RELEASE_COMMIT" --commit-message "$RELEASE_TAG"
+      - name: Verify the published tag and commit
+        if: steps.version.outputs.deploy == 'true'
+        run: |
+          for attempt in {1..12}; do
+            if curl --fail --silent --show-error --max-time 10 \
+              "https://docs.telegram-mcp.com/release.json?commit=$RELEASE_COMMIT" |
+              jq -e --arg tag "$RELEASE_TAG" --arg sha "$RELEASE_COMMIT" \
+                '.tag == $tag and .commit == $sha and .tool_count > 0'; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The public docs do not report $RELEASE_TAG ($RELEASE_COMMIT)."
+          exit 1

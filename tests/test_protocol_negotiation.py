@@ -65,6 +65,32 @@ def test_sdk_runtime_patch_applied():
     assert "2026-07-28" in mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS
 
 
+def test_sdk_version_registration_handles_different_module_registries(monkeypatch):
+    import mcp.client.session
+    import mcp.server.session
+    import mcp.server.streamable_http
+
+    from telegram_mcp.transport import protocol
+
+    registry = [DEFAULT_PROTOCOL_VERSION]
+    monkeypatch.setattr(mcp.client.session, "SUPPORTED_PROTOCOL_VERSIONS", registry, raising=False)
+    monkeypatch.setattr(
+        mcp.server.session, "SUPPORTED_PROTOCOL_VERSIONS", (DEFAULT_PROTOCOL_VERSION,)
+    )
+    monkeypatch.delattr(mcp.server.streamable_http, "SUPPORTED_PROTOCOL_VERSIONS")
+    monkeypatch.setattr(protocol, "_COMPATIBILITY_INSTALLED", False)
+    # Registration can be exercised again without wrapping SDK request handlers twice.
+    monkeypatch.setattr(protocol, "_install_silent_request_cancel", lambda: None)
+    monkeypatch.setattr(protocol, "_install_modern_results", lambda: None)
+
+    install_protocol_compatibility()
+
+    assert mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS is registry
+    assert registry == [DEFAULT_PROTOCOL_VERSION, LATEST_PROTOCOL_VERSION]
+    assert mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS == list(SUPPORTED_PROTOCOL_VERSIONS)
+    assert not hasattr(mcp.server.streamable_http, "SUPPORTED_PROTOCOL_VERSIONS")
+
+
 def test_server_module_exports():
     """Verify telegram_mcp.server public module exports."""
     assert server.get_server() is mcp
@@ -188,7 +214,160 @@ def test_http_transport_options_preflight():
         assert response.status_code == 204
         assert response.headers.get("mcp-protocol-version") == "2026-07-28"
         assert "OPTIONS" in response.headers.get("allow", "")
-        assert response.headers.get("access-control-allow-origin") == "*"
+        # Never a wildcard: no Origin, no CORS grant (#378).
+        assert "access-control-allow-origin" not in response.headers
+
+
+_TOOLS_LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+_POST_HEADERS = {
+    "MCP-Protocol-Version": "2026-07-28",
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+}
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("OPTIONS", "/mcp"),
+        ("GET", "/mcp"),
+        ("POST", "/mcp"),
+        ("PUT", "/upload/x?exp=1&sig=x"),
+        ("GET", "/media/x?exp=1&sig=x"),
+    ],
+)
+def test_http_transport_rejects_cross_origin_requests(method, path):
+    """CWE-942 (#378): a web page on another origin must not reach the server at all."""
+    app = create_streamable_http_app(mcp)
+    with TestClient(app, base_url="http://localhost:8765") as client:
+        headers = dict(_POST_HEADERS, Origin="https://evil.example")
+        kwargs = {"json": _TOOLS_LIST} if method == "POST" else {}
+        response = client.request(method, path, headers=headers, **kwargs)
+        assert response.status_code == 403
+        assert "access-control-allow-origin" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "origin", ["null", "http://localhost.evil.example", "http://localhost:80.evil"]
+)
+def test_http_transport_rejects_lookalike_origins(origin):
+    app = create_streamable_http_app(mcp)
+    with TestClient(app, base_url="http://localhost:8765") as client:
+        response = client.options("/mcp", headers={"Origin": origin})
+        assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_headers",
+    [
+        [(b"origin", b"https://evil.example"), (b"origin", b"http://localhost:3000")],
+        [(b"origin", b"https://evil.example"), (b"origin", b"")],
+        [(b"origin", b"")],
+        [(b"Origin", b"https://evil.example")],
+        [(b"origin", b"http://localhost:0")],
+        [(b"origin", b"http://localhost:65536")],
+        [(b"origin", b"http://localhost:\xb2")],
+    ],
+)
+async def test_http_transport_rejects_duplicate_empty_or_invalid_origin_headers(raw_headers):
+    app = create_streamable_http_app(mcp)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "OPTIONS",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": [(b"host", b"localhost:8765"), *raw_headers],
+    }
+    await app(scope, receive, send)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    assert start["status"] == 403
+    resp_header_names = {k.lower() for k, _ in start.get("headers", [])}
+    assert b"access-control-allow-origin" not in resp_header_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["OPTIONS", "GET"])
+async def test_http_transport_rejects_duplicate_protocol_version_headers(method):
+    app = create_streamable_http_app(mcp)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"localhost:8765"),
+            (b"accept", b"application/json"),
+            (b"mcp-protocol-version", b"1999-01-01"),
+            (b"mcp-protocol-version", b"2026-07-28"),
+        ],
+    }
+    await app(scope, receive, send)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    assert start["status"] == 400
+
+
+def test_http_transport_preflight_echoes_only_allowed_origin():
+    app = create_streamable_http_app(mcp)
+    with TestClient(app, base_url="http://localhost:8765") as client:
+        response = client.options("/mcp", headers={"Origin": "http://localhost:6274"})
+        assert response.status_code == 204
+        assert response.headers.get("access-control-allow-origin") == "http://localhost:6274"
+        assert "origin" in response.headers.get("vary", "").lower()
+
+
+def test_http_transport_allows_requests_without_origin():
+    """Non-browser MCP clients send no Origin header and keep working."""
+    app = create_streamable_http_app(mcp)
+    with TestClient(app, base_url="http://localhost:8765") as client:
+        response = client.post("/mcp", headers=_POST_HEADERS, json=_TOOLS_LIST)
+        assert response.status_code == 200
+
+
+def test_http_transport_honours_configured_allowed_origins(monkeypatch):
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    monkeypatch.setattr(
+        mcp.settings,
+        "transport_security",
+        TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["mcp.example.com"],
+            allowed_origins=["https://app.example.com"],
+        ),
+    )
+    app = create_streamable_http_app(mcp)
+    with TestClient(app, base_url="http://mcp.example.com") as client:
+        ok = client.options("/mcp", headers={"Origin": "https://app.example.com"})
+        assert ok.status_code == 204
+        assert ok.headers.get("access-control-allow-origin") == "https://app.example.com"
+        # Local origins are no longer implied once the operator names their own.
+        denied = client.options("/mcp", headers={"Origin": "http://localhost:3000"})
+        assert denied.status_code == 403
 
 
 def test_http_transport_discovery_get_probe():

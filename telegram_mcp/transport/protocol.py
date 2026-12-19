@@ -11,17 +11,10 @@ Supports MCP protocol versions:
 from __future__ import annotations
 
 import logging
+from importlib import import_module
 from typing import Final, Sequence
 
 logger = logging.getLogger(__name__)
-
-SUPPORTED_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-    "2025-11-25",
-    "2026-07-28",
-)
 
 HANDSHAKE_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
     "2024-11-05",
@@ -31,9 +24,12 @@ HANDSHAKE_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
 )
 
 MODERN_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = ("2026-07-28",)
+SUPPORTED_PROTOCOL_VERSIONS: Final[tuple[str, ...]] = (
+    HANDSHAKE_PROTOCOL_VERSIONS + MODERN_PROTOCOL_VERSIONS
+)
 
 DEFAULT_PROTOCOL_VERSION: Final[str] = "2025-11-25"
-LATEST_PROTOCOL_VERSION: Final[str] = "2026-07-28"
+LATEST_PROTOCOL_VERSION: Final[str] = SUPPORTED_PROTOCOL_VERSIONS[-1]
 OLDEST_SUPPORTED_VERSION: Final[str] = "2024-11-05"
 MCP_PROTOCOL_VERSION_HEADER: Final[str] = "mcp-protocol-version"
 
@@ -89,8 +85,8 @@ def install_protocol_compatibility() -> None:
     try:
         import mcp.shared.version
 
-        if "2026-07-28" not in mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS:
-            mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS.append("2026-07-28")
+        if LATEST_PROTOCOL_VERSION not in mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS:
+            mcp.shared.version.SUPPORTED_PROTOCOL_VERSIONS.append(LATEST_PROTOCOL_VERSION)
     except (ImportError, AttributeError) as exc:
         logger.debug("Could not patch mcp.shared.version: %s", exc)
 
@@ -101,50 +97,20 @@ def install_protocol_compatibility() -> None:
     except (ImportError, AttributeError) as exc:
         logger.debug("Could not patch mcp.types: %s", exc)
 
-    try:
-        import mcp.server.streamable_http
-
-        if hasattr(mcp.server.streamable_http, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.server.streamable_http.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.server.streamable_http.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.server.streamable_http: %s", exc)
-
-    try:
-        import mcp.server.session
-
-        if hasattr(mcp.server.session, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.server.session.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.server.session: %s", exc)
-
-    try:
-        import mcp.client.session
-
-        if hasattr(mcp.client.session, "SUPPORTED_PROTOCOL_VERSIONS"):
-            current = mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS
-            if "2026-07-28" not in current:
-                if isinstance(current, list):
-                    current.append("2026-07-28")
-                else:
-                    mcp.client.session.SUPPORTED_PROTOCOL_VERSIONS = list(
-                        SUPPORTED_PROTOCOL_VERSIONS
-                    )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Could not patch mcp.client.session: %s", exc)
+    for module_name in ("mcp.server.streamable_http", "mcp.server.session", "mcp.client.session"):
+        try:
+            module = import_module(module_name)
+            if not hasattr(module, "SUPPORTED_PROTOCOL_VERSIONS"):
+                continue
+            current = module.SUPPORTED_PROTOCOL_VERSIONS
+            if LATEST_PROTOCOL_VERSION in current:
+                continue
+            if isinstance(current, list):
+                current.append(LATEST_PROTOCOL_VERSION)
+            else:
+                module.SUPPORTED_PROTOCOL_VERSIONS = list(SUPPORTED_PROTOCOL_VERSIONS)
+        except (ImportError, AttributeError) as exc:
+            logger.debug("Could not patch %s: %s", module_name, exc)
 
     try:
         from telegram_mcp.transport.http import patch_fastmcp_streamable_http
@@ -153,5 +119,103 @@ def install_protocol_compatibility() -> None:
     except Exception as exc:
         logger.debug("Could not patch FastMCP streamable_http: %s", exc)
 
+    try:
+        _install_silent_request_cancel()
+        _install_modern_results()
+    except (ImportError, AttributeError) as exc:
+        logger.debug("Could not patch RequestResponder.cancel: %s", exc)
+
     _COMPATIBILITY_INSTALLED = True
     logger.info("MCP 2026-07-28 protocol compatibility installed successfully.")
+
+
+def _install_silent_request_cancel() -> None:
+    """Stop the SDK from answering requests the client cancelled.
+
+    mcp 1.x replies to a cancelled request with an error (code 0), but the spec
+    says the receiver should not respond (MUST NOT as of 2026-07-28). Strict
+    clients treat that reply as a protocol violation. mcp 2.x no longer sends
+    it, so this is only applied to 1.x.
+    """
+    from importlib.metadata import version
+
+    from mcp.shared.session import RequestResponder
+
+    if int(version("mcp").split(".")[0]) >= 2:
+        return
+
+    from mcp.server.lowlevel.server import Server
+
+    original_handle_request = Server._handle_request
+
+    async def handle_request(self, message, *args, **kwargs):
+        # Queued cancellation completes the responder before dispatch enters its scope.
+        if message._completed:
+            return
+        await original_handle_request(self, message, *args, **kwargs)
+
+    async def cancel(self) -> None:
+        if not self._cancel_scope:
+            raise RuntimeError("No active cancel scope")
+
+        self._cancel_scope.cancel()
+        self._completed = True
+
+    Server._handle_request = handle_request
+    RequestResponder.cancel = cancel
+
+
+def _install_modern_results() -> None:
+    """Add MCP 2026-07-28 response fields missing from our current SDK 1.x.
+
+    Modern clients such as OpenCode reject replies without resultType and the
+    required cache hints (ttlMs and cacheScope). Add them for modern requests
+    while leaving older clients' replies unchanged.
+
+    Remove this patch after migrating to MCP SDK 2.0+, which adds these fields itself.
+    """
+    from importlib.metadata import version
+
+    if int(version("mcp").split(".")[0]) >= 2:
+        return
+
+    from mcp.shared.session import RequestResponder
+    from mcp.server.session import ServerSession
+    from mcp.types import ErrorData
+
+    original_respond = RequestResponder.respond
+
+    async def respond(self, response):
+        if isinstance(self._session, ServerSession) and not isinstance(response, ErrorData):
+            from telegram_mcp.event_protocol import EVENT_TRANSPORT
+
+            request = getattr(self.message_metadata, "request_context", None)
+            if request is not None:
+                requested_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
+                modern = requested_version in MODERN_PROTOCOL_VERSIONS
+            else:
+                params = self._session.client_params
+                modern = getattr(params, "protocolVersion", None) in MODERN_PROTOCOL_VERSIONS
+                modern = modern or getattr(self._session, "_telegram_modern", False)
+            if modern and EVENT_TRANSPORT.get() != "sse":
+                # SDK 1.x result models predate the required modern response discriminator.
+                result = getattr(response, "root", response)
+                fields = {"resultType": getattr(result, "resultType", "complete")}
+                if self.request.root.method in {
+                    "server/discover",
+                    "tools/list",
+                    "prompts/list",
+                    "resources/list",
+                    "resources/templates/list",
+                    "resources/read",
+                }:
+                    fields.update(ttlMs=0, cacheScope="private")
+                if hasattr(response, "root"):
+                    response = response.model_copy(
+                        update={"root": response.root.model_copy(update=fields)}
+                    )
+                else:
+                    response = response.model_copy(update=fields)
+        await original_respond(self, response)
+
+    RequestResponder.respond = respond

@@ -1,37 +1,29 @@
 name: Python Lint & Format Check
 
 on:
-  push:
-    branches: [ main ]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_call:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-and-format:
     name: Check Linting & Formatting
     runs-on: ubuntu-latest
-
     steps:
-      - name: Check out repository code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: '3.11'
-          cache: 'pip'
-
-      - name: Install dependencies
+          python-version: '3.13'
+          enable-cache: true
+      - name: Run the Python commit hooks across the repository
         run: |
-          python -m pip install --upgrade pip
-          pip install black flake8
-
-      - name: Lint with Flake8
-        run: |
-          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-          flake8 . --count --exit-zero --statistics
-
-      - name: Check formatting with Black
-        run: |
-          black --check .
+          uv run --locked pre-commit run black --all-files --show-diff-on-failure
+          uv run --locked pre-commit run flake8 --all-files --show-diff-on-failure

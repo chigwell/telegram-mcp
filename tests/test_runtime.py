@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import os
 import sys
@@ -11,7 +10,18 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData, ToolAnnotations
-from telethon.tl.types import Channel, Chat, PeerUser, User
+from telethon.sessions import MemorySession, SQLiteSession
+from telethon.tl.types import (
+    Channel,
+    Chat,
+    MessageReactions,
+    PeerUser,
+    ReactionCount,
+    ReactionCustomEmoji,
+    ReactionEmoji,
+    ReactionPaid,
+    User,
+)
 
 import main
 from telegram_mcp import runtime
@@ -183,6 +193,8 @@ def test_get_exposed_tools_mode_rejects_empty_allowlist():
         ("read-only-read_tool", "read-only-read_tool"),
         ("read-only+send_tool-read_tool", "read-only+send_tool-read_tool"),
         ("read-only+send_tool,write_tool-read_tool,", "read-only+send_tool,write_tool-read_tool"),
+        ("none+send_tool", "none+send_tool"),
+        (" NONE+ read_tool , send_tool , ", "none+read_tool,send_tool"),
     ],
 )
 def test_get_exposed_tools_mode_normalises(value, expected):
@@ -200,13 +212,37 @@ def test_parse_exposed_tools_mode_reads_env(monkeypatch):
 
 @pytest.mark.parametrize(
     "value",
-    ["", "none", "allx", "read-onlyx", "read_only", "readonly-write_tool", "-write_tool"],
+    ["", "allx", "read-onlyx", "read_only", "readonly-write_tool", "-write_tool"],
 )
 def test_get_exposed_tools_mode_rejects_unknown_base(value):
     with pytest.raises(SystemExit) as excinfo:
         runtime._get_exposed_tools_mode(value)
 
-    assert "Expected one of: all, read-only." in str(excinfo.value)
+    assert "Expected one of: all, read-only, none+tool,tool." in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["none", "none-read_tool"])
+def test_get_exposed_tools_mode_rejects_none_without_allowlist(value):
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode(value)
+
+    assert "requires a '+tool,tool' allowlist" in str(excinfo.value)
+
+
+def test_get_exposed_tools_mode_rejects_empty_none_allowlist():
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode("none+")
+
+    assert "at least one tool" in str(excinfo.value)
+
+
+def test_get_exposed_tools_mode_rejects_exclusions_with_none():
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode("none+send_tool-write_tool")
+
+    message = str(excinfo.value)
+    assert "cannot be used with none" in message
+    assert "underscores" in message
 
 
 @pytest.mark.parametrize("value", ["all-", "read-only-", "read-only+send_tool-", "all- , "])
@@ -400,6 +436,39 @@ def test_apply_exposed_tools_exclusions_on_registered_tools(mode):
     assert _tool_names(server) == base_exposed - set(selected.exclusions)
     assert sorted(excluded) == sorted(selected.exclusions)
     assert set(hidden) == before - base_exposed
+
+
+def test_apply_exposed_tools_none_allowlist_exposes_only_named_tools():
+    server = _synthetic_mcp_with_two_writes()
+
+    result = runtime._apply_exposed_tools_mode(server, "none+send_tool")
+
+    assert _tool_names(server) == {"send_tool"}
+    assert sorted(result.hidden) == ["read_tool", "write_tool"]
+    assert result.excluded == []
+
+
+def test_apply_exposed_tools_none_allowlist_rejects_unknown_tool():
+    server = _synthetic_mcp_with_two_writes()
+
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._apply_exposed_tools_mode(server, "none+send_mesage")
+
+    assert "send_mesage" in str(excinfo.value)
+    assert _tool_names(server) == {"read_tool", "write_tool", "send_tool"}
+
+
+def test_apply_exposed_tools_none_allowlist_on_registered_tools():
+    server = _copy_of_registered_tools()
+    before = _tool_names(server)
+
+    hidden, excluded = runtime._apply_exposed_tools_mode(
+        server, "none+search_public_chats,save_draft"
+    )
+
+    assert _tool_names(server) == {"search_public_chats", "save_draft"}
+    assert set(hidden) == before - {"search_public_chats", "save_draft"}
+    assert excluded == []
 
 
 def _synthetic_mcp_with_file_tools():
@@ -822,6 +891,9 @@ class _ConnectivityClient:
         self.calls.append("start")
         self.authorized = True
 
+    async def catch_up(self):
+        self.calls.append("catch_up")
+
     async def __call__(self, _request):
         self.calls.append("ping")
         if self.ping_error:
@@ -836,7 +908,13 @@ async def test_ensure_connected_reconnects_disconnected_client(monkeypatch):
 
     await runtime.ensure_connected(client)
 
-    assert client.calls == ["is_connected", "disconnect", "connect", "is_user_authorized"]
+    assert client.calls == [
+        "is_connected",
+        "disconnect",
+        "connect",
+        "is_user_authorized",
+        "catch_up",
+    ]
     assert runtime._last_conn_verified[id(client)] > 0
 
 
@@ -850,6 +928,7 @@ async def test_force_reconnect_never_starts_interactive_login(monkeypatch):
 
     assert "session_string_generator.py" in str(excinfo.value)
     assert "start" not in client.calls
+    assert "catch_up" not in client.calls
     # The unauthorized connection is dropped so the next tool call reconnects
     # and reports the same error instead of reusing a half-open session.
     assert client.calls == ["disconnect", "connect", "is_user_authorized", "disconnect"]
@@ -875,7 +954,7 @@ async def test_ensure_connected_pings_and_reconnects_on_failed_ping(monkeypatch)
     await runtime.ensure_connected(client)
 
     assert "ping" in client.calls
-    assert client.calls[-3:] == ["disconnect", "connect", "is_user_authorized"]
+    assert client.calls[-4:] == ["disconnect", "connect", "is_user_authorized", "catch_up"]
 
 
 @pytest.mark.asyncio
@@ -957,6 +1036,8 @@ async def test_force_reconnect_times_out_instead_of_hanging(monkeypatch):
     with pytest.raises(RuntimeError, match="timed out"):
         await runtime._force_reconnect(client)
 
+    assert "catch_up" not in client.calls
+
 
 @pytest.mark.asyncio
 async def test_force_reconnect_reports_burned_session(monkeypatch):
@@ -1011,6 +1092,21 @@ async def test_resolve_input_entity_retries_after_connection_error(monkeypatch):
 
     assert await runtime.resolve_input_entity("chat", client) == "input:chat"
     assert client.dialogs_loaded == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_input_entity_falls_back_to_marked_id_after_reconnect(monkeypatch):
+    async def noop(_client):
+        return None
+
+    client = _ResolvingClient(
+        "input", [ConnectionError(), ValueError("cold cache"), ValueError("still cold")]
+    )
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+
+    assert await runtime.resolve_input_entity(123, client) == "input:-1000000000123"
+    assert client.dialogs_loaded == 1
+    assert client.calls == [123, 123, 123, -1000000000123]
 
 
 def test_marked_id_candidates_only_for_positive_integers():
@@ -1205,6 +1301,64 @@ def test_message_formatting_sender_and_engagement_helpers():
     assert runtime.get_engagement_dict(message) == {"views": 10, "forwards": 2, "reactions": 3}
     assert runtime.get_engagement_info(SimpleNamespace()) == ""
     assert runtime.get_engagement_dict(SimpleNamespace()) is None
+
+
+@pytest.mark.parametrize(
+    ("message", "expected", "text"),
+    [
+        (
+            SimpleNamespace(views=0, forwards=0),
+            {"views": 0, "forwards": 0},
+            " | views:0, forwards:0",
+        ),
+        (SimpleNamespace(reactions=SimpleNamespace()), {"reactions": 0}, " | reactions:0"),
+        (SimpleNamespace(views=None, forwards=4), {"forwards": 4}, " | forwards:4"),
+    ],
+)
+def test_engagement_formats_preserve_zero_and_missing_values(message, expected, text):
+    assert runtime.get_engagement_dict(message) == expected
+    assert runtime.get_engagement_info(message) == text
+
+
+def _reactions(*counts):
+    return MessageReactions(results=list(counts))
+
+
+@pytest.mark.parametrize(
+    ("reactions", "expected"),
+    [
+        (
+            _reactions(
+                ReactionCount(reaction=ReactionEmoji(emoticon="👍"), count=4),
+                ReactionCount(reaction=ReactionEmoji(emoticon="🔥"), count=2, chosen_order=0),
+            ),
+            {"reactions": 6, "my_reaction": "🔥"},
+        ),
+        (
+            _reactions(
+                ReactionCount(
+                    reaction=ReactionCustomEmoji(document_id=5368324170671202286),
+                    count=1,
+                    chosen_order=1,
+                ),
+                ReactionCount(reaction=ReactionEmoji(emoticon="❤"), count=3, chosen_order=0),
+                ReactionCount(reaction=ReactionPaid(), count=5, chosen_order=2),
+            ),
+            {"reactions": 9, "my_reaction": "❤ custom:5368324170671202286 paid"},
+        ),
+        (
+            _reactions(ReactionCount(reaction=ReactionEmoji(emoticon="👍"), count=4)),
+            {"reactions": 4},
+        ),
+    ],
+)
+def test_engagement_dict_reports_own_reactions(reactions, expected):
+    message = SimpleNamespace(reactions=reactions)
+    assert runtime.get_engagement_dict(message) == expected
+    if "my_reaction" in expected:
+        assert f"my_reaction:{expected['my_reaction']}" in runtime.get_engagement_info(message)
+    else:
+        assert "my_reaction" not in runtime.get_engagement_info(message)
 
 
 def test_log_and_format_error_returns_custom_and_generated_messages(caplog):
@@ -1817,6 +1971,27 @@ def test_resolve_session_path_special_cases():
     assert runtime._resolve_session_path(":memory:") == ":memory:"
     abs_path = os.path.abspath("some/path/my_session.session")
     assert runtime._resolve_session_path(abs_path) == abs_path
+
+
+def test_build_client_keeps_memory_session_in_memory(tmp_path, monkeypatch):
+    """':memory:' must not turn into a ':memory:.session' file; Windows cannot create one."""
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client(":memory:", "default")
+
+    assert type(client.session) is MemorySession
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_build_client_named_session_is_still_a_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client("named", "default")
+    try:
+        assert type(client.session) is SQLiteSession
+        assert client.session.filename.endswith("named.session")
+    finally:
+        client.session.close()
 
 
 def test_resolve_session_path_resolves_existing_in_project_root(tmp_path, monkeypatch):

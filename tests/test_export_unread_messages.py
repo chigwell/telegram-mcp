@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -101,35 +102,65 @@ def _summary(result):
 
 
 @pytest.mark.asyncio
-async def test_export_skips_chat_with_zero_unread(tmp_path, monkeypatch):
-    """Issue #296: unread_count == 0 must export nothing, not the whole history."""
+@pytest.mark.parametrize("resume", [True, False])
+async def test_export_unread_replaces_invalid_previous_json(monkeypatch, tmp_path, resume):
+    client = FakeExportClient()
+    _patch_export(monkeypatch, client, tmp_path)
+    out_file = tmp_path / "unread.json"
+    out_file.write_text("{invalid", encoding="utf-8")
+
+    result = await messages.export_unread_messages(
+        chat_ids=[], output_path=str(out_file), resume=resume
+    )
+
+    assert _summary(result)["status"] == "ok"
+    assert json.loads(out_file.read_text(encoding="utf-8")) == {"chats": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unread, available, calls",
+    [
+        (0, 150, []),  # Issue #296: never fetch the whole history for a read chat.
+        (100, 150, [(100, 0)]),
+        (101, 150, [(100, 0), (1, 100)]),
+        (101, 7, [(100, 0)]),
+        (101, 100, [(100, 0), (1, 100)]),
+    ],
+)
+async def test_export_unread_pages(tmp_path, monkeypatch, unread, available, calls):
     chat_id = -100123
-    history = [_fake_message(i, f"m{i}") for i in range(1, 351)]
+    history = [_fake_message(i) for i in range(available, 0, -1)]
     client = FakeExportClient(
-        dialogs=[_dialog(chat_id, unread_count=0)],
+        dialogs=[_dialog(chat_id, unread_count=unread)],
         messages_by_chat={chat_id: history},
     )
+    client.send_read_acknowledge = AsyncMock()
     _patch_export(monkeypatch, client, tmp_path)
 
     out = tmp_path / "out.json"
     result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
+
+    assert [(c["limit"], c["add_offset"]) for c in client.get_messages_calls] == calls
+    client.send_read_acknowledge.assert_not_awaited()
+    expected_ids = [msg.id for msg in history[:unread]]
     summary = _summary(result)
-
-    assert client.get_messages_calls == []
     assert summary["chats_processed"] == 1
-    assert summary["messages_exported"] == 0
-
-    data = json.loads(out.read_text(encoding="utf-8"))
-    chat_entry = data["chats"][str(chat_id)]
-    assert chat_entry["unread_count_at_export"] == 0
-    assert chat_entry["messages_exported"] == 0
-    assert chat_entry["messages"] == []
+    assert summary["messages_exported"] == len(expected_ids)
+    entry = json.loads(out.read_text(encoding="utf-8"))["chats"][str(chat_id)]
+    assert entry["unread_count_at_export"] == unread
+    assert entry["messages_exported"] == len(expected_ids)
+    assert [msg["id"] for msg in entry["messages"]] == expected_ids
 
 
 @pytest.mark.asyncio
-async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("include_media_metadata", [True, False])
+async def test_export_creates_output_file_with_messages(
+    tmp_path, monkeypatch, include_media_metadata
+):
     chat_id = -100123
     msgs = [_fake_message(1, "first"), _fake_message(2, "second")]
+    msgs[0].photo = object()
     client = FakeExportClient(
         dialogs=[_dialog(chat_id, unread_count=2)],
         messages_by_chat={chat_id: msgs},
@@ -137,7 +168,9 @@ async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
     _patch_export(monkeypatch, client, tmp_path)
 
     out = tmp_path / "out.json"
-    result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
+    result = await messages.export_unread_messages(
+        chat_ids=[chat_id], output_path=str(out), include_media_metadata=include_media_metadata
+    )
     summary = _summary(result)
 
     assert out.exists()
@@ -146,6 +179,10 @@ async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
     chat_entry = data["chats"][str(chat_id)]
     assert chat_entry["messages_exported"] == 2
     assert len(chat_entry["messages"]) == 2
+    if include_media_metadata:
+        assert chat_entry["messages"][0]["media"] == "photo"
+    else:
+        assert "media" not in chat_entry["messages"][0]
     assert summary["messages_exported"] == 2
     assert summary["chats_processed"] == 1
 
@@ -339,3 +376,28 @@ async def test_export_relative_path_resolves_under_first_root(tmp_path, monkeypa
     out = tmp_path / "exports" / "out.json"
     assert out.exists()
     assert summary["output_path"] == str(out.resolve())
+
+
+@pytest.mark.asyncio
+async def test_export_passes_numeric_string_ids_to_resolver_as_int(tmp_path, monkeypatch):
+    # Numeric chat_ids sent as strings must reach resolve_entity as ints:
+    # Telethon treats a str as a username/phone and fails to find the chat.
+    chat_id = -100123
+    client = FakeExportClient(dialogs=[_dialog(chat_id, unread_count=0)])
+    _patch_export(monkeypatch, client, tmp_path)
+    seen = []
+
+    async def strict_resolve(raw_id, cl):
+        seen.append(raw_id)
+        return SimpleNamespace(id=raw_id)
+
+    monkeypatch.setattr(messages, "resolve_entity", strict_resolve)
+
+    summary = _summary(
+        await messages.export_unread_messages(
+            chat_ids=[str(chat_id)], output_path=str(tmp_path / "out.json")
+        )
+    )
+
+    assert seen and all(value == chat_id and isinstance(value, int) for value in seen)
+    assert summary["chats_processed"] == 1

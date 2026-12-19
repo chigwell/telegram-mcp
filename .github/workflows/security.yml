@@ -1,0 +1,60 @@
+name: Security checks
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    name: Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.13'
+          enable-cache: true
+      - name: Check shipped code with Bandit
+        run: >-
+          uv run --locked --only-group security bandit -q -r
+          --severity-level high --confidence-level high
+          telegram_mcp main.py sanitize.py migrate_session.py session_string_generator.py
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+          cache: true
+      - name: Check new Critical dependency advisories
+        shell: bash
+        run: |
+          audit="$RUNNER_TEMP/dependency-audit"
+          mkdir -p "$audit/base" "$audit/current"
+          cp uv.lock "$audit/current/uv.lock"
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            # Parent one of GitHub's tested merge commit is its exact base.
+            git show HEAD^1:uv.lock > "$audit/base/uv.lock"
+          else
+            cp uv.lock "$audit/base/uv.lock"
+          fi
+          trivy fs --download-db-only
+          scan=(trivy fs --skip-db-update --scanners vuln --include-dev-deps
+                --list-all-pkgs --severity HIGH,CRITICAL --format json)
+          "${scan[@]}" --output "$audit/current.json" "$audit/current"
+          baseline="$audit/current.json"
+          if ! cmp -s "$audit/base/uv.lock" "$audit/current/uv.lock"; then
+            baseline="$audit/base.json"
+            "${scan[@]}" --output "$baseline" "$audit/base"
+          fi
+          python3 scripts/check_dependency_audit.py "$baseline" "$audit/base/uv.lock" \
+            "$audit/current.json" "$audit/current/uv.lock" | tee -a "$GITHUB_STEP_SUMMARY"

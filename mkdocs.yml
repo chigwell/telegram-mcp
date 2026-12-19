@@ -1,0 +1,39 @@
+site_name: Telegram MCP
+site_description: Installation, configuration, and tool reference for Telegram MCP.
+site_url: https://docs.telegram-mcp.com/
+repo_name: chigwell/telegram-mcp
+repo_url: https://github.com/chigwell/telegram-mcp
+
+theme:
+  name: shadcn
+  custom_dir: docs_theme
+  show_stargazers: false
+  hide_source_files: true
+
+plugins:
+  - search
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - codehilite:
+      guess_lang: false
+
+extra_css:
+  - styles/telegram.css
+
+nav:
+  - index.md
+  - Getting started: getting-started.md
+  - Configuration: configuration.md
+  - MCP tools: reference/index.md
+  - Releases: releases/index.md
+
+not_in_nav: |
+  /reference/*
+  /releases/page-*.md
+
+validation:
+  links:
+    not_found: warn
+    anchors: warn

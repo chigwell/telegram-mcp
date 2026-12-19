@@ -24,7 +24,13 @@ from telegram_mcp.runtime import (
     validate_id,
     with_account,
 )
-from telegram_mcp.tools.custom_emoji import extract_pack_short_name, image_format
+from telegram_mcp.tools.custom_emoji import (
+    extract_pack_short_name,
+    get_custom_emoji_pack,
+    get_custom_emoji_packs,
+    image_format,
+    preview_custom_emoji,
+)
 
 PACK_CACHE_TTL_SECONDS = 600.0
 INSTALLED_SETS_CACHE_TTL_SECONDS = 600.0

@@ -21,6 +21,11 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+# Message bodies are read back by tools that already bound the result size, so
+# the generic 4 KiB limit only cut long posts and hid the end of the message (#452).
+# Keep it in one place so every read path agrees.
+MESSAGE_BODY_MAX_LENGTH = 16384
+
 # Zero-width and invisible Unicode characters that can be used to hide content
 _INVISIBLE_CHARS = re.compile(
     "["
@@ -135,12 +140,13 @@ def sanitize_user_content(
 def sanitize_name(text: Optional[str], max_length: int = 256) -> str:
     """Sanitize a display name (username, chat title, sender name).
 
-    Names should be single-line, so newlines are stripped entirely
-    in addition to the standard sanitization.
+    Names should be single-line, so whitespace controls are replaced by a space
+    in addition to the standard sanitization: a tab would otherwise break the
+    " | " field layout of a formatted line.
     """
     result = sanitize_user_content(text, max_length=max_length)
     # Names must be single-line
-    result = result.replace("\n", " ").replace("\r", " ")
+    result = result.replace("\n", " ").replace("\r", " ").replace("\t", " ")
     # Collapse multiple spaces that might result from newline replacement
     result = re.sub(r" {2,}", " ", result).strip()
     return result
@@ -152,11 +158,13 @@ def sanitize_dict(data: Any) -> Any:
     Use this for raw Telegram API responses (e.g. to_dict()) where
     user-controlled content can appear at any nesting depth. Bytes are
     decoded (UTF-8, replacing errors) and sanitized as text, matching how
-    they are later serialized to JSON.
+    they are later serialized to JSON. Tuples are walked too and come back as
+    lists: they serialize to JSON arrays, so leaving them untouched would let a
+    nested string skip sanitization entirely.
     """
     if isinstance(data, dict):
         return {k: sanitize_dict(v) for k, v in data.items()}
-    if isinstance(data, list):
+    if isinstance(data, (list, tuple)):
         return [sanitize_dict(item) for item in data]
     if isinstance(data, bytes):
         # Decode at the sanitization point: _json_default only decodes at

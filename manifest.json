@@ -3,7 +3,7 @@
   "manifest_version": "0.4",
   "name": "telegram-mcp",
   "display_name": "Telegram",
-  "version": "2.0.1",
+  "version": "3.5.36",
   "description": "Read, search and send Telegram messages from your own account via Telethon",
   "author": {
     "name": "chigwell"
@@ -54,7 +54,7 @@
     "allowed_chat_ids": {
       "type": "string",
       "title": "Allowed chats",
-      "description": "Optional comma-separated chat IDs or @usernames. When set, every other chat is hidden from Claude.",
+      "description": "Optional comma-separated chat IDs or @usernames. When set, every other chat is hidden from Claude. Use marked IDs: groups as -4567, channels/supergroups as -100123456789; a bare positive number means a user.",
       "required": false,
       "default": ""
     },
@@ -69,7 +69,7 @@
   "compatibility": {
     "platforms": ["darwin", "linux", "win32"],
     "runtimes": {
-      "python": ">=3.10"
+      "python": ">=3.11"
     }
   },
   "keywords": ["telegram", "telethon", "messaging", "chat"],

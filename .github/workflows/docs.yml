@@ -1,0 +1,60 @@
+name: Documentation
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      commit:
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build MkDocs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v5
+      - name: Fetch published GitHub releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          gh api graphql --paginate --slurp \
+            -f owner="$GITHUB_REPOSITORY_OWNER" -f name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner: String!, $name: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+                  nodes { tag_name: tagName name published_at: publishedAt draft: isDraft prerelease: isPrerelease }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }' | jq -e --arg tag "$RELEASE_TAG" '
+              [.[] | .data.repository.releases.nodes[] | select(.draft == false and .published_at != null)]
+              | if $tag == "" or any(.[]; .tag_name == $tag) then .
+                else error("Published release is missing from GitHub release history: \($tag)") end
+            ' > "$RUNNER_TEMP/releases.json"
+      - name: Export MCP tools and build HTML
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: uv run --locked --python 3.11 --no-dev --group docs python scripts/build_docs.py --tag "$RELEASE_TAG" --releases "$RUNNER_TEMP/releases.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs-site
+          path: site/
+          if-no-files-found: error

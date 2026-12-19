@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, List, Optional
 
 from telethon.tl import functions, types
-from telethon.tl.types import Channel, Chat, User
+from telethon.tl.types import User
 
 AVATAR_SOURCE = "avatars"
 MESSAGE_SOURCE = "messages"
@@ -48,7 +48,8 @@ def validate_source(source: str) -> str:
     return normalised_source
 
 
-def _current_photo_id(entity: Any) -> Optional[int]:
+def current_avatar_id(entity: Any) -> Optional[int]:
+    """Read the current avatar ID from the peer's photo metadata."""
     entity_photo = getattr(entity, "photo", None)
     return getattr(entity_photo, "photo_id", None)
 
@@ -57,19 +58,31 @@ def _peer_supports_native_avatar_history(entity: Any) -> bool:
     return isinstance(entity, User)
 
 
-async def _list_user_avatar_references(client, entity, limit: int) -> List[PhotoReference]:
-    retrieved = await client(
-        functions.photos.GetUserPhotosRequest(user_id=entity, offset=0, max_id=0, limit=limit)
+async def fetch_user_photo_page(client, user, limit: int, *, offset: int = 0):
+    """Fetch one page of a user's avatars in Telegram's profile order."""
+    return await client(
+        functions.photos.GetUserPhotosRequest(user_id=user, offset=offset, max_id=0, limit=limit)
     )
-    current_photo_id = _current_photo_id(entity)
+
+
+def _avatar_reference(
+    photo: Any, current_photo_id: Optional[int], *, date_source: Any
+) -> PhotoReference:
+    """Describe an avatar using the timestamp from its history entry."""
+    identifier = photo.id
+    return PhotoReference(
+        identifier=identifier,
+        photo=photo,
+        is_current=identifier == current_photo_id,
+        taken_at=getattr(date_source, "date", None),
+    )
+
+
+async def _list_user_avatar_references(client, entity, limit: int) -> List[PhotoReference]:
+    retrieved = await fetch_user_photo_page(client, entity, limit)
+    current_photo_id = current_avatar_id(entity)
     return [
-        PhotoReference(
-            identifier=photo.id,
-            photo=photo,
-            is_current=photo.id == current_photo_id,
-            taken_at=getattr(photo, "date", None),
-        )
-        for photo in retrieved.photos
+        _avatar_reference(photo, current_photo_id, date_source=photo) for photo in retrieved.photos
     ]
 
 
@@ -77,22 +90,25 @@ async def _list_chat_avatar_references(client, entity, limit: int) -> List[Photo
     service_messages = await client.get_messages(
         entity, limit=limit, filter=types.InputMessagesFilterChatPhotos()
     )
-    current_photo_id = _current_photo_id(entity)
+    current_photo_id = current_avatar_id(entity)
 
     references: List[PhotoReference] = []
     for message in service_messages:
         changed_photo = getattr(getattr(message, "action", None), "photo", None)
         if changed_photo is None:
             continue
-        references.append(
-            PhotoReference(
-                identifier=changed_photo.id,
-                photo=changed_photo,
-                is_current=changed_photo.id == current_photo_id,
-                taken_at=getattr(message, "date", None),
-            )
-        )
+        references.append(_avatar_reference(changed_photo, current_photo_id, date_source=message))
     return references
+
+
+def _message_photo_reference(message: Any, photo: Any) -> PhotoReference:
+    return PhotoReference(
+        identifier=message.id,
+        photo=photo,
+        is_current=False,
+        taken_at=getattr(message, "date", None),
+        caption=getattr(message, "message", "") or "",
+    )
 
 
 async def _list_message_photo_references(client, entity, limit: int) -> List[PhotoReference]:
@@ -100,13 +116,7 @@ async def _list_message_photo_references(client, entity, limit: int) -> List[Pho
         entity, limit=limit, filter=types.InputMessagesFilterPhotos()
     )
     return [
-        PhotoReference(
-            identifier=message.id,
-            photo=message.photo,
-            is_current=False,
-            taken_at=getattr(message, "date", None),
-            caption=getattr(message, "message", "") or "",
-        )
+        _message_photo_reference(message, message.photo)
         for message in photo_messages
         if getattr(message, "photo", None) is not None
     ]
@@ -138,13 +148,7 @@ async def find_photo_reference(
         photo = getattr(message, "photo", None)
         if photo is None:
             return None
-        return PhotoReference(
-            identifier=message.id,
-            photo=photo,
-            is_current=False,
-            taken_at=getattr(message, "date", None),
-            caption=getattr(message, "message", "") or "",
-        )
+        return _message_photo_reference(message, photo)
 
     references = await list_photo_references(client, entity, resolved_source, search_depth)
     if not references:
@@ -157,11 +161,12 @@ async def find_photo_reference(
 
 def _thumbnail_size_index(photo: Any) -> Optional[int]:
     available_sizes = getattr(photo, "sizes", None) or []
-    widths = [(index, getattr(size, "w", 0) or 0) for index, size in enumerate(available_sizes)]
-    within_target = [index for index, width in widths if 0 < width <= THUMBNAIL_TARGET_PIXELS]
-    if within_target:
-        return within_target[-1]
-    return None
+    selected_index = None
+    for index, size in enumerate(available_sizes):
+        width = getattr(size, "w", 0) or 0
+        if 0 < width <= THUMBNAIL_TARGET_PIXELS:
+            selected_index = index
+    return selected_index
 
 
 async def download_photo_bytes(
@@ -175,10 +180,3 @@ async def download_photo_bytes(
             if downloaded:
                 return downloaded
     return await client.download_media(reference.photo, file=bytes)
-
-
-def peer_supports_source(entity: Any, source: str) -> bool:
-    """Whether the peer can serve the source at all, used to explain empty results."""
-    if validate_source(source) == MESSAGE_SOURCE:
-        return isinstance(entity, (Chat, Channel, User))
-    return True

@@ -66,6 +66,7 @@ def _draw_cell(
     cell_edge: int = CELL_EDGE_PIXELS,
     label_strip: int = LABEL_STRIP_PIXELS,
     label_font_pixels: int = LABEL_FONT_PIXELS,
+    font=None,
 ):
     left, top = origin
     try:
@@ -86,7 +87,7 @@ def _draw_cell(
     draw.text(
         (left + 5, strip_top + 3),
         label,
-        font=_load_label_font(ImageFont, label_font_pixels),
+        font=font if font is not None else _load_label_font(ImageFont, label_font_pixels),
         fill=LABEL_FOREGROUND,
     )
 
@@ -125,6 +126,7 @@ def build_contact_sheet(
         GRID_BACKGROUND,
     )
     draw = ImageDraw.Draw(sheet)
+    font = _load_label_font(ImageFont, label_font_pixels)
 
     for position, (image_bytes, label) in enumerate(materialised_tiles):
         origin = (
@@ -142,6 +144,7 @@ def build_contact_sheet(
             cell_edge=cell_edge,
             label_strip=label_strip,
             label_font_pixels=label_font_pixels,
+            font=font,
         )
 
     rendered = io.BytesIO()
