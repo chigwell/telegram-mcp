@@ -455,7 +455,9 @@ async def test_group_queues_are_isolated_and_shared_only_on_request(monkeypatch)
     assert one["text"] == "first"
     empty = json.loads(await events.wait_for_chat_message(-100, account="first", timeout=0))
     assert empty["event"] is False
-    shared = json.loads(await events.wait_for_chat_message(-100, account="first", shared_queue=True))
+    shared = json.loads(
+        await events.wait_for_chat_message(-100, account="first", shared_queue=True)
+    )
     assert shared["text"] == "second"
     assert shared["account"] == "second"
     empty = json.loads(await events.wait_for_chat_message(-100, account="second", timeout=0))
