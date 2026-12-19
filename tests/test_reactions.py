@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from telethon.tl import functions
+from telethon.tl import functions, types
 from telethon.tl.types import PeerUser, ReactionCustomEmoji, ReactionEmoji
 
 from telegram_mcp.tools import messages
@@ -112,3 +112,158 @@ async def test_invalid_custom_id_does_not_call_telegram(client):
 
     assert "Invalid custom reaction" in result
     assert client.requests == []
+
+
+def _peer_reaction(user_id):
+    return SimpleNamespace(
+        peer_id=PeerUser(user_id=user_id),
+        reaction=ReactionEmoji(emoticon="👍"),
+        date=datetime(2026, 9, 27, tzinfo=timezone.utc),
+    )
+
+
+class PagedReactionServer:
+    """A message with 120 reactions, served by Telegram 50 at a time."""
+
+    def __init__(self):
+        self.requests = []
+
+    async def get_messages(self, peer, ids):
+        return SimpleNamespace(reactions=SimpleNamespace(results=[SimpleNamespace(count=120)]))
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        if request.offset is None:
+            return types.messages.MessageReactionsList(
+                count=120,
+                reactions=[_peer_reaction(index) for index in range(50)],
+                chats=[],
+                users=[],
+                next_offset="50",
+            )
+        return types.messages.MessageReactionsList(
+            count=120,
+            reactions=[_peer_reaction(index) for index in range(50, 120)],
+            chats=[],
+            users=[],
+        )
+
+
+@pytest.mark.asyncio
+async def test_reaction_total_and_pages_beyond_the_server_cap(monkeypatch):
+    server = PagedReactionServer()
+    monkeypatch.setattr(messages, "get_client", lambda account=None: server)
+
+    async def resolve(chat_id, selected_client):
+        return "chat"
+
+    monkeypatch.setattr(messages, "resolve_input_entity", resolve)
+
+    result = json.loads(await messages.get_message_reactions(-1004358797279, 880, limit=120))
+
+    assert result["count"] == 120
+    assert len(result["reactions"]) == 120
+    assert [request.limit for request in server.requests] == [100, 70]
+    assert [request.offset for request in server.requests] == [None, "50"]
+
+
+class LimitClippingServer:
+    """120 reactions in total, answered with at most the requested limit."""
+
+    def __init__(self, total):
+        self.total = total
+        self.requests = []
+
+    async def get_messages(self, peer, ids):
+        return SimpleNamespace(
+            reactions=SimpleNamespace(results=[SimpleNamespace(count=self.total)])
+        )
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        start = int(request.offset or 0)
+        stop = min(start + request.limit, self.total)
+        page = dict(
+            count=self.total,
+            reactions=[_peer_reaction(index) for index in range(start, stop)],
+            chats=[],
+            users=[],
+        )
+        if stop < self.total:
+            page["next_offset"] = str(stop)
+        return types.messages.MessageReactionsList(**page)
+
+
+@pytest.mark.asyncio
+async def test_reaction_count_is_the_total_when_the_limit_truncates_the_list(monkeypatch):
+    server = LimitClippingServer(total=120)
+    monkeypatch.setattr(messages, "get_client", lambda account=None: server)
+
+    async def resolve(chat_id, selected_client):
+        return "chat"
+
+    monkeypatch.setattr(messages, "resolve_input_entity", resolve)
+
+    result = json.loads(await messages.get_message_reactions(-1004358797279, 880, limit=50))
+
+    assert result["count"] == 120
+    assert len(result["reactions"]) == 50
+    assert [request.limit for request in server.requests] == [50]
+    assert [request.offset for request in server.requests] == [None]
+
+
+def _install_budget(monkeypatch, waits=()):
+    """Record history-budget admissions and hand out the queued waits in order."""
+    calls = []
+    pending = list(waits)
+
+    def admit(account, category):
+        calls.append((account, category))
+        return pending.pop(0) if pending else None
+
+    monkeypatch.setattr(messages, "try_floodgate_budget_admission", admit)
+    return calls
+
+
+PAGED_ACCOUNT = {"acct": object()}
+
+
+@pytest.mark.asyncio
+async def test_each_additional_reaction_page_takes_a_history_budget_slot(monkeypatch):
+    server = PagedReactionServer()
+    monkeypatch.setattr(messages, "get_client", lambda account=None: server)
+    monkeypatch.setattr(messages, "clients", PAGED_ACCOUNT)
+
+    async def resolve(chat_id, selected_client):
+        return "chat"
+
+    monkeypatch.setattr(messages, "resolve_input_entity", resolve)
+    calls = _install_budget(monkeypatch)
+
+    result = json.loads(await messages.get_message_reactions(-1004358797279, 880, limit=120))
+
+    assert result["count"] == 120
+    assert len(result["reactions"]) == 120
+    assert len(server.requests) == 2
+    assert calls == [("acct", "history")]
+
+
+@pytest.mark.asyncio
+async def test_reaction_pagination_defers_when_the_history_budget_is_exhausted(monkeypatch):
+    server = PagedReactionServer()
+    monkeypatch.setattr(messages, "get_client", lambda account=None: server)
+    monkeypatch.setattr(messages, "clients", PAGED_ACCOUNT)
+
+    async def resolve(chat_id, selected_client):
+        return "chat"
+
+    monkeypatch.setattr(messages, "resolve_input_entity", resolve)
+    calls = _install_budget(monkeypatch, waits=[30.0])
+
+    result = await messages.get_message_reactions(-1004358797279, 880, limit=120)
+
+    assert len(server.requests) == 1
+    assert calls == [("acct", "history")]
+    assert "Rate limit exceeded (FloodGate)" in result
+    assert "get_message_reactions" in result
+    assert "30 seconds" in result
