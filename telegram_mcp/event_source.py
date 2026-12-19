@@ -262,13 +262,25 @@ def cursor(seq):
     return f"{_CURSOR_PREFIX}{events._event_boot}.{seq}"
 
 
+def event_log(args=None):
+    """The ring an event's records live in: read markers apart from messages."""
+    from telegram_mcp.tools import events
+
+    if args is not None and args.get("_event") == READ_EVENT_NAME:
+        return events._read_log
+    return events._event_log
+
+
 def earliest_replay_position(event_log, head):
     """Return the position before the first supplied event, or head for an empty window."""
     return event_log[0]["seq"] - 1 if event_log else head
 
 
-def position(value):
-    """Null starts at head; a lost buffer restarts at its oldest retained position."""
+def position(value, args=None):
+    """Null starts at head; a lost buffer restarts at its oldest retained position.
+
+    The oldest position is that of the event's own ring (see event_log).
+    """
     from telegram_mcp.tools import events
 
     if value is None:
@@ -279,7 +291,7 @@ def position(value):
     boot, number = match.groups()
     seq = int(number)
     head = events._event_seq
-    earliest = earliest_replay_position(events._event_log, head)
+    earliest = earliest_replay_position(event_log(args), head)
     if boot != events._event_boot or not earliest <= seq <= head:
         return earliest, True
     return seq, False
@@ -311,7 +323,8 @@ def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_
         raise EventError("maxEvents must be a positive integer.")
     limit = min(limit, 100)
     head = events._event_seq
-    earliest = earliest_replay_position(events._event_log, head)
+    records = event_log(args)
+    earliest = earliest_replay_position(records, head)
     gap = after < earliest
     after = max(after, earliest)
     selected = []
@@ -320,7 +333,7 @@ def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_
         if max_age is not None
         else None
     )
-    for record in events._event_log:
+    for record in records:
         seq = record["seq"]
         if seq <= after or seq > head:
             continue

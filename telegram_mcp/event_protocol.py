@@ -234,7 +234,7 @@ class EventProtocol:
     async def poll(self, params):
         args, max_age = await _stream_arguments(params, "poll")
         require_scope(args)
-        after, gap = position(params.get("cursor"))
+        after, gap = position(params.get("cursor"), args)
         from telegram_mcp.tools import events
 
         records, after, lost, more = read_page(
@@ -258,7 +258,7 @@ class EventProtocol:
         args, max_age = await _stream_arguments(params)
         context = self.server._mcp_server.request_context
         resume_cursor = params.get("cursor")
-        after_seq, gap = position(resume_cursor)
+        after_seq, gap = position(resume_cursor, args)
         replay_window = capture_replay_window(resume_cursor, max_age)
         heartbeat_ms = max(1, int(self.heartbeat_seconds * 1000))
         heartbeat_ms = min(heartbeat_ms, max(1000, params.get("heartbeatMs", heartbeat_ms)))

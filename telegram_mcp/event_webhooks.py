@@ -25,6 +25,7 @@ from telegram_mcp.event_source import (
     capture_replay_window,
     check_event_name,
     earliest_replay_position,
+    event_log,
     event_allowed,
     log_event,
     normalize_arguments,
@@ -235,7 +236,8 @@ class MessageSubscriptions:
                     continue
                 from telegram_mcp.tools import events
 
-                after = earliest_replay_position(events._event_log, events._event_seq)
+                records = event_log(row["arguments"])
+                after = earliest_replay_position(records, events._event_seq)
                 self._start_worker(sub_id, after, gap=True)
             self.store.save()
         except Exception:
@@ -305,7 +307,7 @@ class MessageSubscriptions:
         sub_id, name, arguments, delivery = await self.identity(params, True, principal)
         secret_key(delivery.get("secret"))
         resume_cursor = params.get("cursor")
-        after, gap = position(resume_cursor)
+        position(resume_cursor)  # Reject a malformed cursor before any state changes.
         max_age = replay_options(params)
         replay_window = capture_replay_window(resume_cursor, max_age)
         ttl = params.get("ttlMs", DEFAULT_TTL_MS)
@@ -324,6 +326,7 @@ class MessageSubscriptions:
                 else await normalize_arguments(arguments, name=name)
             )
             require_scope(bound)
+            after, gap = position(resume_cursor, bound)
             after, clipped = replay_start(bound, after, **replay_window)
             gap = gap or clipped
             if (
