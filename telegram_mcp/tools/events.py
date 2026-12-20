@@ -429,7 +429,11 @@ def _append_event(record: Dict[str, Any]) -> Dict[str, Any]:
     record = dict(record, seq=_event_seq)
     if not record.get("date"):
         record["date"] = datetime.now(timezone.utc).isoformat()
-    (_read_log if record.get("type") == "read" else _event_log).append(record)
+    log = _read_log if record.get("type") == "read" else _event_log
+    # The predecessor of the oldest retained record identifies actual eviction,
+    # even when sequence numbers from the other ring lie between records.
+    record["_previous_seq"] = log[-1]["seq"] if log else 0
+    log.append(record)
     signal, _event_signal = _event_signal, None
     if signal is not None:
         signal.set()
@@ -633,8 +637,7 @@ def _select_events(
 ) -> Tuple[list, bool]:
     """Events after `after_seq` for the target chat; and whether some were lost
     to the ring's bound (the caller then has to reconcile from history)."""
-    oldest = _event_log[0]["seq"] if _event_log else _event_seq + 1
-    gap = after_seq + 1 < oldest and after_seq < _event_seq
+    gap = bool(_event_log and after_seq < _event_log[0].get("_previous_seq", 0))
     label = canonical_account_label(account) if account is not None else None
     picked = []
     for rec in _event_log:

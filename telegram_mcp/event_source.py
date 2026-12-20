@@ -291,8 +291,10 @@ def position(value, args=None):
     boot, number = match.groups()
     seq = int(number)
     head = events._event_seq
-    earliest = earliest_replay_position(event_log(args), head)
-    if boot != events._event_boot or not earliest <= seq <= head:
+    records = event_log(args)
+    earliest = earliest_replay_position(records, head)
+    lost = bool(records and seq < records[0].get("_previous_seq", 0))
+    if boot != events._event_boot or seq > head or lost:
         return earliest, True
     return seq, False
 
@@ -325,8 +327,9 @@ def read_page(args, after, limit=100, *, max_age=None, replay_head=None, replay_
     head = events._event_seq
     records = event_log(args)
     earliest = earliest_replay_position(records, head)
-    gap = after < earliest
-    after = max(after, earliest)
+    gap = bool(records and after < records[0].get("_previous_seq", 0))
+    if gap:
+        after = earliest
     selected = []
     cutoff = (
         (time.time() if replay_time is None else replay_time) - max_age / 1000

@@ -253,3 +253,28 @@ async def test_messages_do_not_evict_read_events(monkeypatch):
     reads = await poll(source.READ_EVENT_NAME)
     assert [e["data"]["max_id"] for e in reads["events"]] == [1]
     assert reads["truncated"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_read", [True, False])
+async def test_interleaved_types_only_report_real_eviction(monkeypatch, first_read):
+    monkeypatch.setattr(events, "_event_log", deque(maxlen=2))
+    monkeypatch.setattr(events, "_read_log", deque(maxlen=2))
+    first = read(1) if first_read else message(1)
+    second = message(1) if first_read else read(1)
+    name = source.EVENT_NAME if first_read else source.READ_EVENT_NAME
+    events._append_event(first)
+    events._append_event(second)
+
+    result = await poll(name)
+    assert len(result["events"]) == 1 and not result["truncated"]
+    waited = json.loads(await events.wait_for_events(after_seq=0, timeout=0))
+    assert not waited["gap"]
+
+    events._append_event(message(2) if first_read else read(2))
+    events._append_event(message(3) if first_read else read(3))
+    result = await poll(name)
+    assert len(result["events"]) == 2 and result["truncated"]
+    if first_read:
+        waited = json.loads(await events.wait_for_events(after_seq=0, timeout=0))
+        assert waited["gap"]
