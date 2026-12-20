@@ -87,6 +87,7 @@ Set these options in `.env` or the server process environment. The [example envi
 - **Persist update state.** Stop processes using the session and run `uv run telegram-mcp-migrate-session`. Set `TELEGRAM_SESSION_NAME` to the printed path and remove `TELEGRAM_SESSION_STRING`, which takes precedence. Keep the resulting `.session` file private.
 - **Recover an idle connection.** `TELEGRAM_CONNECTION_CHECK_INTERVAL=60` checks each account every 60 seconds and reconnects when needed. Checks are off by default. The minimum positive interval is 30 seconds.
 - **Catch up on missed messages.** `TELEGRAM_CATCH_UP_INTERVAL=120` separately asks Telegram for missed updates every two minutes. Periodic catch-up is off by default.
+- **Trace event webhooks.** `TELEGRAM_MCP_LOG_LEVEL=INFO` logs one console line per webhook delivery attempt (delivered, retry, refused, skipped or exhausted) with a short subscription ID, the delivery ID and the HTTP status, never the callback URL or body. The console level defaults to `ERROR`; `mcp_errors.log` keeps only errors either way.
 
 ## Tools and workflows
 

@@ -1535,13 +1535,23 @@ async def ensure_connected(cl: TelegramClient = None):
             await _reconnect_once(cl, key)
 
 
-# Setup robust logging with both file and console output
+def console_log_level(value=None) -> int:
+    """Return the console log level from TELEGRAM_MCP_LOG_LEVEL (default ERROR)."""
+    name = (os.getenv("TELEGRAM_MCP_LOG_LEVEL", "") if value is None else value).strip().upper()
+    level = logging.getLevelName(name) if name else logging.ERROR
+    return level if isinstance(level, int) else logging.ERROR
+
+
+# Setup robust logging with both file and console output. The console follows
+# TELEGRAM_MCP_LOG_LEVEL (for example INFO to see webhook delivery outcomes);
+# mcp_errors.log keeps only errors.
+LOG_LEVEL = console_log_level()
 logger = logging.getLogger("telegram_mcp")
-logger.setLevel(logging.ERROR)  # Set to ERROR for production, INFO for debugging
+logger.setLevel(min(LOG_LEVEL, logging.ERROR))
 
 # Create console handler
 console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.ERROR)  # Set to ERROR for production, INFO for debugging
+console_handler.setLevel(LOG_LEVEL)
 
 # Create file handler with absolute path. Keep the legacy location next to
 # top-level main.py, even though runtime code now lives inside telegram_mcp/.
@@ -1574,6 +1584,16 @@ except Exception:
     # Fallback to console-only logging
     logger.addHandler(console_handler)
     logger.error("Failed to set up log file handler; using console logging only.")
+
+
+def keep_console_logs_single() -> None:
+    """Stop telegram_mcp records from also reaching the root handler.
+
+    The MCP SDK installs its own root handler when the server runs, so every
+    record would print twice. Called only by the server entry point, so tests
+    that capture logs through the root logger keep working.
+    """
+    logger.propagate = False
 
 
 # File-path tool security configuration

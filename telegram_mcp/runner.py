@@ -472,6 +472,7 @@ async def _main() -> None:
 
 
 def main() -> None:
+    _runtime.keep_console_logs_single()
     _configure_allowed_roots_from_cli(sys.argv[1:])
     # Apply CLI transport/host/port overrides to environment (runtime sets globals)
     transport = _runtime._CLI_TRANSPORT or "stdio"
