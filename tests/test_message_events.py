@@ -256,7 +256,7 @@ async def test_group_messages_stay_out_of_the_private_debounce_tools():
 
 
 @pytest.mark.asyncio
-async def test_both_handlers_registered_per_client(monkeypatch):
+async def test_message_and_read_handlers_registered_per_client(monkeypatch):
     added = []
     received = []
 
@@ -272,12 +272,15 @@ async def test_both_handlers_registered_per_client(monkeypatch):
     monkeypatch.setattr(events, "clients", {"default": FakeClient()})
     events.register_incoming_handlers()
 
-    assert len(added) == 2
+    assert len(added) == 4
     marker = object()
     await added[0][0](marker)
     assert received == [(marker, "default")]
     assert added[0][1].incoming is True
     assert added[1][1].incoming is None  # outgoing messages from other devices too
+    # Read markers: others reading the owner's messages, and the owner's own reads.
+    assert [type(e).__name__ for _, e in added[2:]] == ["MessageRead", "MessageRead"]
+    assert [e.inbox for _, e in added[2:]] == [False, True]
 
 
 # --- wait_for_events -------------------------------------------------------
