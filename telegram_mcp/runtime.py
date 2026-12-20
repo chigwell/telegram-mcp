@@ -1586,6 +1586,16 @@ except Exception:
     logger.error("Failed to set up log file handler; using console logging only.")
 
 
+def keep_console_logs_single() -> None:
+    """Stop telegram_mcp records from also reaching the root handler.
+
+    The MCP SDK installs its own root handler when the server runs, so every
+    record would print twice. Called only by the server entry point, so tests
+    that capture logs through the root logger keep working.
+    """
+    logger.propagate = False
+
+
 # File-path tool security configuration
 SERVER_ALLOWED_ROOTS: list[Path] = []
 DEFAULT_DOWNLOAD_SUBDIR = os.getenv("TELEGRAM_DOWNLOAD_SUBDIR", "downloads").strip()
