@@ -71,7 +71,93 @@ async def test_enable_forum_topics_sends_toggle_forum_request(monkeypatch):
     assert request.channel is entity
     assert request.enabled is True
     assert request.tabs is True
+    if hasattr(request, "sidebar"):
+        assert request.sidebar is False
     assert entity.forum is True
+
+
+class _ToggleForumRequestWithoutSidebar:
+    def __init__(self, channel, enabled, tabs):
+        self.channel = channel
+        self.enabled = enabled
+        self.tabs = tabs
+
+
+class _ToggleForumRequestWithSidebar:
+    def __init__(self, channel, enabled, tabs, sidebar=None):
+        self.channel = channel
+        self.enabled = enabled
+        self.tabs = tabs
+        self.sidebar = sidebar
+
+
+@pytest.mark.asyncio
+async def test_enable_forum_topics_rejects_sidebar_when_telethon_lacks_support(monkeypatch):
+    entity = _supergroup(forum=False)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(
+        functions.channels, "ToggleForumRequest", _ToggleForumRequestWithoutSidebar
+    )
+
+    result = await chats.enable_forum_topics(chat_id=12345, sidebar=True)
+
+    assert result == (
+        "sidebar=True is not supported by the installed Telethon version. "
+        "Upgrade Telethon or omit sidebar."
+    )
+    assert client.requests == []
+    assert entity.forum is False
+
+
+@pytest.mark.asyncio
+async def test_enable_forum_topics_omits_sidebar_when_telethon_lacks_support(monkeypatch):
+    entity = _supergroup(forum=False)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(
+        functions.channels, "ToggleForumRequest", _ToggleForumRequestWithoutSidebar
+    )
+
+    result = await chats.enable_forum_topics(chat_id=12345)
+
+    assert result == "Forum topics enabled for Hermes Topics."
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert isinstance(request, _ToggleForumRequestWithoutSidebar)
+    assert not hasattr(request, "sidebar")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidebar", [True, False])
+async def test_enable_forum_topics_passes_sidebar_when_supported(monkeypatch, sidebar):
+    entity = _supergroup(forum=False)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(functions.channels, "ToggleForumRequest", _ToggleForumRequestWithSidebar)
+
+    result = await chats.enable_forum_topics(chat_id=12345, sidebar=sidebar)
+
+    assert result == "Forum topics enabled for Hermes Topics."
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert request.tabs is True
+    assert request.sidebar is sidebar
 
 
 @pytest.mark.asyncio
