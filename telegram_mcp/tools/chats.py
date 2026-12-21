@@ -7,7 +7,7 @@ import secrets
 import struct
 from datetime import timezone
 
-from telethon.errors import BotMethodInvalidError, FloodWaitError
+from telethon.errors import BotMethodInvalidError, ChatNotModifiedError, FloodWaitError
 from telethon.tl.tlobject import TLObject, TLRequest
 
 from telegram_mcp.runtime import *
@@ -586,7 +586,7 @@ async def enable_forum_topics(
             Requires a Telethon version whose ToggleForumRequest supports the
             sidebar flag; sidebar=True is rejected otherwise.
 
-    The caller must be an admin with permission to change chat info.
+    The caller must be the group's creator (owner).
     """
     try:
         sidebar_supported = (
@@ -623,6 +623,74 @@ async def enable_forum_topics(
     except Exception as e:
         return log_and_format_error(
             "enable_forum_topics", e, chat_id=chat_id, tabs=tabs, sidebar=sidebar
+        )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Set Forum Layout", openWorldHint=True, destructiveHint=False, idempotentHint=True
+    )
+)
+@with_account(readonly=False)
+@validate_id("chat_id")
+async def set_forum_layout(
+    chat_id: Union[int, str],
+    tabs: bool,
+    sidebar: bool = False,
+    account: Optional[str] = None,
+) -> str:
+    """
+    Change how Telegram displays the topics of a forum-enabled supergroup.
+
+    Args:
+        chat_id: The forum-enabled supergroup ID or username.
+        tabs: True shows topics as tabs with a combined "All" view;
+            False shows them as a list of topics.
+        sidebar: Whether Telegram should display topics in a sidebar (default False).
+            Requires a Telethon version whose ToggleForumRequest supports the
+            sidebar flag; sidebar=True is rejected otherwise.
+
+    The caller must be the group's creator (owner).
+    """
+    try:
+        sidebar_supported = (
+            "sidebar" in inspect.signature(functions.channels.ToggleForumRequest).parameters
+        )
+        if sidebar and not sidebar_supported:
+            return (
+                "sidebar=True is not supported by the installed Telethon version. "
+                "Upgrade Telethon or omit sidebar."
+            )
+
+        cl = get_client(account)
+        entity = await resolve_entity(chat_id, cl)
+
+        if not isinstance(entity, Channel) or not getattr(entity, "megagroup", False):
+            return "The specified chat is not a supergroup."
+
+        title = sanitize_name(getattr(entity, "title", str(chat_id)))
+        if not getattr(entity, "forum", False):
+            return f"Forum topics are not enabled for {title}. " "Use enable_forum_topics first."
+
+        # Telegram stores the sidebar layout as a tabs layout.
+        tabs = tabs or sidebar
+        layout = "sidebar" if sidebar else "tabs" if tabs else "list"
+        req_kwargs = {"channel": entity, "enabled": True, "tabs": tabs}
+        if sidebar_supported:
+            req_kwargs["sidebar"] = sidebar
+        try:
+            await cl(functions.channels.ToggleForumRequest(**req_kwargs))
+        except ChatNotModifiedError:
+            return f"Forum layout for {title} is already {layout}."
+        try:
+            entity.forum_tabs = tabs
+        except Exception:
+            pass
+
+        return f"Forum layout for {title} set to {layout}."
+    except Exception as e:
+        return log_and_format_error(
+            "set_forum_layout", e, chat_id=chat_id, tabs=tabs, sidebar=sidebar
         )
 
 
@@ -1739,6 +1807,7 @@ __all__ = [
     "list_topics",
     "list_forum_topic_icons",
     "enable_forum_topics",
+    "set_forum_layout",
     "create_forum_topic",
     "list_chats",
     "get_chat",
