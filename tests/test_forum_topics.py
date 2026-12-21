@@ -71,6 +71,8 @@ async def test_enable_forum_topics_sends_toggle_forum_request(monkeypatch):
     assert request.channel is entity
     assert request.enabled is True
     assert request.tabs is True
+    if hasattr(request, "sidebar"):
+        assert request.sidebar is False
     assert entity.forum is True
 
 

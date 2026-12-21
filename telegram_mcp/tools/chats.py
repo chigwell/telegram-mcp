@@ -1,5 +1,6 @@
 """Chats MCP tools."""
 
+import inspect
 import os
 import re
 import secrets
@@ -570,7 +571,10 @@ async def list_forum_topic_icons(account: Optional[str] = None) -> str:
 @with_account(readonly=False)
 @validate_id("chat_id")
 async def enable_forum_topics(
-    chat_id: Union[int, str], tabs: bool = True, account: Optional[str] = None
+    chat_id: Union[int, str],
+    tabs: bool = True,
+    sidebar: bool = False,
+    account: Optional[str] = None,
 ) -> str:
     """
     Enable Telegram forum topics for a supergroup.
@@ -578,6 +582,7 @@ async def enable_forum_topics(
     Args:
         chat_id: The supergroup ID or username.
         tabs: Whether Telegram should display topics as tabs (default True).
+        sidebar: Whether Telegram should display topics in a sidebar (default False).
 
     The caller must be an admin with permission to change chat info.
     """
@@ -592,7 +597,10 @@ async def enable_forum_topics(
             title = sanitize_name(getattr(entity, "title", str(chat_id)))
             return f"Forum topics already enabled for {title}."
 
-        await cl(functions.channels.ToggleForumRequest(channel=entity, enabled=True, tabs=tabs))
+        req_kwargs = {"channel": entity, "enabled": True, "tabs": tabs}
+        if "sidebar" in inspect.signature(functions.channels.ToggleForumRequest).parameters:
+            req_kwargs["sidebar"] = sidebar
+        await cl(functions.channels.ToggleForumRequest(**req_kwargs))
         # Keep the resolved entity in sync for callers/tests that reuse it.
         try:
             entity.forum = True
