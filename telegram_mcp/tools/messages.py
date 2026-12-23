@@ -4172,6 +4172,7 @@ async def search_global(
 ) -> str:
     """
     Search for messages across all of the account's chats by text content.
+    In forums, messages in a topic carry "topic" (the topic's id, 1 for General).
 
     Results carry next_cursor and exhausted. To read further, pass next_cursor back
     as cursor (keep page=1) until exhausted is true: each call is one request
@@ -4255,7 +4256,7 @@ async def search_global(
                 {
                     "chat_name": sanitize_name(chat_name),
                     "chat_id": chat_id,
-                    **message_to_dict(msg, chat_id),
+                    **message_to_dict(msg, chat_id, bool(getattr(chat, "forum", False))),
                 }
             )
 

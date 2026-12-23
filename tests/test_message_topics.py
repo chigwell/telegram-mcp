@@ -325,3 +325,43 @@ async def test_two_service_messages_newest_first_clear_once(monkeypatch):
         await messages.get_history(chat_id=CHAT)
     assert cl.await_count == 1
     assert messages._topic_actions_seen[CHAT] == 20
+
+
+@pytest.mark.asyncio
+async def test_search_global_marks_forum_topics(monkeypatch):
+    forum = _channel(True)
+    found = [
+        (_in_topic(5, 3), forum),
+        (_reply_in_topic(6, 5, 3), forum),
+        (_msg(7), forum),
+    ]
+
+    async def chunk(cl, query, offset, limit):
+        return found, None
+
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.setattr(messages, "get_client", lambda account=None: AsyncMock())
+    monkeypatch.setattr(messages, "ensure_connected", AsyncMock())
+    monkeypatch.setattr(messages, "_search_global_chunk", chunk)
+
+    data = json.loads(await messages.search_global(query="cdn", page_size=10))
+
+    assert [r.get("topic") for r in data["results"]] == [3, 3, 1]
+
+
+@pytest.mark.asyncio
+async def test_search_global_has_no_topic_outside_forums(monkeypatch):
+    chat = _channel(False)
+    found = [(_msg(8, types.MessageReplyHeader(reply_to_msg_id=5)), chat)]
+
+    async def chunk(cl, query, offset, limit):
+        return found, None
+
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.setattr(messages, "get_client", lambda account=None: AsyncMock())
+    monkeypatch.setattr(messages, "ensure_connected", AsyncMock())
+    monkeypatch.setattr(messages, "_search_global_chunk", chunk)
+
+    data = json.loads(await messages.search_global(query="cdn", page_size=10))
+
+    assert "topic" not in data["results"][0]
