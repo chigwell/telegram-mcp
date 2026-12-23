@@ -155,6 +155,11 @@ async def get_direct_chat_by_contact(contact_query: str, account: Optional[str] 
         result = await cl(functions.contacts.GetContactsRequest(hash=0))
         contacts = result.users
         found_contacts = []
+        username_query = contact_query.strip().lower().removeprefix("@")
+        # Telegram returns a phone as bare digits: no "+", spaces or dashes.
+        phone_query = contact_query.translate(_PHONE_SEPARATORS).removeprefix("+")
+        if len(phone_query) < PHONE_MIN_DIGITS:
+            phone_query = contact_query  # "+1" or "(2)" would match unrelated numbers
         for contact in contacts:
             if not contact:
                 continue
@@ -163,8 +168,8 @@ async def get_direct_chat_by_contact(contact_query: str, account: Optional[str] 
             phone = getattr(contact, "phone", "")
             if (
                 contact_query.lower() in name.lower()
-                or (username and contact_query.lower() in username.lower())
-                or (phone and contact_query in phone)
+                or (username and username_query and username_query in username.lower())
+                or (phone and phone_query in phone)
             ):
                 found_contacts.append(contact)
         if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
