@@ -4777,6 +4777,7 @@ async def create_poll(
     topic_id: Optional[int] = None,
     account: Optional[str] = None,
     silent: bool = False,
+    correct_option: Optional[StrictInt] = None,
 ) -> str:
     """
     Create a poll in a chat using Telegram's native poll feature.
@@ -4789,13 +4790,15 @@ async def create_poll(
         options: List of answer options (2-10 options). Can be a list of strings
             or option objects, or a JSON string / comma-separated string.
         multiple_choice: Whether users can select multiple answers.
-        quiz_mode: Whether this is a quiz (has correct answer).
+        quiz_mode: Whether this is a quiz (has correct answer). Requires correct_option.
         public_votes: Whether votes are public.
         close_date: Optional close date in ISO format (YYYY-MM-DD HH:MM:SS).
         topic_id: Optional forum topic ID (from list_topics); 1 is General. Creates
             the poll in that topic in a forum-enabled community/supergroup.
         account: Account name to use (optional).
         silent: Send without a notification sound (default False).
+        correct_option: Zero-based index of the quiz's correct answer in options.
+            Only for quiz_mode.
     """
     try:
         # Validate question
@@ -4839,6 +4842,18 @@ async def create_poll(
         if len(set(normalized_options)) != len(normalized_options):
             return "Error: Poll options must be unique."
 
+        # Telegram rejects a quiz that does not name its correct answer.
+        if quiz_mode and correct_option is None:
+            return (
+                "Error: quiz_mode requires correct_option, the zero-based index of the "
+                "correct answer in options."
+            )
+        if correct_option is not None:
+            if not quiz_mode:
+                return "Error: correct_option requires quiz_mode=True."
+            if not 0 <= correct_option < len(normalized_options):
+                return "Error: correct_option is out of range (indices are zero-based)."
+
         # Parse close date if provided
         close_date_obj = None
         if close_date:
@@ -4878,7 +4893,10 @@ async def create_poll(
         result = await cl(
             functions.messages.SendMediaRequest(
                 peer=entity,
-                media=InputMediaPoll(poll=poll),
+                media=InputMediaPoll(
+                    poll=poll,
+                    correct_answers=[correct_option] if quiz_mode else None,
+                ),
                 message="",
                 random_id=random.randint(0, 2**63 - 1),
                 reply_to=(
@@ -4900,6 +4918,7 @@ async def create_poll(
             options=options,
             topic_id=topic_id,
             silent=silent,
+            correct_option=correct_option,
         )
 
 
