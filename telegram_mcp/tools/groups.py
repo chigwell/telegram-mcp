@@ -1742,7 +1742,11 @@ async def _check_chat_invite(cl, invite_hash, *, raise_on_flood_wait: bool):
 
 async def _join_invited_chat(cl, invite_hash) -> str:
     """Import the invite and report the joined chat when Telegram returns it."""
-    result = await cl(functions.messages.ImportChatInviteRequest(hash=invite_hash))
+    try:
+        result = await cl(functions.messages.ImportChatInviteRequest(hash=invite_hash))
+    except telethon.errors.rpcerrorlist.InviteRequestSentError:
+        # Telegram reports a filed join request as an RPC error.
+        return "Join request sent. You will join this chat once an admin approves it."
     if result and hasattr(result, "chats") and result.chats:
         return _invite_chat_result(result.chats[0], already_member=False)
     return "Joined chat via invite hash."
@@ -1767,7 +1771,7 @@ def _common_invite_error_message(error_text: str) -> Optional[str]:
 @flood_category("channel_lifecycle")
 async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
     """
-    Join a chat by invite link.
+    Join a chat by invite link. If the chat approves new members, this sends a join request.
     """
     try:
         cl = get_client(account)
@@ -1820,7 +1824,7 @@ async def export_chat_invite(chat_id: Union[int, str], account: Optional[str] = 
 @flood_category("channel_lifecycle")
 async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
     """
-    Import a chat invite by hash.
+    Import a chat invite by hash. If the chat approves new members, this sends a join request.
     """
     try:
         cl = get_client(account)
