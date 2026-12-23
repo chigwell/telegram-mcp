@@ -59,6 +59,11 @@ with the same account and bot chat. Pass the ID as a string in `query_id`.
 Stop when the view closes or Telegram reports that it expired. Simple
 keyboard Mini Apps do not need renewal.
 
+`open_mini_app` opens an app from a bot and returns JSON with the same kind of
+`web_app_url` and `web_app_query_id`, plus `bot_id` and `account_id`. Its
+`source` is `main` (default), `menu`, `app` (with the `app` short name) or
+`button` (with `button_text` or `button_index`). The `chat_id` is the bot.
+
 ## Local media transfers
 
 Use a trusted local client and a server bound to loopback. Keep the grant in a
