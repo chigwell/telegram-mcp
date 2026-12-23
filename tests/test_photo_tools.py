@@ -290,6 +290,35 @@ async def test_open_photo_reports_a_missing_identifier_instead_of_raising(patche
 
 
 @pytest.mark.asyncio
+async def test_open_photo_accepts_an_avatar_id_as_a_string(monkeypatch):
+    # Avatar ids go past 2^53, so a client may only be able to send the exact digits.
+    avatar_id = 5949397220094317026
+    user = types.User(id=7, photo=types.UserProfilePhoto(photo_id=1, dc_id=1))
+    older = SimpleNamespace(id=avatar_id, sizes=[])
+    client = AsyncMock(return_value=SimpleNamespace(photos=[SimpleNamespace(id=1), older]))
+    client.download_media = AsyncMock(return_value=_jpeg_bytes())
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(media, "get_client", lambda account=None: client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value=user))
+
+    result = await media.open_photo(7, photo_id=str(avatar_id))
+
+    assert isinstance(result, Image)
+    assert client.download_media.await_args.args[0] is older
+
+
+@pytest.mark.asyncio
+async def test_open_photo_rejects_a_non_numeric_photo_id(patched_media):
+    find = AsyncMock()
+    patched_media.setattr(media, "find_photo_reference", find)
+
+    result = await media.open_photo("example_user", photo_id="current")
+
+    assert "Invalid photo_id" in result
+    find.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_open_photo_save_path_keeps_a_copy_inside_allowed_roots(patched_media, tmp_path):
     root = (tmp_path / "root").resolve()
     root.mkdir()

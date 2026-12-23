@@ -258,6 +258,49 @@ async def test_edit_forum_topic_without_changes_sends_nothing(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [("create_forum_topic", {"title": "Dev"}), ("edit_forum_topic", {"topic_id": 42})],
+)
+async def test_topic_icon_accepts_the_string_id_list_forum_topic_icons_returns(
+    monkeypatch, tool, arguments
+):
+    client = RecordingClient(SimpleNamespace(updates=[]))
+    _patch_client(monkeypatch, _supergroup(forum=True), client)
+
+    await getattr(chats, tool)(chat_id=12345, icon_emoji_id="5368324170671202286", **arguments)
+
+    (request,) = client.requests
+    assert request.icon_emoji_id == 5368324170671202286
+
+
+@pytest.mark.asyncio
+async def test_edit_forum_topic_removes_the_icon_with_a_string_zero(monkeypatch):
+    client = RecordingClient()
+    _patch_client(monkeypatch, _supergroup(forum=True), client)
+
+    await chats.edit_forum_topic(chat_id=12345, topic_id=42, icon_emoji_id="0")
+
+    (request,) = client.requests
+    assert request.icon_emoji_id == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [("create_forum_topic", {"title": "Dev"}), ("edit_forum_topic", {"topic_id": 42})],
+)
+async def test_topic_icon_rejects_a_non_numeric_id(monkeypatch, tool, arguments):
+    client = RecordingClient()
+    _patch_client(monkeypatch, _supergroup(forum=True), client)
+
+    result = await getattr(chats, tool)(chat_id=12345, icon_emoji_id="📰", **arguments)
+
+    assert "Invalid icon_emoji_id" in result
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
 async def test_delete_forum_topic_repeats_until_history_is_gone(monkeypatch):
     entity = _supergroup(forum=True)
     client = SequenceClient(

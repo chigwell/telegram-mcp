@@ -117,7 +117,7 @@ async def delete_profile_photo(
     wanted = None
     if photo_id is not None:
         try:
-            wanted = int(str(photo_id).strip().strip("\"'"))
+            wanted = parse_large_id(photo_id)
         except ValueError:
             return f"Invalid photo_id {photo_id!r}: expected the numeric id from list_photos."
     try:
