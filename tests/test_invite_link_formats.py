@@ -63,6 +63,7 @@ async def test_hash_sent_to_telegram(requests, tool, link):
         f"https://t.me/+{HASH}#/+{OTHER}",
         f"tg://join?invite={HASH}&next=/+{OTHER}",
         f"tg://join?source=/+{OTHER}&invite={HASH}",
+        f"tg://join?invited_by={OTHER}&invite={HASH}&",
     ],
 )
 async def test_only_the_place_of_the_link_form_counts(requests, tool, link):
@@ -90,5 +91,24 @@ async def test_only_the_place_of_the_link_form_counts(requests, tool, link):
     ],
 )
 async def test_other_links_are_not_sent(requests, tool, link):
-    assert (await tool(link)).startswith("Error: This is not an invite link.")
+    assert (await tool(link)).startswith("Error: This is not a valid invite link.")
+    assert requests == []
+
+
+@pytest.mark.asyncio
+@TOOLS
+@pytest.mark.parametrize(
+    "query",
+    [
+        f"invite={HASH}&invite={OTHER}",
+        f"invite={HASH}&source=mail&INVITE={OTHER}",
+        f"invite={HASH}&invite=",
+        f"invite&invite={HASH}",
+        f"invite={HASH}&invite={HASH}",
+    ],
+)
+async def test_link_with_a_second_invite_parameter_is_not_sent(requests, tool, query):
+    result = await tool(f"tg://join?{query}")
+
+    assert result.startswith("Error: This is not a valid invite link.")
     assert requests == []

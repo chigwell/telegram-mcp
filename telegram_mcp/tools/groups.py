@@ -1758,12 +1758,14 @@ _INVITE_FORMS = [
     for form in (
         r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)"
         r"/(?:\+|joinchat/)([\w-]+)/?(?:[?#].*)?",
-        r"tg:(?://)?join/?\?(?:[^#]*&)?invite=([\w-]+)(?:[&#].*)?",
+        # Exactly one invite parameter, because a second one could name another chat.
+        r"tg:(?://)?join/?\?(?:(?!invite[=&])[^&#]*&)*invite=([\w-]+)"
+        r"(?:&(?!invite(?:[=&#]|$))[^&#]*)*(?:#.*)?",
         r"\+?([\w-]+)",
     )
 ]
 _NOT_AN_INVITE_LINK = (
-    "Error: This is not an invite link. Use t.me/+hash, t.me/joinchat/hash, "
+    "Error: This is not a valid invite link. Use t.me/+hash, t.me/joinchat/hash, "
     "tg://join?invite=hash or the hash itself. For a public link such as t.me/name, "
     "call subscribe_public_channel."
 )
