@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from telethon import errors, functions, types
 from telethon.requestiter import RequestIter
+from telethon.client.downloads import DownloadMethods
 
 from telegram_mcp import runtime
 from telegram_mcp.runtime import (
@@ -197,6 +198,19 @@ class _PartClient:
             if dispatched:
                 raise
             raise runtime._CachedFloodWait(error.seconds) from None
+
+
+class _SequentialClient(_PartClient, DownloadMethods):
+    """Bind Telethon's download helpers to a per-transfer dispatch wrapper.
+
+    Delegating download_media to the underlying client would bind the inner
+    iterators to that client and bypass admission. CDN redirects create a
+    separate client, which needs the same wrapper.
+    """
+
+    async def _get_cdn_client(self, redirect):
+        client = await self._client._get_cdn_client(redirect)
+        return _PartClient(client, self._admit)
 
 
 def _part_wait(account, client, rpc):

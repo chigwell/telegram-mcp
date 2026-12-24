@@ -392,3 +392,62 @@ async def test_job_part_admission_rechecks_budget_after_wait(monkeypatch):
     finally:
         transfer._account.reset(token)
     assert accounts == ["work", "work"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_sequential_dispatch_reserves_every_part(tmp_path, monkeypatch, fallback):
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from unittest.mock import AsyncMock
+    from telegram_mcp.tools import media_stream
+
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash")
+    payload = b"x" * (transfer.PARALLEL_MIN_BYTES + 7 if fallback else 300000)
+    msg = types.Message(
+        id=7,
+        peer_id=types.PeerUser(1),
+        date=datetime.now(timezone.utc),
+        message="",
+        media=types.MessageMediaDocument(document=message_for(payload).document),
+    )
+    events = []
+
+    def reserve(account, transport, rpc):
+        assert transport is client and account == "work"
+        events.append(("reserve", rpc.offset))
+        return None
+
+    async def send(request, **kwargs):
+        events.append(("send", request.offset))
+        return SimpleNamespace(bytes=payload[request.offset : request.offset + request.limit])
+
+    monkeypatch.setattr(media_stream, "_part_wait", reserve)
+    client._sender.send = send
+    if fallback:
+        monkeypatch.setattr(
+            transfer,
+            "_parallel_document",
+            AsyncMock(side_effect=errors.FileReferenceExpiredError(request=None)),
+        )
+        client.get_messages = AsyncMock(return_value=msg)
+    stats = {}
+    path = await transfer.download_media_file(
+        client,
+        msg,
+        entity="entity",
+        file=str(tmp_path / "video"),
+        progress_callback=None,
+        account="work",
+        stats=stats,
+    )
+    assert stats["method"] == ("sequential_fallback" if fallback else "sequential")
+    assert Path(path).read_bytes() == payload
+    assert len(events) >= 4
+    assert events == [
+        event
+        for kind, offset in events
+        if kind == "send"
+        for event in (("reserve", offset), ("send", offset))
+    ]
+    assert client._sender.send is send

@@ -12,7 +12,7 @@ from telegram_mcp import runtime
 from pathlib import Path
 
 from telethon import errors, types, utils
-from telethon.client.downloads import _CdnRedirect, _DirectDownloadIter
+from telethon.client.downloads import DownloadMethods, _CdnRedirect, _DirectDownloadIter
 
 _account = ContextVar("download_account", default=None)
 
@@ -213,7 +213,12 @@ async def download_media_file(
                 stats.update(
                     method="sequential_fallback", workers=1, fallback_reason=type(error).__name__
                 )
-        downloaded = await client.download_media(
+        from telegram_mcp.tools.media_stream import _SequentialClient
+
+        downloader = (
+            _SequentialClient(client, _admit) if isinstance(client, DownloadMethods) else client
+        )
+        downloaded = await downloader.download_media(
             message, file=file, progress_callback=progress_callback
         )
         if target is not None and (
