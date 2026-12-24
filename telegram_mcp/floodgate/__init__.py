@@ -41,8 +41,8 @@ Tools declare their gate category with the ``@flood_category`` decorator on
 the tool definitions themselves (telegram_mcp/tools/*), so the mapping is
 discovered from the tools and cannot drift; undecorated tools fall to the
 broad ``default`` bucket. The upstream ``dialogs`` bucket (1/60s) is
-deliberately unused here: it was calibrated for collector sweeps and would
-throttle a normal ``get_chats``.
+used only for fresh snapshot sweeps. Each Telegram page also reserves
+a ``dialogs_page`` slot. Cached pages and normal ``get_chats`` do not use these buckets.
 """
 
 from telegram_mcp.floodgate.flood_breaker import (

@@ -41,8 +41,11 @@ async def test_dialog_snapshot_fetches_once_and_keeps_pages_stable(monkeypatch):
         calls = 0
         entered_at = None
 
-        async def get_dialogs(self, *, limit):
+        def iter_dialogs(self, *, limit):
             assert limit is None
+            return SimpleNamespace(collect=self.collect)
+
+        async def collect(self):
             self.calls += 1
             self.entered_at = datetime.now(timezone.utc)
             await asyncio.sleep(0)
@@ -179,3 +182,68 @@ async def test_message_id_window_is_strict_stable_and_keeps_full_text(monkeypatc
     assert 6 not in [item["id"] for item in second["messages"]]
     assert second["next_before_id"] == 2
     assert second["exhausted"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_second_page", [False, True])
+async def test_snapshot_sweep_and_page_budgets(monkeypatch, block_second_page):
+    from telegram_mcp import runtime
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from telethon.tl import functions, types
+
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash")
+
+    async def page(request, **kwargs):
+        assert isinstance(request, functions.messages.GetDialogsRequest)
+        if request.exclude_pinned:
+            return types.messages.Dialogs([], [], [], [])
+        users = [types.User(id=i, first_name="User", access_hash=i) for i in range(1, 101)]
+        dialogs = [
+            types.Dialog(
+                peer=types.PeerUser(u.id),
+                top_message=1,
+                read_inbox_max_id=0,
+                read_outbox_max_id=0,
+                unread_count=0,
+                unread_mentions_count=0,
+                unread_reactions_count=0,
+                unread_poll_votes_count=0,
+                notify_settings=types.PeerNotifySettings(),
+            )
+            for u in users
+        ]
+        return types.messages.DialogsSlice(101, dialogs, [], [], users)
+
+    client._sender.send = AsyncMock(side_effect=page)
+    monkeypatch.setattr(chats, "ensure_connected", AsyncMock())
+    monkeypatch.setattr(chats, "get_client", lambda account: client)
+    monkeypatch.setenv("TELEGRAM_FLOODGATE", "1")
+    calls = []
+
+    def reserve(account, category):
+        calls.append((account, category))
+        if block_second_page and len(calls) == 3:
+            return 4
+        return runtime.try_floodgate_budget_admission(account, category)
+
+    monkeypatch.setattr(chats, "try_floodgate_budget_admission", reserve)
+    chats._dialog_snapshots.clear()
+    first = json.loads(await _get_dialogs_snapshot(account="Work", page_size=10))
+    if block_second_page:
+        assert first == {"error": "rate_limited", "retry_after_seconds": 4}
+        assert not chats._dialog_snapshots
+    else:
+        assert first["total"] == 100
+        cached = json.loads(
+            await _get_dialogs_snapshot(
+                account="Work", page_size=10, page=2, snapshot_id=first["snapshot_id"]
+            )
+        )
+        assert cached["page"] == 2
+    repeat = json.loads(await _get_dialogs_snapshot(account="Work"))
+    assert repeat["error"] == "rate_limited"
+    assert client._sender.send.await_count == (1 if block_second_page else 2)
+    assert calls == [
+        ("work", key) for key in ("dialogs", "dialogs_page", "dialogs_page", "dialogs")
+    ]

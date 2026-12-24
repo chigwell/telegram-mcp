@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import struct
+from types import SimpleNamespace
 from datetime import timezone
 
 from telethon.errors import BotMethodInvalidError, FloodWaitError
@@ -385,6 +386,30 @@ async def get_chats(  # noqa: C901
         return log_and_format_error("get_chats", e)
 
 
+class _SnapshotDeferred(Exception):
+    """No more dialog page slots. Never publish a partial snapshot."""
+
+
+class _SnapshotClient:
+    """Only wrap this iterator, leaving other operations on the client alone."""
+
+    def __init__(self, client, account):
+        self.client = client
+        self.account = account
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    async def __call__(self, request):
+        # Charge at dispatch so Telethon retries also reserve a page slot.
+        async def send(rpc, **kwargs):
+            if wait := try_floodgate_budget_admission(self.account, "dialogs_page"):
+                raise _SnapshotDeferred(wait)
+            return await self.client._sender.send(rpc, **kwargs)
+
+        return await self.client._call(SimpleNamespace(send=send), request)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Get Dialogs Snapshot", openWorldHint=True, readOnlyHint=True
@@ -400,7 +425,7 @@ async def get_dialogs_snapshot(
     """Return a stable, paginated snapshot of every Telegram dialog.
 
     The first call (without ``snapshot_id``) performs one complete Telegram
-    ``get_dialogs`` request. Subsequent pages are served from the frozen
+    scan, subject to the account dialog and page budgets. Subsequent pages are served from the frozen
     in-process snapshot so new messages cannot move page boundaries.
 
     Args:
@@ -421,10 +446,14 @@ async def get_dialogs_snapshot(
 
         if snapshot_id is None:
             account_key = _snapshot_account_key(account)
+            if wait := try_floodgate_budget_admission(account_key, "dialogs"):
+                raise _SnapshotDeferred(wait)
             collected_at = datetime.now(timezone.utc).isoformat()
             cl = get_client(account)
             await ensure_connected(cl)
-            dialogs = await cl.get_dialogs(limit=None)
+            iterator = cl.iter_dialogs(limit=None)
+            iterator.client = _SnapshotClient(cl, account_key)
+            dialogs = await iterator.collect()
             dialogs = [
                 dialog
                 for dialog in dialogs
@@ -489,6 +518,11 @@ async def get_dialogs_snapshot(
                 "dialogs": page_dialogs,
             },
             ensure_ascii=False,
+        )
+    except _SnapshotDeferred as error:
+        retry_after = math.ceil(error.args[0])
+        return json.dumps(
+            {"error": "rate_limited", "retry_after_seconds": retry_after}, ensure_ascii=False
         )
     except Exception as e:
         detail = log_and_format_error(
