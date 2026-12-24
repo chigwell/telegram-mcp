@@ -7,7 +7,8 @@ import pytest
 from telethon import TelegramClient, functions, types
 from telethon.sessions import StringSession
 
-from telegram_mcp.tools import media
+from telegram_mcp import runtime
+from telegram_mcp.tools import chats, media  # noqa: F401 - registers the tools
 
 NOW = datetime(2026, 10, 16, 9, 0, tzinfo=timezone.utc)
 FRIEND = types.User(id=101, first_name="Ivan", access_hash=1)
@@ -97,7 +98,7 @@ def server(monkeypatch):
 async def test_gif_search_returns_ids_that_send_gif_accepts(server):
     result = json.loads(await media.get_gif_search(query="cat", limit=2))
 
-    assert result == [GIF_ID, GIF_ID + 1]
+    assert result == [str(GIF_ID), str(GIF_ID + 1)]
     searches = [
         r for r in server.requests if isinstance(r, functions.messages.SearchGlobalRequest)
     ]
@@ -137,3 +138,53 @@ async def test_send_gif_explains_an_unknown_id(server):
 
     assert "Run get_gif_search first" in result
     assert not [r for r in server.requests if isinstance(r, functions.messages.SendMediaRequest)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gif_id", [str(GIF_ID), f" {GIF_ID} ", f'"{GIF_ID}"'])
+async def test_send_gif_accepts_the_id_as_a_string(server, gif_id):
+    await media.get_gif_search(query="cat")
+
+    result = await media.send_gif(chat_id=101, gif_id=gif_id)
+
+    assert result == f"GIF sent to chat 101.\nMessageIDs: [{SENT_ID}]"
+    (sent,) = [r for r in server.requests if isinstance(r, functions.messages.SendMediaRequest)]
+    assert sent.media.id.id == GIF_ID
+
+
+@pytest.mark.asyncio
+async def test_found_gif_id_survives_javascript_numbers(server, monkeypatch, javascript_client):
+    monkeypatch.setattr(runtime, "clients", {"default": server})
+
+    (found,) = await javascript_client("get_gif_search", query="cat", limit=1)
+    result = await javascript_client("send_gif", chat_id=FRIEND.id, gif_id=found)
+
+    assert result == f"GIF sent to chat {FRIEND.id}.\nMessageIDs: [{SENT_ID}]"
+    (sent,) = [r for r in server.requests if isinstance(r, functions.messages.SendMediaRequest)]
+    assert sent.media.id.id == GIF_ID
+
+
+@pytest.mark.asyncio
+async def test_send_gif_rejects_a_file_path(server):
+    result = await media.send_gif(chat_id=101, gif_id="cat.mp4")
+
+    assert "not a file path" in result
+    assert server.requests == []
+
+
+@pytest.mark.parametrize(
+    "tool, parameter",
+    [
+        ("send_gif", "gif_id"),
+        ("open_photo", "photo_id"),
+        ("create_forum_topic", "icon_emoji_id"),
+        ("edit_forum_topic", "icon_emoji_id"),
+    ],
+)
+def test_ids_past_2_53_can_be_sent_as_strings(tool, parameter):
+    # A client that keeps JSON numbers as doubles turns 5390871221226233431 into
+    # 5390871221226234000, so the schema has to let it send the digits instead (#381).
+    registered = {t.name: t for t in runtime.mcp._tool_manager.list_tools()}
+    schema = registered[tool].parameters["properties"][parameter]
+
+    assert {"integer", "string"} <= {option.get("type") for option in schema.get("anyOf", [])}

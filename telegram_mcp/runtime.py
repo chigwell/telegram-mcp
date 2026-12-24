@@ -139,6 +139,15 @@ def get_entity_type(entity: Any) -> str:
     return type(entity).__name__
 
 
+def parse_large_id(value: Union[int, str]) -> int:
+    """Parse a photo, GIF or custom emoji ID given as a number or as its digits.
+
+    These IDs go past 2^53, where a client that keeps JSON numbers as doubles rounds
+    them, so tools also take the digits as a string. Raises ValueError otherwise.
+    """
+    return int(str(value).strip().strip("\"'"))
+
+
 def get_marked_id(entity: Any) -> int:
     """Return a Telethon-compatible marked ID for an entity."""
     if isinstance(entity, (Channel, ChannelForbidden)):
