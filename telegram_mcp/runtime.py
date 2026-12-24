@@ -3121,10 +3121,13 @@ async def _warm_dialogs_for_resolution(client, identifier):
         try:
             await client.get_dialogs()
             record_dialog_warm(client)
+        except asyncio.CancelledError:
+            attempts.pop(identifier, None)
+            raise
         except Exception:
-            # Best effort, as for non-numeric lookups. Retry the resolver either way.
-            return
-        finally:
+            # A failed scan tells us nothing about the missing peer.
+            attempts.pop(identifier, None)
+        else:
             attempts[identifier] = (time.monotonic() + _DIALOG_WARM_RETRY_SECONDS, None)
 
     task = asyncio.create_task(scan())

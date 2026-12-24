@@ -2145,3 +2145,27 @@ def test_discover_accounts_resolves_session_name_against_project_root(tmp_path, 
     accounts = runtime._discover_accounts()
     assert "default" in accounts
     assert accounts["default"].args[0] == str(fake_root / "app_session")
+
+
+@pytest.mark.asyncio
+async def test_failed_dialog_scan_can_retry_immediately(monkeypatch):
+    class Client(_ResolvingClient):
+        async def get_dialogs(self):
+            self.dialogs_loaded += 1
+            if self.dialogs_loaded == 1:
+                raise ConnectionError("temporary outage")
+
+        async def _resolve(self, identifier):
+            if self.dialogs_loaded < 2:
+                raise ValueError("missing peer")
+            return identifier
+
+    async def connected(client):
+        pass
+
+    monkeypatch.setattr(runtime, "ensure_connected", connected)
+    client = Client("entity", [])
+    with pytest.raises(ValueError, match="Could not resolve"):
+        await runtime.resolve_entity(10001, client)
+    assert await runtime.resolve_entity(10001, client) == 10001
+    assert client.dialogs_loaded == 2
