@@ -3082,9 +3082,12 @@ def _check_resolve_floodgate() -> Optional[str]:
 def _settle_resolve_trial(label: Optional[str], error: Optional[BaseException]) -> None:
     """Resolve a ``resolve_username`` trial granted by _check_resolve_floodgate.
 
-    A lookup that went through closes the breaker. A FloodWait is left to
-    log_and_format_error, which records it under ``resolve_username`` and
-    reopens the breaker. Any other ending (a missing username, a dropped
+    A lookup that went through closes the breaker, unless another call recorded
+    a FloodWait while the trial was in flight: that wait is newer than the
+    trial's grant and stays in force. A FloodWait from any request of the lookup
+    (the follow-up entity fetch included) reopens the breaker here, because
+    log_and_format_error records only ResolveUsernameRequest waits under
+    ``resolve_username``. Any other ending (a missing username, a dropped
     connection, a cancellation) gives the trial back without closing the
     breaker, so the next lookup becomes the trial. Never raises.
     """
@@ -3092,9 +3095,14 @@ def _settle_resolve_trial(label: Optional[str], error: Optional[BaseException]) 
         return
     try:
         _, breaker = _floodgate()
-        if error is None:
+        if isinstance(error, Exception) and _is_flood_wait(error):
+            seconds = getattr(error, "seconds", None) or 0
+            _record_breaker_flood(breaker, "resolve_username", label, seconds)
+        # The trial was granted after the cooldown had elapsed, so a running one
+        # means a newer FloodWait: release_trial keeps it, record_success would not.
+        elif error is None and breaker.cooldown_remaining("resolve_username", label) is None:
             breaker.record_success("resolve_username", label)
-        elif not (isinstance(error, Exception) and _is_flood_wait(error)):
+        else:
             breaker.release_trial("resolve_username", label)
     except Exception:
         pass

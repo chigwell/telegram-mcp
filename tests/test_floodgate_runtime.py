@@ -1,5 +1,6 @@
 """Behavioral tests for the floodgate integration in the tool runtime."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -688,3 +689,66 @@ async def test_resolve_trial_that_floods_reopens_the_resolve_breaker(monkeypatch
         breaker.check("resolve_username", label)
     # A fresh cooldown, not the 2-second "trial in flight" hint.
     assert exc.value.retry_after_sec > 2.0
+
+
+@pytest.mark.asyncio
+async def test_resolve_trial_flooded_by_the_entity_fetch_reopens_the_breaker(monkeypatch):
+    """A lookup may flood on a request other than ResolveUsernameRequest (the
+    follow-up entity fetch): the trial must still be resolved, with the wait
+    Telegram asked for."""
+    from telethon import functions
+
+    breaker, label = _open_resolve_breaker(monkeypatch)
+
+    async def get_entity(target):
+        raise FloodWaitError(request=functions.users.GetUsersRequest([]), capture=600)
+
+    wrapped = _resolve_tool(_uncached_client(get_entity))
+
+    flooded = await wrapped(chat_id="@busy_name")
+
+    assert "Rate limit exceeded (FloodWait)" in flooded
+    assert breaker.cooldown_remaining("resolve_username", label) == 600.0
+    breaker._time.now += 601.0
+    assert breaker.check("resolve_username", label) is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_trial_success_keeps_a_newer_flood_wait(monkeypatch):
+    """A lookup sent before the breaker opened floods while the trial is in
+    flight: the trial's later success must not lift that newer wait."""
+    from telethon import functions
+
+    breaker, label = _open_resolve_breaker(monkeypatch)
+    breaker.reset()  # closed again, so the early lookup starts without a trial
+    started = {name: asyncio.Event() for name in ("@early_name", "@trial_name")}
+    finish = {name: asyncio.Event() for name in started}
+
+    async def get_entity(target):
+        started[target].set()
+        await finish[target].wait()
+        if target == "@early_name":
+            req = functions.contacts.ResolveUsernameRequest("early_name")
+            raise FloodWaitError(request=req, capture=3600)
+        return SimpleNamespace(id=7, title="Found")
+
+    wrapped = _resolve_tool(_uncached_client(get_entity))
+
+    early = asyncio.create_task(wrapped(chat_id="@early_name"))
+    await asyncio.wait_for(started["@early_name"].wait(), 5)
+    breaker.record_flood("resolve_username", label)
+    breaker._time.now += 11.0
+    trial = asyncio.create_task(wrapped(chat_id="@trial_name"))
+    await asyncio.wait_for(started["@trial_name"].wait(), 5)
+
+    finish["@early_name"].set()
+    assert "Rate limit exceeded (FloodWait)" in await early
+    finish["@trial_name"].set()
+    assert await trial == "ok"
+
+    assert breaker.cooldown_remaining("resolve_username", label) == 3600.0
+    with pytest.raises(runtime.TelegramOperationSuspendedError):
+        breaker.check("resolve_username", label)
+    # The kept wait still ends in a fresh trial.
+    breaker._time.now += 3601.0
+    assert breaker.check("resolve_username", label) is True
