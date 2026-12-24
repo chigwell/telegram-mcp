@@ -122,12 +122,13 @@ def get_media_label(msg) -> str:
             return "voice"
         if getattr(msg, "video_note", None) is not None:
             return "video_note"
+        # Telegram stores a GIF as a silent video, so msg.video is set for it too.
+        if getattr(msg, "gif", None) is not None:
+            return "gif"
         if getattr(msg, "video", None) is not None:
             return "video"
         if getattr(msg, "audio", None) is not None:
             return "audio"
-        if getattr(msg, "gif", None) is not None:
-            return "gif"
         if getattr(msg, "document", None) is not None:
             name = None
             f = getattr(msg, "file", None)
