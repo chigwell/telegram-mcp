@@ -3,6 +3,7 @@
 from telegram_mcp.photo_source import current_avatar_id as _current_avatar_id
 from telegram_mcp.photo_source import fetch_user_photo_page
 from telegram_mcp.runtime import *
+from telegram_mcp.runtime import _is_flood_wait
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Get Me", openWorldHint=True, readOnlyHint=True))
@@ -484,6 +485,21 @@ async def get_bot_info(bot_username: str, account: Optional[str] = None) -> str:
         return log_and_format_error("get_bot_info", e, bot_username=bot_username)
 
 
+def _english_list_kept_message(bot_username: str, error: Exception) -> str:
+    text = (
+        f"Error: The default commands of {bot_username} were set, but removing its English list "
+        "failed. If the bot has one, users with an English app still see that list instead. "
+        "Call set_bot_commands again"
+    )
+    if _is_flood_wait(error):
+        seconds = getattr(error, "seconds", None) or 0
+        return (
+            f"{text} after waiting {seconds} seconds (Telegram rate limit; "
+            "do NOT retry before then)."
+        )
+    return f"{text}."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Set Bot Commands", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -495,7 +511,12 @@ async def set_bot_commands(
     bot_username: str, commands: list, account: Optional[str] = None
 ) -> str:
     """
-    Set bot commands for a bot you own, for users of every language.
+    Set the default command list of a bot you own.
+
+    Telegram shows it to users for whom the bot has no more specific list. The English list,
+    which earlier versions of this tool wrote, is removed. Lists for other languages, or for
+    certain chats or users, are left unchanged and still replace the default one there.
+
     Note: This function can only be used if the Telegram client is a bot account.
     Regular user accounts cannot set bot commands.
 
@@ -527,11 +548,25 @@ async def set_bot_commands(
 
         # An empty language code sets the list for every language without a list of its own.
         scope = BotCommandScopeDefault()
-        await cl(SetBotCommandsRequest(scope=scope, lang_code="", commands=bot_commands))
-        # Earlier versions wrote only an English list. It would hide the new one.
-        await cl(ResetBotCommandsRequest(scope=scope, lang_code="en"))
+        if not await cl(SetBotCommandsRequest(scope=scope, lang_code="", commands=bot_commands)):
+            return f"Error: Telegram did not set the commands of {bot_username}."
 
-        return f"Bot commands set for {bot_username}."
+        # Earlier versions wrote only an English list. It would hide the new one.
+        try:
+            if not await cl(ResetBotCommandsRequest(scope=scope, lang_code="en")):
+                raise RuntimeError("Telegram did not remove the English list")
+        except Exception as e:
+            return log_and_format_error(
+                "set_bot_commands",
+                e,
+                user_message=_english_list_kept_message(bot_username, e),
+                bot_username=bot_username,
+            )
+
+        return (
+            f"Default bot commands set for {bot_username}. "
+            "Lists for languages other than English were not changed."
+        )
     except ImportError as ie:
         return log_and_format_error("set_bot_commands", ie)
     except Exception as e:
