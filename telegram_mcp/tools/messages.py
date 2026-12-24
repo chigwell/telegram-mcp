@@ -4984,6 +4984,18 @@ async def vote_poll(
         return log_and_format_error("vote_poll", e, chat_id=chat_id, message_id=message_id)
 
 
+def _parse_reaction(emoji: str):
+    """Build a reaction from a standard emoji or custom:<document_id>, None if invalid."""
+    from telethon.tl.types import ReactionCustomEmoji, ReactionEmoji
+
+    if not emoji.startswith("custom:"):
+        return ReactionEmoji(emoticon=emoji)
+    document_id = emoji.removeprefix("custom:")
+    if not document_id.isascii() or not document_id.isdigit() or int(document_id) <= 0:
+        return None
+    return ReactionCustomEmoji(document_id=int(document_id))
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Send Reaction", openWorldHint=True, destructiveHint=False, idempotentHint=True
@@ -4995,30 +5007,29 @@ async def vote_poll(
 async def send_reaction(
     chat_id: Union[int, str],
     message_id: int,
-    emoji: str,
+    emoji: Union[str, List[str]],
     big: bool = False,
     account: Optional[str] = None,
 ) -> str:
     """
-    Send a reaction to a message.
+    Send one or more reactions to a message, replacing your previous ones.
 
     Args:
         chat_id: The chat ID or username
         message_id: The message ID to react to
         emoji: A standard emoji (e.g., "👍") or custom:<document_id> from get_message_reactions.
+            Pass a list to set several reactions at once, in that order. Telegram limits how
+            many one account can set: 1 without Premium, usually 3 with it.
         big: Whether to show a big animation for the reaction (default: False)
     """
     try:
         cl = get_client(account)
-        from telethon.tl.types import ReactionCustomEmoji, ReactionEmoji
-
-        if emoji.startswith("custom:"):
-            document_id = emoji.removeprefix("custom:")
-            if not document_id.isascii() or not document_id.isdigit() or int(document_id) <= 0:
-                return "Invalid custom reaction. Use custom:<positive document ID>."
-            reaction = ReactionCustomEmoji(document_id=int(document_id))
-        else:
-            reaction = ReactionEmoji(emoticon=emoji)
+        emojis = [emoji] if isinstance(emoji, str) else emoji
+        if not emojis:
+            return "No reactions given. Use remove_reaction to clear your reactions."
+        reactions = [_parse_reaction(item) for item in emojis]
+        if None in reactions:
+            return "Invalid custom reaction. Use custom:<positive document ID>."
 
         peer = await resolve_input_entity(chat_id, cl)
         await cl(
@@ -5026,10 +5037,12 @@ async def send_reaction(
                 peer=peer,
                 msg_id=message_id,
                 big=big,
-                reaction=[reaction],
+                reaction=reactions,
             )
         )
-        return f"Reaction '{emoji}' sent to message {message_id} in chat {chat_id}."
+        label = ", ".join(f"'{item}'" for item in emojis)
+        noun = "Reaction" if len(emojis) == 1 else "Reactions"
+        return f"{noun} {label} sent to message {message_id} in chat {chat_id}."
     except Exception as e:
         return log_and_format_error(
             "send_reaction", e, chat_id=chat_id, message_id=message_id, emoji=emoji
