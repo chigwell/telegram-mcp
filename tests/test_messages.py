@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from telegram_mcp.tools import messages
+from telethon.extensions import BinaryReader
 from telethon.tl.types import InputMediaPoll, Poll
 from telethon.tl.functions.messages import SendMediaRequest
 
@@ -190,6 +191,7 @@ async def test_create_poll_attributes(mock_telethon):
         quiz_mode=True,
         public_votes=False,
         close_date="2026-12-31 23:59:59",
+        correct_option=1,
     )
 
     assert "Poll created successfully" in res
@@ -198,6 +200,46 @@ async def test_create_poll_attributes(mock_telethon):
     assert poll.quiz is True
     assert poll.public_voters is False
     assert poll.close_date == datetime.fromisoformat("2026-12-31 23:59:59")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("correct_option", [0, 2])
+async def test_create_poll_quiz_names_its_correct_answer(mock_telethon, correct_option):
+    res = await messages.create_poll(
+        chat_id=12345678,
+        question="Capital of France?",
+        options=["Paris", "Lyon", "Nice"],
+        quiz_mode=True,
+        correct_option=correct_option,
+    )
+
+    assert "Poll created successfully" in res
+    media = mock_telethon["sent_requests"][0].media
+    assert media.poll.quiz is True
+    assert media.correct_answers == [correct_option]
+    # The index must also serialize into the request Telegram receives.
+    decoded = BinaryReader(bytes(media)).tgread_object()
+    assert decoded.correct_answers == [correct_option]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"quiz_mode": True}, "quiz_mode requires correct_option"),
+        ({"quiz_mode": True, "correct_option": 2}, "out of range"),
+        ({"quiz_mode": True, "correct_option": -1}, "out of range"),
+        ({"correct_option": 0}, "requires quiz_mode=True"),
+    ],
+)
+async def test_create_poll_rejects_bad_correct_option(mock_telethon, kwargs, error):
+    res = await messages.create_poll(
+        chat_id=12345678, question="Quiz question", options=["A", "B"], **kwargs
+    )
+
+    assert res.startswith("Error: ")
+    assert error in res
+    assert mock_telethon["sent_requests"] == []
 
 
 @pytest.mark.asyncio

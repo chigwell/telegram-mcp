@@ -22,10 +22,10 @@ from telegram_mcp.event_source import (
     replay_options,
     replay_start,
     require_scope,
-    EVENT_NAME,
     EventError,
-    event_definition,
-    message_event,
+    check_event_name,
+    event_definitions,
+    log_event,
     normalize_arguments,
 )
 
@@ -105,17 +105,14 @@ async def _stream_arguments(params, mode="stream") -> tuple[dict, int | None]:
     allowed.add("maxEvents" if mode == "poll" else "heartbeatMs")
     if set(params) - allowed:
         raise EventError("Invalid event stream parameters.")
-    if not isinstance(params.get("name"), str):
-        raise EventError("Select an event name.")
-    if params["name"] != EVENT_NAME:
-        raise EventError("Unknown event name.", -32023, data={"kind": "event"})
+    name = check_event_name(params.get("name"))
     position(params.get("cursor"))
     max_age = replay_options(params)
     if "heartbeatMs" in params and (
         type(params["heartbeatMs"]) is not int or params["heartbeatMs"] <= 0
     ):
         raise EventError("heartbeatMs must be a positive integer.")
-    args = await normalize_arguments(params.get("arguments", {}))
+    args = await normalize_arguments(params.get("arguments", {}), name=name)
     return args, max_age
 
 
@@ -165,13 +162,14 @@ class EventProtocol:
         delivery = ["poll", "push"]
         if self.webhooks is not None and self.owner is not None:
             delivery.append("webhook")
-        definition = event_definition(delivery)
+        definitions = event_definitions(delivery)
         if "webhook" not in delivery:
-            definition["description"] += (
-                " Webhooks require authenticated Streamable HTTP;"
-                " configure HTTP authentication on the server and client."
-            )
-        return {"events": [definition]}
+            for definition in definitions:
+                definition["description"] += (
+                    " Webhooks require authenticated Streamable HTTP;"
+                    " configure HTTP authentication on the server and client."
+                )
+        return {"events": definitions}
 
     async def handle(self, request):
         params = request.params.model_dump(by_alias=True, exclude_unset=True)
@@ -236,7 +234,7 @@ class EventProtocol:
     async def poll(self, params):
         args, max_age = await _stream_arguments(params, "poll")
         require_scope(args)
-        after, gap = position(params.get("cursor"))
+        after, gap = position(params.get("cursor"), args)
         from telegram_mcp.tools import events
 
         records, after, lost, more = read_page(
@@ -247,7 +245,7 @@ class EventProtocol:
             replay_head=events._event_seq,
         )
         return {
-            "events": [message_event(r) for r in records],
+            "events": [log_event(r) for r in records],
             "cursor": cursor(after),
             "truncated": gap or lost,
             "hasMore": more,
@@ -260,7 +258,7 @@ class EventProtocol:
         args, max_age = await _stream_arguments(params)
         context = self.server._mcp_server.request_context
         resume_cursor = params.get("cursor")
-        after_seq, gap = position(resume_cursor)
+        after_seq, gap = position(resume_cursor, args)
         replay_window = capture_replay_window(resume_cursor, max_age)
         heartbeat_ms = max(1, int(self.heartbeat_seconds * 1000))
         heartbeat_ms = min(heartbeat_ms, max(1000, params.get("heartbeatMs", heartbeat_ms)))
@@ -294,7 +292,7 @@ class EventProtocol:
             if gap:
                 await active(True, earliest_replay_position(records, scanned))
             for record in records:
-                await _notify(context, "event", message_event(record))
+                await _notify(context, "event", log_event(record))
                 heartbeat_at = time.monotonic() + heartbeat_seconds
             after_seq = scanned
             remaining = heartbeat_at - time.monotonic()

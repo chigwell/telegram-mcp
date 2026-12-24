@@ -1,109 +1,115 @@
-"""Both invite-link tools prefer the same two Telegram export methods."""
+"""Both invite-link tools export a link and report why Telegram refuses it."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock
 
 import pytest
-from telethon import functions, types
+from telethon import TelegramClient, errors, functions, types
 
 from telegram_mcp.tools import groups
 
+TOOLS = pytest.mark.parametrize("tool", [groups.get_invite_link, groups.export_chat_invite])
+
+
+def _channel(**kwargs):
+    return types.Channel(id=42, title="Channel", photo=None, date=None, **kwargs)
+
+
+def _full_chat(link):
+    invite = types.ChatInviteExported(link=link, admin_id=1, date=None) if link else None
+    return SimpleNamespace(full_chat=SimpleNamespace(exported_invite=invite))
+
 
 @pytest.fixture
-def invite_export(monkeypatch):
-    chat = types.Channel(id=42, title="Channel", photo=None, date=None)
-    client = AsyncMock()
-    client.export_chat_invite_link = AsyncMock()
-    resolve = AsyncMock(return_value=chat)
-    error_response = Mock(return_value="Formatted error")
-    monkeypatch.setattr(groups, "get_client", lambda account=None: client)
-    monkeypatch.setattr(groups, "resolve_entity", resolve)
-    monkeypatch.setattr(groups, "log_and_format_error", error_response)
-    return chat, client, resolve, error_response
+def connect(monkeypatch):
+    def connect(chat, *responses):
+        # The spec allows only what Telethon's client really has.
+        client = AsyncMock(spec=TelegramClient, side_effect=responses)
+        monkeypatch.setattr(groups, "get_client", lambda account=None: client)
+        monkeypatch.setattr(groups, "resolve_entity", AsyncMock(return_value=chat))
+        return client
+
+    return connect
+
+
+def _requests(client):
+    return [type(call.args[0]) for call in client.await_args_list]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", [groups.get_invite_link, groups.export_chat_invite])
-async def test_primary_invite_link(invite_export, tool):
-    chat, client, resolve, _ = invite_export
-    client.return_value = SimpleNamespace(link="https://t.me/+primary")
+@TOOLS
+async def test_exports_a_link(connect, tool):
+    chat = _channel()
+    client = connect(chat, SimpleNamespace(link="https://t.me/+primary"))
 
     assert await tool(42) == "https://t.me/+primary"
 
-    resolve.assert_awaited_once_with(42, client)
     client.assert_awaited_once()
     request = client.await_args.args[0]
     assert isinstance(request, functions.messages.ExportChatInviteRequest)
     assert request.peer is chat
-    client.export_chat_invite_link.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", [groups.get_invite_link, groups.export_chat_invite])
+@TOOLS
+async def test_reports_missing_admin_rights(connect, tool):
+    connect(_channel(), errors.ChatAdminRequiredError(None), _full_chat(None))
+
+    assert "Telegram returned CHAT_ADMIN_REQUIRED" in await tool(42)
+
+
+@pytest.mark.asyncio
+@TOOLS
+async def test_reports_a_flood_wait_without_another_request(connect, tool):
+    client = connect(_channel(username="public"), errors.FloodWaitError(None, capture=77))
+
+    assert "77" in await tool(42)
+    client.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_get_invite_link_reports_a_flood_wait_of_the_lookup(connect):
+    client = connect(
+        _channel(), errors.ChatAdminRequiredError(None), errors.FloodWaitError(None, capture=77)
+    )
+
+    result = await groups.get_invite_link(42)
+
+    assert "requires waiting 77 seconds" in result
+    assert "CHAT_ADMIN_REQUIRED" not in result
+    assert client.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_invite_link_returns_the_public_link(connect):
+    client = connect(_channel(username="public"), errors.ChatAdminRequiredError(None))
+
+    assert await groups.get_invite_link(42) == "https://t.me/public"
+    client.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("primary_response", "warning"),
+    ("chat", "lookup"),
     [
-        (SimpleNamespace(), "ExportChatInviteRequest not available, using alternative method"),
+        (_channel(), functions.channels.GetFullChannelRequest),
         (
-            RuntimeError("primary failed"),
-            "ExportChatInviteRequest failed; trying alternative method",
+            types.Chat(
+                id=42, title="Group", photo=None, participants_count=2, date=None, version=1
+            ),
+            functions.messages.GetFullChatRequest,
         ),
     ],
 )
-async def test_alternate_invite_link(invite_export, tool, primary_response, warning, monkeypatch):
-    chat, client, _, _ = invite_export
-    client.side_effect = [primary_response]
-    client.export_chat_invite_link.return_value = ""
-    log_warning = Mock()
-    monkeypatch.setattr(groups.logger, "warning", log_warning)
+async def test_get_invite_link_returns_the_link_in_the_full_info(connect, chat, lookup):
+    client = connect(chat, RuntimeError("export failed"), _full_chat("https://t.me/+stored"))
 
-    assert await tool(42) == ""
-
-    request = client.await_args.args[0]
-    assert isinstance(request, functions.messages.ExportChatInviteRequest)
-    assert client.mock_calls == [
-        call(request),
-        call.export_chat_invite_link(chat),
-    ]
-    log_warning.assert_called_once_with(warning)
+    assert await groups.get_invite_link(42) == "https://t.me/+stored"
+    assert _requests(client) == [functions.messages.ExportChatInviteRequest, lookup]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("full_chat", "expected"),
-    [
-        (SimpleNamespace(invite_link="https://t.me/+stored"), "https://t.me/+stored"),
-        (SimpleNamespace(invite_link=None), "No invite link available."),
-        (RuntimeError("chat lookup failed"), "Could not retrieve invite link for this chat."),
-    ],
-)
-async def test_get_invite_link_final_chat_lookup(invite_export, full_chat, expected):
-    chat, client, _, error_response = invite_export
-    client.export_chat_invite_link.side_effect = RuntimeError("alternate failed")
-    response = (
-        full_chat if isinstance(full_chat, Exception) else SimpleNamespace(full_chat=full_chat)
-    )
-    client.side_effect = [RuntimeError("primary failed"), response]
+async def test_get_invite_link_keeps_the_export_error_when_the_lookup_fails(connect):
+    connect(_channel(), errors.ChatAdminRequiredError(None), RuntimeError("lookup failed"))
 
-    assert await groups.get_invite_link(42) == expected
-
-    primary, alternate, final = client.mock_calls
-    assert isinstance(primary.args[0], functions.messages.ExportChatInviteRequest)
-    assert alternate == call.export_chat_invite_link(chat)
-    assert isinstance(final.args[0], functions.messages.GetFullChatRequest)
-    assert final.args[0].chat_id == chat.id
-    error_response.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_export_chat_invite_reports_alternate_failure(invite_export):
-    chat, client, _, error_response = invite_export
-    error = RuntimeError("alternate failed")
-    client.side_effect = RuntimeError("primary failed")
-    client.export_chat_invite_link.side_effect = error
-
-    assert await groups.export_chat_invite(42) == "Formatted error"
-
-    client.assert_awaited_once()
-    client.export_chat_invite_link.assert_awaited_once_with(chat)
-    error_response.assert_called_once_with("export_chat_invite", error, chat_id=42)
+    assert "Telegram returned CHAT_ADMIN_REQUIRED" in await groups.get_invite_link(42)

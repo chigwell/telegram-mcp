@@ -363,14 +363,15 @@ async def _main() -> None:
         # Warm entity caches — StringSession has no persistent cache,
         # so fetch all dialogs once per client to populate them.
         # Runs in background: blocking startup on this (e.g. under a
-        # GetDialogsRequest flood wait) makes MCP clients time out, and
-        # resolve_entity() re-warms the cache on miss anyway.
+        # GetDialogsRequest flood wait) makes MCP clients time out. A later
+        # resolve_entity() can retry after the recent-warm grace period.
         print("Warming entity caches (background)...", file=sys.stderr)
 
         async def _warm_caches() -> None:
             async def _warm_client(label: str, cl: TelegramClient) -> None:
                 try:
                     await cl.get_dialogs()
+                    _runtime.record_dialog_warm(cl)
                 except BotMethodInvalidError:
                     print(
                         f"Skipping entity cache pre-warm for bot client "
@@ -472,6 +473,7 @@ async def _main() -> None:
 
 
 def main() -> None:
+    _runtime.keep_console_logs_single()
     _configure_allowed_roots_from_cli(sys.argv[1:])
     # Apply CLI transport/host/port overrides to environment (runtime sets globals)
     transport = _runtime._CLI_TRANSPORT or "stdio"

@@ -11,7 +11,7 @@ from telethon.tl import functions, types
 
 from telegram_mcp import contact_sheet, runtime
 from telegram_mcp.photo_source import PhotoReference
-from telegram_mcp.tools import media, profile
+from telegram_mcp.tools import chats, media, profile
 
 
 class _Entity:
@@ -63,7 +63,7 @@ async def test_list_photos_returns_text_only_and_exposes_openable_ids(patched_me
     indexed = json.loads(result)
     assert indexed["source"] == "avatars"
     assert indexed["count"] == 2
-    assert [photo["id"] for photo in indexed["photos"]] == [200, 100]
+    assert [photo["id"] for photo in indexed["photos"]] == ["200", "100"]
     assert indexed["photos"][0]["is_current"] is True
 
 
@@ -83,9 +83,9 @@ async def test_user_photo_tools_read_the_same_avatar_page(monkeypatch, ids):
     legacy_ids = json.loads(await profile.get_user_photos(7, limit=2))
     indexed = json.loads(await media.list_photos(7, limit=2))
 
-    assert legacy_ids == ids
+    assert legacy_ids == [str(photo_id) for photo_id in ids]
     assert indexed["photos"] == [
-        {"id": photo_id, "date": photo_date.isoformat(), "is_current": photo_id == 200}
+        {"id": str(photo_id), "date": photo_date.isoformat(), "is_current": photo_id == 200}
         for photo_id in ids
     ]
     requests = [call.args[0] for call in client.await_args_list]
@@ -117,10 +117,10 @@ async def test_full_user_avatar_id_matches_list_photos(monkeypatch, avatar_id):
     details = json.loads(await profile.get_full_user(7))
     listed = json.loads(await media.list_photos(7, limit=2))
 
-    assert details["current_avatar_id"] == avatar_id
-    assert [item["id"] for item in listed["photos"]] == [photo.id for photo in history]
+    assert details["current_avatar_id"] == (str(avatar_id) if avatar_id is not None else None)
+    assert [item["id"] for item in listed["photos"]] == [str(photo.id) for photo in history]
     assert [item["id"] for item in listed["photos"] if item["is_current"]] == (
-        [avatar_id] if avatar_id is not None else []
+        [str(avatar_id)] if avatar_id is not None else []
     )
     assert [type(call.args[0]) for call in client.await_args_list] == [
         functions.users.GetFullUserRequest,
@@ -155,8 +155,8 @@ async def test_list_channel_avatars_uses_service_message_dates_and_skips_removal
     indexed = json.loads(await media.list_photos(-1000000000009, limit=3))
 
     assert indexed["photos"] == [
-        {"id": 200, "date": service_date.isoformat(), "is_current": True},
-        {"id": 100, "date": None, "is_current": False},
+        {"id": "200", "date": service_date.isoformat(), "is_current": True},
+        {"id": "100", "date": None, "is_current": False},
     ]
     (entity,) = client.get_messages.await_args.args
     assert entity is channel
@@ -224,6 +224,68 @@ async def test_open_photo_returns_viewable_image(patched_media):
     assert result._mime_type == "image/jpeg"
 
 
+class _AvatarClient:
+    """One user whose current avatar is AVATAR_ID, with a newer photo listed before it."""
+
+    AVATAR_ID = 1820385360168986609
+
+    def __init__(self):
+        self.user = types.User(
+            id=7, first_name="Ada", photo=types.UserProfilePhoto(photo_id=self.AVATAR_ID, dc_id=1)
+        )
+        self.downloaded = []
+
+    async def __call__(self, request):
+        if isinstance(request, functions.photos.GetUserPhotosRequest):
+            return SimpleNamespace(
+                photos=[SimpleNamespace(id=self.AVATAR_ID + 1), SimpleNamespace(id=self.AVATAR_ID)]
+            )
+        if isinstance(request, functions.users.GetFullUserRequest):
+            return SimpleNamespace(users=[self.user], full_user=SimpleNamespace(about=None))
+        if isinstance(request, functions.messages.GetPeerDialogsRequest):
+            return SimpleNamespace(dialogs=[])
+        raise AssertionError(f"unexpected request {type(request).__name__}")
+
+    async def get_input_entity(self, entity):
+        return types.InputPeerUser(user_id=entity.id, access_hash=0)
+
+    async def get_messages(self, entity, limit=None):
+        return []
+
+    async def download_media(self, photo, file=None):
+        self.downloaded.append(photo.id)
+        return _jpeg_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, arguments, read_id",
+    [
+        ("list_photos", {"chat_id": 7}, lambda answer: answer["photos"][1]["id"]),
+        ("get_user_photos", {"user_id": 7}, lambda answer: answer[1]),
+        ("get_full_user", {"username": 7}, lambda answer: answer["current_avatar_id"]),
+        ("get_chat", {"chat_id": 7}, lambda answer: answer["current_avatar_id"]),
+    ],
+)
+async def test_avatar_id_survives_javascript_numbers(
+    monkeypatch, javascript_client, tool, arguments, read_id
+):
+    client = _AvatarClient()
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(profile, "ensure_connected", AsyncMock())
+    for module in (chats, media, profile):
+        monkeypatch.setattr(module, "get_client", lambda account=None: client)
+        monkeypatch.setattr(module, "resolve_entity", AsyncMock(return_value=client.user))
+
+    avatar_id = read_id(await javascript_client(tool, **arguments))
+    opened = await javascript_client("open_photo", chat_id=7, photo_id=avatar_id)
+
+    # Without an id open_photo falls back to the current avatar, so check it had one.
+    assert avatar_id == str(client.AVATAR_ID)
+    assert opened.type == "image"
+    assert client.downloaded == [client.AVATAR_ID]
+
+
 @pytest.mark.asyncio
 async def test_open_photo_with_message_id_selects_the_message_source(patched_media):
     seen = {}
@@ -287,6 +349,35 @@ async def test_open_photo_reports_a_missing_identifier_instead_of_raising(patche
 
     assert "No avatars photo found" in result
     assert "404" in result
+
+
+@pytest.mark.asyncio
+async def test_open_photo_accepts_an_avatar_id_as_a_string(monkeypatch):
+    # Avatar ids go past 2^53, so a client may only be able to send the exact digits.
+    avatar_id = 5949397220094317026
+    user = types.User(id=7, photo=types.UserProfilePhoto(photo_id=1, dc_id=1))
+    older = SimpleNamespace(id=avatar_id, sizes=[])
+    client = AsyncMock(return_value=SimpleNamespace(photos=[SimpleNamespace(id=1), older]))
+    client.download_media = AsyncMock(return_value=_jpeg_bytes())
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(media, "get_client", lambda account=None: client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value=user))
+
+    result = await media.open_photo(7, photo_id=str(avatar_id))
+
+    assert isinstance(result, Image)
+    assert client.download_media.await_args.args[0] is older
+
+
+@pytest.mark.asyncio
+async def test_open_photo_rejects_a_non_numeric_photo_id(patched_media):
+    find = AsyncMock()
+    patched_media.setattr(media, "find_photo_reference", find)
+
+    result = await media.open_photo("example_user", photo_id="current")
+
+    assert "Invalid photo_id" in result
+    find.assert_not_awaited()
 
 
 @pytest.mark.asyncio

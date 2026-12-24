@@ -1,5 +1,6 @@
 import base64
 import argparse
+import weakref
 import os
 import re
 import sys
@@ -140,6 +141,15 @@ def get_entity_type(entity: Any) -> str:
             return "Supergroup"
         return "Channel" if getattr(entity, "broadcast", False) else "Group"
     return type(entity).__name__
+
+
+def parse_large_id(value: Union[int, str]) -> int:
+    """Parse a photo, GIF or custom emoji ID given as a number or as its digits.
+
+    These IDs go past 2^53, where a client that keeps JSON numbers as doubles rounds
+    them, so tools also take the digits as a string. Raises ValueError otherwise.
+    """
+    return int(str(value).strip().strip("\"'"))
 
 
 def get_marked_id(entity: Any) -> int:
@@ -1538,13 +1548,23 @@ async def ensure_connected(cl: TelegramClient = None):
             await _reconnect_once(cl, key)
 
 
-# Setup robust logging with both file and console output
+def console_log_level(value=None) -> int:
+    """Return the console log level from TELEGRAM_MCP_LOG_LEVEL (default ERROR)."""
+    name = (os.getenv("TELEGRAM_MCP_LOG_LEVEL", "") if value is None else value).strip().upper()
+    level = logging.getLevelName(name) if name else logging.ERROR
+    return level if isinstance(level, int) else logging.ERROR
+
+
+# Setup robust logging with both file and console output. The console follows
+# TELEGRAM_MCP_LOG_LEVEL (for example INFO to see webhook delivery outcomes);
+# mcp_errors.log keeps only errors.
+LOG_LEVEL = console_log_level()
 logger = logging.getLogger("telegram_mcp")
-logger.setLevel(logging.ERROR)  # Set to ERROR for production, INFO for debugging
+logger.setLevel(min(LOG_LEVEL, logging.ERROR))
 
 # Create console handler
 console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.ERROR)  # Set to ERROR for production, INFO for debugging
+console_handler.setLevel(LOG_LEVEL)
 
 # Create file handler with absolute path. Keep the legacy location next to
 # top-level main.py, even though runtime code now lives inside telegram_mcp/.
@@ -1577,6 +1597,16 @@ except Exception:
     # Fallback to console-only logging
     logger.addHandler(console_handler)
     logger.error("Failed to set up log file handler; using console logging only.")
+
+
+def keep_console_logs_single() -> None:
+    """Stop telegram_mcp records from also reaching the root handler.
+
+    The MCP SDK installs its own root handler when the server runs, so every
+    record would print twice. Called only by the server entry point, so tests
+    that capture logs through the root logger keep working.
+    """
+    logger.propagate = False
 
 
 # File-path tool security configuration
@@ -3831,6 +3861,54 @@ async def _call_resolver_for_identifier(
     return await get(identifier)
 
 
+_DIALOG_WARM_RETRY_SECONDS = 600
+_RECENT_DIALOG_WARM_SECONDS = 60
+_dialog_warm_attempts = weakref.WeakKeyDictionary()
+_recent_dialog_warm = weakref.WeakKeyDictionary()
+
+
+def record_dialog_warm(client):
+    """Record a completed full scan so an immediate cache miss does not rescan."""
+    _recent_dialog_warm[client] = time.monotonic() + _RECENT_DIALOG_WARM_SECONDS
+
+
+async def _warm_dialogs_for_resolution(client, identifier):
+    """Coalesce and pace full dialog scans for an unresolved numeric peer."""
+    if type(identifier) is not int:
+        await client.get_dialogs()
+        return
+    attempts = _dialog_warm_attempts.setdefault(client, {})
+    current = time.monotonic()
+    if len(attempts) >= 512 and identifier not in attempts:
+        oldest = next((key for key, (_, task) in attempts.items() if task is None), None)
+        if oldest is not None:
+            attempts.pop(oldest)
+    attempt = attempts.get(identifier)
+    if attempt and (attempt[1] is not None or attempt[0] > current):
+        if attempt[1] is not None:
+            await asyncio.shield(attempt[1])
+        return
+    if _recent_dialog_warm.get(client, 0) > current:
+        return
+
+    async def scan():
+        try:
+            await client.get_dialogs()
+            record_dialog_warm(client)
+        except asyncio.CancelledError:
+            attempts.pop(identifier, None)
+            raise
+        except Exception:
+            # A failed scan tells us nothing about the missing peer.
+            attempts.pop(identifier, None)
+        else:
+            attempts[identifier] = (time.monotonic() + _DIALOG_WARM_RETRY_SECONDS, None)
+
+    task = asyncio.create_task(scan())
+    attempts[identifier] = (current + _DIALOG_WARM_RETRY_SECONDS, task)
+    await asyncio.shield(task)
+
+
 async def _resolve_with_cache_warmup(
     getter: str, get: Any, client: Any, identifier: Union[int, str]
 ) -> Any:
@@ -3844,7 +3922,7 @@ async def _resolve_with_cache_warmup(
         return await _call_resolver_for_identifier(getter, get, client, identifier)
     except ValueError:
         try:
-            await client.get_dialogs()
+            await _warm_dialogs_for_resolution(client, identifier)
         except (BotMethodInvalidError, Exception):
             pass
         return await _call_resolver_for_identifier(getter, get, client, identifier)

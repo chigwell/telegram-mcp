@@ -1130,6 +1130,105 @@ async def test_resolve_entity_tries_marked_id_candidates_after_cache_miss(monkey
 
 
 @pytest.mark.asyncio
+async def test_missing_numeric_entity_does_not_reload_all_dialogs_on_every_call(monkeypatch):
+    async def noop(_client):
+        return None
+
+    class MissingClient(_ResolvingClient):
+        available = False
+
+        async def _resolve(self, identifier):
+            self.calls.append(identifier)
+            if self.available:
+                return f"entity:{identifier}"
+            raise ValueError("unknown peer")
+
+    client = MissingClient("entity", [])
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Could not resolve"):
+            await runtime.resolve_entity(10001, client)
+
+    assert client.dialogs_loaded == 1
+    with pytest.raises(ValueError, match="Could not resolve"):
+        await runtime.resolve_entity(10002, client)
+    assert client.dialogs_loaded == 1
+    runtime._recent_dialog_warm[client] = 0
+    with pytest.raises(ValueError, match="Could not resolve"):
+        await runtime.resolve_entity(10002, client)
+    assert client.dialogs_loaded == 2
+
+    client.available = True
+    assert await runtime.resolve_entity(10001, client) == "entity:10001"
+    assert client.dialogs_loaded == 2
+
+    client.available = False
+    runtime._dialog_warm_attempts[client][10001] = (0, None)
+    runtime._recent_dialog_warm[client] = 0
+    with pytest.raises(ValueError, match="Could not resolve"):
+        await runtime.resolve_entity(10001, client)
+    assert client.dialogs_loaded == 3
+
+
+@pytest.mark.asyncio
+async def test_recent_startup_dialog_warm_skips_duplicate_scan(monkeypatch):
+    async def noop(_client):
+        return None
+
+    class MissingClient(_ResolvingClient):
+        async def _resolve(self, identifier):
+            raise ValueError("unknown peer")
+
+    client = MissingClient("entity", [])
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+    runtime.record_dialog_warm(client)
+
+    with pytest.raises(ValueError, match="Could not resolve"):
+        await runtime.resolve_entity(10001, client)
+    assert client.dialogs_loaded == 0
+
+    runtime._recent_dialog_warm[client] = 0
+    with pytest.raises(ValueError, match="Could not resolve"):
+        await runtime.resolve_entity(10001, client)
+    assert client.dialogs_loaded == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_concurrent_missing_numeric_entity_shares_dialog_warm(monkeypatch, cancel_first):
+    async def noop(_client):
+        return None
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class MissingClient(_ResolvingClient):
+        async def get_dialogs(self):
+            self.dialogs_loaded += 1
+            started.set()
+            await release.wait()
+
+        async def _resolve(self, identifier):
+            raise ValueError("unknown peer")
+
+    client = MissingClient("entity", [])
+    monkeypatch.setattr(runtime, "ensure_connected", noop)
+
+    first = asyncio.create_task(runtime.resolve_entity(10001, client))
+    await started.wait()
+    second = asyncio.create_task(runtime.resolve_entity(10001, client))
+    await asyncio.sleep(0)
+    if cancel_first:
+        first.cancel()
+    release.set()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError if cancel_first else ValueError)
+    assert isinstance(results[1], ValueError)
+    assert client.dialogs_loaded == 1
+
+
+@pytest.mark.asyncio
 async def test_resolve_input_entity_tries_marked_id_candidates_after_cache_miss(monkeypatch):
     async def noop(_client):
         return None
@@ -2046,3 +2145,27 @@ def test_discover_accounts_resolves_session_name_against_project_root(tmp_path, 
     accounts = runtime._discover_accounts()
     assert "default" in accounts
     assert accounts["default"].args[0] == str(fake_root / "app_session")
+
+
+@pytest.mark.asyncio
+async def test_failed_dialog_scan_can_retry_immediately(monkeypatch):
+    class Client(_ResolvingClient):
+        async def get_dialogs(self):
+            self.dialogs_loaded += 1
+            if self.dialogs_loaded == 1:
+                raise ConnectionError("temporary outage")
+
+        async def _resolve(self, identifier):
+            if self.dialogs_loaded < 2:
+                raise ValueError("missing peer")
+            return identifier
+
+    async def connected(client):
+        pass
+
+    monkeypatch.setattr(runtime, "ensure_connected", connected)
+    client = Client("entity", [])
+    with pytest.raises(ValueError, match="Could not resolve"):
+        await runtime.resolve_entity(10001, client)
+    assert await runtime.resolve_entity(10001, client) == 10001
+    assert client.dialogs_loaded == 2
