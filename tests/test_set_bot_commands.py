@@ -1,4 +1,4 @@
-"""set_bot_commands writes the default list and reports when the English one stays."""
+"""set_bot_commands writes the default list of the signed-in bot, and only of that one."""
 
 import pytest
 from telethon import errors, functions, types
@@ -36,9 +36,9 @@ class FakeBot:
         return self.lists.get(language, self.lists.get("", []))
 
 
-async def _set_commands(monkeypatch, client):
+async def _set_commands(monkeypatch, client, named=None):
     async def resolve(identifier, cl):
-        return await cl.get_me()
+        return named or await cl.get_me()
 
     monkeypatch.setattr(profile, "get_client", lambda account=None: client)
     monkeypatch.setattr(profile, "resolve_entity", resolve)
@@ -55,6 +55,24 @@ async def test_commands_reach_every_language_without_a_list(monkeypatch, languag
 
     assert result.startswith("Default bot commands set for helper_bot.")
     assert bot.commands_for(language) == ["start"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "named",
+    [
+        types.User(id=2, first_name="Other", bot=True),
+        types.Channel(id=1, title="News", photo=types.ChatPhotoEmpty(), date=None),
+    ],
+    ids=["another bot", "a channel with the ID of the bot"],
+)
+async def test_nothing_changes_when_the_username_is_not_the_signed_in_bot(monkeypatch, named):
+    bot = FakeBot({"": ["old"], "en": ["old"]})
+
+    result = await _set_commands(monkeypatch, bot, named=named)
+
+    assert result.startswith("Error: helper_bot is not the bot that this account is signed in as.")
+    assert bot.requests == []
 
 
 @pytest.mark.asyncio

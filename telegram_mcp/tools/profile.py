@@ -511,7 +511,7 @@ async def set_bot_commands(
     bot_username: str, commands: list, account: Optional[str] = None
 ) -> str:
     """
-    Set the default command list of a bot you own.
+    Set the default command list of the bot that this account is signed in as.
 
     Telegram shows it to users for whom the bot has no more specific list. The English list,
     which earlier versions of this tool wrote, is removed. Lists for other languages, or for
@@ -521,7 +521,7 @@ async def set_bot_commands(
     Regular user accounts cannot set bot commands.
 
     Args:
-        bot_username: The username of the bot to set commands for.
+        bot_username: The username of the signed-in bot. Any other bot is refused.
         commands: List of command dictionaries with 'command' and 'description' keys.
     """
     try:
@@ -543,8 +543,13 @@ async def set_bot_commands(
             BotCommand(command=c["command"], description=c["description"]) for c in commands
         ]
 
-        # Get the bot entity
-        await resolve_entity(bot_username, cl)
+        # The requests below act on the signed-in bot, whatever bot_username names.
+        bot = await resolve_entity(bot_username, cl)
+        if utils.get_peer_id(bot) != utils.get_peer_id(me):
+            return (
+                f"Error: {bot_username} is not the bot that this account is signed in as. "
+                "A bot can only set its own commands."
+            )
 
         # An empty language code sets the list for every language without a list of its own.
         scope = BotCommandScopeDefault()
