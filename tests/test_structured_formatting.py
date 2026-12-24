@@ -250,6 +250,8 @@ def test_dropped_control_characters_shift_entity_offsets():
     assert record["text"] == "abcd"
     assert record["entities"] == [{"type": "bold", "offset": 2, "length": 2}]
 
+    assert "formatting_incomplete" not in record
+
 
 def test_zero_width_character_does_not_split_an_entity():
     entity = types.MessageEntityItalic(0, 3)
@@ -258,6 +260,9 @@ def test_zero_width_character_does_not_split_an_entity():
 
     assert record["text"] == "ab"
     assert record["entities"] == [{"type": "italic", "offset": 0, "length": 2}]
+
+    assert record["formatting_incomplete"] is True
+    assert "entity_partially_sanitized" in record["formatting_incomplete_reasons"]
 
 
 def test_entity_after_emoji_keeps_utf16_offset():

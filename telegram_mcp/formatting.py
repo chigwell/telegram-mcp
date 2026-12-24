@@ -277,6 +277,11 @@ def project_entities(
             issues.append("entity_sanitized_away")
             continue
 
+        # Remapping the start alone is lossless. A shorter UTF-16 span
+        # means some characters inside the entity did not survive.
+        if end_index <= covered and out_end - out_start < length:
+            issues.append("entity_partially_sanitized")
+
         meta, meta_issues = _entity_metadata(entity)
         issues.extend(meta_issues)
         meta["offset"] = out_start
