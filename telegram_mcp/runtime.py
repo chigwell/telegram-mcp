@@ -1624,7 +1624,7 @@ _DEFAULT_EXTENSION_ALLOWLISTS: dict[str, set[str]] = {
 # keeps today's behaviour.
 EXTENSION_ALLOWLISTS: dict[str, set[str]] = dict(_DEFAULT_EXTENSION_ALLOWLISTS)
 MAX_FILE_BYTES: dict[str, int] = {
-    "download_media": 200 * 1024 * 1024,  # 200 MB
+    "download_media": 500 * 1024 * 1024,  # 500 MB
     "download_story": 200 * 1024 * 1024,
     "send_file": 200 * 1024 * 1024,  # 200 MB
     "edit_message_media": 200 * 1024 * 1024,  # 200 MB
