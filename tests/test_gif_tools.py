@@ -98,7 +98,7 @@ def server(monkeypatch):
 async def test_gif_search_returns_ids_that_send_gif_accepts(server):
     result = json.loads(await media.get_gif_search(query="cat", limit=2))
 
-    assert result == [GIF_ID, GIF_ID + 1]
+    assert result == [str(GIF_ID), str(GIF_ID + 1)]
     searches = [
         r for r in server.requests if isinstance(r, functions.messages.SearchGlobalRequest)
     ]
@@ -148,6 +148,18 @@ async def test_send_gif_accepts_the_id_as_a_string(server, gif_id):
     result = await media.send_gif(chat_id=101, gif_id=gif_id)
 
     assert result == f"GIF sent to chat 101.\nMessageIDs: [{SENT_ID}]"
+    (sent,) = [r for r in server.requests if isinstance(r, functions.messages.SendMediaRequest)]
+    assert sent.media.id.id == GIF_ID
+
+
+@pytest.mark.asyncio
+async def test_found_gif_id_survives_javascript_numbers(server, monkeypatch, javascript_client):
+    monkeypatch.setattr(runtime, "clients", {"default": server})
+
+    (found,) = await javascript_client("get_gif_search", query="cat", limit=1)
+    result = await javascript_client("send_gif", chat_id=FRIEND.id, gif_id=found)
+
+    assert result == f"GIF sent to chat {FRIEND.id}.\nMessageIDs: [{SENT_ID}]"
     (sent,) = [r for r in server.requests if isinstance(r, functions.messages.SendMediaRequest)]
     assert sent.media.id.id == GIF_ID
 
