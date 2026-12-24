@@ -1655,10 +1655,13 @@ async def get_common_chats(
         if limit < 1:
             limit = 1
 
+        # The cursor is the plain ID of a chat, but the chats are listed by their marked ID.
+        cursor, _ = utils.resolve_id(max_id)
+
         user_entity = await resolve_entity(user_id, cl)
         result = await cl(
             functions.messages.GetCommonChatsRequest(
-                user_id=user_entity, max_id=max_id, limit=limit
+                user_id=user_entity, max_id=cursor, limit=limit
             )
         )
 

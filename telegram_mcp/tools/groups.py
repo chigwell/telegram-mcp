@@ -1154,6 +1154,22 @@ async def remove_user(
         return log_and_format_error("remove_user", e, chat_id=chat_id, user_id=user_id)
 
 
+# What set_default_chat_permissions has no parameter for. Telegram replaces the whole set,
+# so a restriction missing from the request is lifted for every member.
+_RESTRICTIONS_WITHOUT_PARAMETER = (
+    "manage_topics",
+    "send_reactions",
+    "edit_rank",
+    "manage_linked_peers",
+)
+
+
+def _restrictions_without_parameter(entity) -> Dict[str, bool]:
+    """The chat's current default restrictions that the tool cannot express."""
+    current = getattr(entity, "default_banned_rights", None)
+    return {name: True for name in _RESTRICTIONS_WITHOUT_PARAMETER if getattr(current, name, None)}
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Set Default Chat Permissions",
@@ -1186,6 +1202,8 @@ async def set_default_chat_permissions(
 
     Pass True to allow, False to restrict. (Internally inverted to match
     Telegram's ChatBannedRights semantics where True means "banned".)
+    Permissions without a parameter here, such as creating topics or reacting to
+    messages, stay as they are.
 
     Args:
         chat_id: ID or username of the chat.
@@ -1219,6 +1237,7 @@ async def set_default_chat_permissions(
             change_info=not change_info,
             invite_users=not invite_users,
             pin_messages=not pin_messages,
+            **_restrictions_without_parameter(entity),
         )
         await cl(
             functions.messages.EditChatDefaultBannedRightsRequest(
@@ -1669,20 +1688,21 @@ async def get_banned_users(chat_id: Union[int, str], account: Optional[str] = No
 
 
 async def _export_invite_link(cl, entity) -> str:
-    """Try both export methods and let the caller handle the final failure."""
-    try:
-        result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
-        return result.link
-    except AttributeError:
-        logger.warning("ExportChatInviteRequest not available, using alternative method")
-    except Exception:
-        logger.warning("ExportChatInviteRequest failed; trying alternative method")
+    result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
+    return result.link
 
-    try:
-        return await cl.export_chat_invite_link(entity)
-    except Exception:
-        logger.warning("export_chat_invite_link failed; trying final method")
-        raise
+
+async def _existing_invite_link(cl, entity) -> Optional[str]:
+    """The public link of a chat, or the invite link in its full info."""
+    if getattr(entity, "username", None):
+        return f"https://t.me/{entity.username}"
+    if isinstance(entity, Channel):
+        full = await cl(functions.channels.GetFullChannelRequest(channel=entity))
+    elif isinstance(entity, Chat):
+        full = await cl(functions.messages.GetFullChatRequest(chat_id=entity.id))
+    else:
+        return None
+    return getattr(full.full_chat.exported_invite, "link", None)
 
 
 @mcp.tool(
@@ -1693,6 +1713,8 @@ async def _export_invite_link(cl, entity) -> str:
 async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = None) -> str:
     """
     Get the invite link for a group or channel.
+
+    Without the right to create one, this returns the public t.me link if the chat has one.
     """
     try:
         cl = get_client(account)
@@ -1700,19 +1722,20 @@ async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = Non
 
         try:
             return await _export_invite_link(cl, entity)
-        except Exception:
-            # The last resort is specific to this tool.
-            pass
-
-        try:
-            if isinstance(entity, (Chat, Channel)):
-                full_chat = await cl(functions.messages.GetFullChatRequest(chat_id=entity.id))
-                if hasattr(full_chat, "full_chat") and hasattr(full_chat.full_chat, "invite_link"):
-                    return full_chat.full_chat.invite_link or "No invite link available."
-        except Exception:
-            logger.warning("GetFullChatRequest failed")
-
-        return "Could not retrieve invite link for this chat."
+        except Exception as e:
+            if _is_flood_wait(e):
+                raise
+            try:
+                link = await _existing_invite_link(cl, entity)
+            except Exception as lookup_error:
+                if _is_flood_wait(lookup_error):
+                    raise
+                logger.warning("Could not read the existing invite link")
+                link = None
+            if link:
+                return link
+            # Report why the export failed, not the missing fallback.
+            raise
     except Exception as e:
         return log_and_format_error("get_invite_link", e, chat_id=chat_id)
 
