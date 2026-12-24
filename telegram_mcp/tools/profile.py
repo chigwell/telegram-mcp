@@ -3,6 +3,7 @@
 from telegram_mcp.photo_source import current_avatar_id as _current_avatar_id
 from telegram_mcp.photo_source import fetch_user_photo_page
 from telegram_mcp.runtime import *
+from telegram_mcp.runtime import _is_flood_wait
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Get Me", openWorldHint=True, readOnlyHint=True))
@@ -485,6 +486,21 @@ async def get_bot_info(bot_username: str, account: Optional[str] = None) -> str:
         return log_and_format_error("get_bot_info", e, bot_username=bot_username)
 
 
+def _english_list_kept_message(bot_username: str, error: Exception) -> str:
+    text = (
+        f"Error: The default commands of {bot_username} were set, but removing its English list "
+        "failed. If the bot has one, users with an English app still see that list instead. "
+        "Call set_bot_commands again"
+    )
+    if _is_flood_wait(error):
+        seconds = getattr(error, "seconds", None) or 0
+        return (
+            f"{text} after waiting {seconds} seconds (Telegram rate limit; "
+            "do NOT retry before then)."
+        )
+    return f"{text}."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Set Bot Commands", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -496,12 +512,17 @@ async def set_bot_commands(
     bot_username: str, commands: list, account: Optional[str] = None
 ) -> str:
     """
-    Set bot commands for a bot you own.
+    Set the default command list of the bot that this account is signed in as.
+
+    Telegram shows it to users for whom the bot has no more specific list. The English list,
+    which earlier versions of this tool wrote, is removed. Lists for other languages, or for
+    certain chats or users, are left unchanged and still replace the default one there.
+
     Note: This function can only be used if the Telegram client is a bot account.
     Regular user accounts cannot set bot commands.
 
     Args:
-        bot_username: The username of the bot to set commands for.
+        bot_username: The username of the signed-in bot. Any other bot is refused.
         commands: List of command dictionaries with 'command' and 'description' keys.
     """
     try:
@@ -516,26 +537,42 @@ async def set_bot_commands(
 
         # Import required types
         from telethon.tl.types import BotCommand, BotCommandScopeDefault
-        from telethon.tl.functions.bots import SetBotCommandsRequest
+        from telethon.tl.functions.bots import ResetBotCommandsRequest, SetBotCommandsRequest
 
         # Create BotCommand objects from the command dictionaries
         bot_commands = [
             BotCommand(command=c["command"], description=c["description"]) for c in commands
         ]
 
-        # Get the bot entity
-        await resolve_entity(bot_username, cl)
-
-        # Set the commands with proper scope
-        await cl(
-            SetBotCommandsRequest(
-                scope=BotCommandScopeDefault(),
-                lang_code="en",  # Default language code
-                commands=bot_commands,
+        # The requests below act on the signed-in bot, whatever bot_username names.
+        bot = await resolve_entity(bot_username, cl)
+        if utils.get_peer_id(bot) != utils.get_peer_id(me):
+            return (
+                f"Error: {bot_username} is not the bot that this account is signed in as. "
+                "A bot can only set its own commands."
             )
-        )
 
-        return f"Bot commands set for {bot_username}."
+        # An empty language code sets the list for every language without a list of its own.
+        scope = BotCommandScopeDefault()
+        if not await cl(SetBotCommandsRequest(scope=scope, lang_code="", commands=bot_commands)):
+            return f"Error: Telegram did not set the commands of {bot_username}."
+
+        # Earlier versions wrote only an English list. It would hide the new one.
+        try:
+            if not await cl(ResetBotCommandsRequest(scope=scope, lang_code="en")):
+                raise RuntimeError("Telegram did not remove the English list")
+        except Exception as e:
+            return log_and_format_error(
+                "set_bot_commands",
+                e,
+                user_message=_english_list_kept_message(bot_username, e),
+                bot_username=bot_username,
+            )
+
+        return (
+            f"Default bot commands set for {bot_username}. "
+            "Lists for languages other than English were not changed."
+        )
     except ImportError as ie:
         return log_and_format_error("set_bot_commands", ie)
     except Exception as e:
