@@ -43,6 +43,10 @@ from telegram_mcp.event_source import EVENT_NAME, event_definition  # noqa: F401
 logger = logging.getLogger(__name__)
 DEFAULT_TTL_MS = 3_600_000
 MAX_TTL_MS = 86_400_000
+# ChatGPT learns about lost events only when it refreshes, so make it refresh often.
+CHATGPT_MAX_TTL_MS = 900_000
+# Repeat a loss report this long, in case the client never received the first response.
+LOSS_REPORT_SECONDS = 60
 MAX_SUBSCRIPTIONS = 100
 
 
@@ -212,6 +216,10 @@ class MessageSubscriptions:
         self.readers = {}
         self.verified = {}
         self.verification_hosts = {}
+        # ChatGPT only: subscriptions that lost events or were terminated, mapped to
+        # the time their report ends, or None until a subscribe response reports it.
+        # Memory is enough: start() marks every restored subscription again.
+        self.losses = {}
         self.lock = asyncio.Lock()
         self.running = False
 
@@ -239,6 +247,8 @@ class MessageSubscriptions:
 
                 records = event_log(row["arguments"])
                 after = earliest_replay_position(records, events._event_seq)
+                if self.chatgpt_compat:
+                    self.losses[sub_id] = None
                 self._start_worker(sub_id, after, gap=True)
             self.store.save()
         except Exception:
@@ -261,7 +271,8 @@ class MessageSubscriptions:
         self.readers[sub_id] = {
             "after": after,
             "pending": {},
-            "gap": gap,
+            # ChatGPT gets known gaps from the subscribe response, not a control frame.
+            "gap": gap and not self.chatgpt_compat,
             "replay_window": capture_replay_window() if replay_window is None else replay_window,
         }
         self.tasks[sub_id] = asyncio.create_task(self._worker(sub_id))
@@ -342,7 +353,8 @@ class MessageSubscriptions:
                 )
             await self._verify_once(sub_id, principal, delivery)
             expired = old is not None and old["expires"] <= time.time()
-            expires = time.time() + min(MAX_TTL_MS, max(1000, ttl)) / 1000
+            max_ttl = CHATGPT_MAX_TTL_MS if self.chatgpt_compat else MAX_TTL_MS
+            expires = time.time() + min(max_ttl, max(1000, ttl)) / 1000
             row = {
                 "principal": principal,
                 "arguments": bound,
@@ -369,12 +381,22 @@ class MessageSubscriptions:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
                     self._start_worker(sub_id, after, gap=gap, replay_window=replay_window)
+            if self.chatgpt_compat:
+                gap = self._report_loss(sub_id, gap)
         return {
             "id": sub_id,
             "refreshBefore": utc_timestamp(expires),
             "cursor": self.safe_cursor(sub_id) if self.running else cursor(after),
             "truncated": gap,
         }
+
+    def _report_loss(self, sub_id, gap):
+        """Return whether the client must be told that it may have missed events."""
+        now = time.time()
+        self.losses = {k: t for k, t in self.losses.items() if t is None or t > now}
+        if gap or self.losses.get(sub_id, now) is None:
+            self.losses[sub_id] = now + LOSS_REPORT_SECONDS
+        return sub_id in self.losses
 
     def _prune_expired(self, exclude):
         for key, row in list(self.store.rows.items()):
@@ -465,6 +487,7 @@ class MessageSubscriptions:
             self._save_or_restore_subscription(sub_id, old)
             task = self.tasks.pop(sub_id, None)
             self.readers.pop(sub_id, None)
+            self.losses.pop(sub_id, None)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -564,9 +587,11 @@ class MessageSubscriptions:
         return signing_secrets
 
     async def _control(self, sub_id, envelope, *, row=None):
-        # ChatGPT accepts application events and verification, not draft control frames.
+        # ChatGPT does not support control frames: report the loss as truncated=true
+        # in the response to its next events/subscribe instead.
         if self.chatgpt_compat:
-            logger.info("MCP Events %s control frame suppressed for ChatGPT", envelope["type"])
+            self.losses[sub_id] = None
+            logger.info("MCP Events %s will be reported on the next refresh", envelope["type"])
             return
         delivery_id = "msg_" + envelope["type"] + "_" + secrets.token_hex(16)
         body = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode()

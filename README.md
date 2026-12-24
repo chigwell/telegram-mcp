@@ -109,6 +109,18 @@ it leaves the regular tools and legacy event clients unchanged when disabled.
   Outgoing messages are excluded by default, and webhook payloads contain only
   IDs and a timestamp, not message text.
 
+ChatGPT does not support the draft's `gap` and `terminated` notices, so this mode reports
+possible event loss through `events/subscribe`, which ChatGPT calls to refresh a subscription:
+
+- After a server restart, a replay-buffer overflow or a terminated subscription, the next
+  successful refresh returns `truncated: true`. Treat it as "events may be missing" and read
+  the chat's recent messages to catch up. The flag repeats for 60 seconds in case a
+  response is lost.
+- If access to the account or chat is still revoked, the refresh returns an error instead.
+- Subscriptions last at most 15 minutes before a refresh is due, which bounds how long a
+  loss can stay unreported while the client keeps refreshing.
+- A callback that still fails after all retries is logged, not reported as `truncated`.
+
 See [MCP Events](https://developers.openai.com/plugins/build/mcp-events)
 for ChatGPT's subscription and callback contract. Do not turn off a fallback
 monitor until the configured plugin receives a real event.
