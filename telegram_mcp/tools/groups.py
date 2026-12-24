@@ -1,7 +1,6 @@
 """Groups MCP tools."""
 
 from typing import Literal, get_args
-from urllib.parse import parse_qs, urlsplit
 
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -1753,16 +1752,27 @@ async def _join_invited_chat(cl, invite_hash) -> str:
     return "Joined chat via invite hash."
 
 
-def _invite_hash(link: str) -> str:
-    """The hash of an invite link (t.me/+hash, t.me/joinchat/hash, tg://join?invite=hash).
+# https://core.telegram.org/api/links#chat-invite-links, and a hash on its own.
+_INVITE_FORMS = [
+    re.compile(form, re.ASCII | re.IGNORECASE)
+    for form in (
+        r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)"
+        r"/(?:\+|joinchat/)([\w-]+)/?(?:[?#].*)?",
+        r"tg:(?://)?join/?\?(?:[^#]*&)?invite=([\w-]+)(?:[&#].*)?",
+        r"\+?([\w-]+)",
+    )
+]
+_NOT_AN_INVITE_LINK = (
+    "Error: This is not an invite link. Use t.me/+hash, t.me/joinchat/hash, "
+    "tg://join?invite=hash or the hash itself. For a public link such as t.me/name, "
+    "call subscribe_public_channel."
+)
 
-    A hash on its own, with or without '+', is accepted too.
-    """
-    url = urlsplit(link.strip())
-    invite = parse_qs(url.query).get("invite")
-    if invite:
-        return invite[0]
-    return url.path.rstrip("/").rsplit("/", 1)[-1].removeprefix("+")
+
+def _invite_hash(link: str) -> Optional[str]:
+    """The hash of an invite link or a hash on its own, None for anything else."""
+    matches = (form.fullmatch(link.strip()) for form in _INVITE_FORMS)
+    return next((match[1] for match in matches if match), None)
 
 
 def _common_invite_error_message(error_text: str) -> Optional[str]:
@@ -1790,6 +1800,8 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
         cl = get_client(account)
         await ensure_connected(cl)
         hash_part = _invite_hash(link)
+        if not hash_part:
+            return _NOT_AN_INVITE_LINK
 
         invite_info = await _check_chat_invite(cl, hash_part, raise_on_flood_wait=True)
         if getattr(invite_info, "chat", None):
@@ -1831,12 +1843,15 @@ async def export_chat_invite(chat_id: Union[int, str], account: Optional[str] = 
 @flood_category("channel_lifecycle")
 async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
     """
-    Import a chat invite by hash or link. If the chat approves new members, this sends a join request.
+    Import a chat invite by hash or link.
+    If the chat approves new members, this sends a join request.
     """
     try:
         cl = get_client(account)
         await ensure_connected(cl)
         hash = _invite_hash(hash)
+        if not hash:
+            return _NOT_AN_INVITE_LINK
 
         invite_info = await _check_chat_invite(cl, hash, raise_on_flood_wait=False)
         if getattr(invite_info, "chat", None):
