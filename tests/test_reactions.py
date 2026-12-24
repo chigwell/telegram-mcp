@@ -112,3 +112,28 @@ async def test_invalid_custom_id_does_not_call_telegram(client):
 
     assert "Invalid custom reaction" in result
     assert client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_several_reactions_go_in_one_request_in_order(client):
+    result = await messages.send_reaction(
+        -1004358797279, 880, ["custom:5427009714745517609", "👍", "🔥"]
+    )
+
+    assert result.startswith("Reactions 'custom:5427009714745517609', '👍', '🔥' sent")
+    assert len(client.requests) == 1
+    custom, *standard = client.requests[0].reaction
+    assert custom.document_id == 5427009714745517609
+    assert [reaction.emoticon for reaction in standard] == ["👍", "🔥"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("emojis", "error"),
+    [(["👍", "custom:not-an-id"], "Invalid custom reaction"), ([], "remove_reaction")],
+)
+async def test_unusable_reaction_list_does_not_call_telegram(client, emojis, error):
+    result = await messages.send_reaction(-1004358797279, 880, emojis)
+
+    assert error in result
+    assert client.requests == []
