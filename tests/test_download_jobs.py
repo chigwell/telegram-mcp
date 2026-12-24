@@ -358,3 +358,53 @@ async def test_job_status_rejects_symlinked_state(monkeypatch, tmp_path):
     media._media_job_path(tmp_path, key).symlink_to(outside)
     result = json.loads(await _get_media_download(job_id=key))
     assert result["status"] == "lookup_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flag", ["noforwards_my_enabled", "noforwards_peer_enabled", "wrong_profile"]
+)
+@pytest.mark.parametrize("reuse", [False, True])
+async def test_private_chat_protection_before_download_or_reuse(
+    tmp_path, monkeypatch, flag, reuse
+):
+    from telethon import functions, types
+
+    user = types.User(id=123, first_name="Alex")
+    profile = SimpleNamespace(
+        id=user.id, noforwards_my_enabled=False, noforwards_peer_enabled=False
+    )
+    client = AsyncMock(return_value=SimpleNamespace(full_user=profile))
+    client.get_messages.return_value = _media_message()
+
+    async def download(message, *, file, progress_callback):
+        path = Path(f"{file}.mp4")
+        path.write_bytes(b"data")
+        return str(path)
+
+    client.download_media.side_effect = download
+    await _configure_media(monkeypatch, tmp_path, client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value=user))
+    if reuse:
+        first = json.loads(await _start_media_download(chat_id=user.id, message_id=7))
+        if task := media._media_download_tasks.get(first["job_id"]):
+            await task
+        status = json.loads(await _get_media_download(job_id=first["job_id"]))
+        assert status["status"] == "downloaded"
+        assert Path(status["file_path"]).read_bytes() == b"data"
+
+    if flag == "wrong_profile":
+        profile.id = 456
+    else:
+        setattr(profile, flag, True)
+    result = json.loads(await _start_media_download(chat_id=user.id, message_id=7))
+
+    assert result.get("error") == "media_save_restricted"
+    assert "file_path" not in result
+    assert client.await_count == 1 + int(reuse)
+    request = client.await_args.args[0]
+    assert isinstance(request, functions.users.GetFullUserRequest)
+    assert request.id is user
+    assert client.get_messages.await_count == client.download_media.await_count == int(reuse)
+    if not reuse:
+        assert not list(tmp_path.iterdir())

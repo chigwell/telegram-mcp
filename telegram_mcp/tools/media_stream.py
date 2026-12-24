@@ -18,7 +18,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
-from telethon import errors, functions, types
+from telethon import errors, types
 from telethon.requestiter import RequestIter
 from telethon.client.downloads import DownloadMethods
 
@@ -135,13 +135,7 @@ async def prepare_media_stream(
             or is_chat_blocked(chat_id, entity)
         ):
             raise ToolError("Chat unavailable.")
-        # Private chat protection lives on UserFull and can change between resumes.
-        profile = (await client(functions.users.GetFullUserRequest(id=entity))).full_user
-        if (
-            profile.id != chat_id
-            or profile.noforwards_my_enabled
-            or profile.noforwards_peer_enabled
-        ):
+        if not await runtime.private_chat_allows_download(client, entity):
             raise ToolError("Chat unavailable.")
         msg = await client.get_messages(entity, ids=message_id)
     except ToolError:

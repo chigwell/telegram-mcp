@@ -1257,6 +1257,11 @@ async def start_media_download(
             return json.dumps(
                 {"error": "media_save_restricted", "detail": refusal}, ensure_ascii=False
             )
+        # Check before looking up an existing job, including a completed download.
+        if isinstance(entity, types.User) and not await _runtime.private_chat_allows_download(
+            client, entity
+        ):
+            return json.dumps({"error": "media_save_restricted"}, ensure_ascii=False)
         numeric_chat_id = get_marked_id(entity)
         message = await client.get_messages(entity, ids=message_id)
         if refusal := _media_save_refusal(entity, message):
