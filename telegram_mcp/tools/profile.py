@@ -495,7 +495,7 @@ async def set_bot_commands(
     bot_username: str, commands: list, account: Optional[str] = None
 ) -> str:
     """
-    Set bot commands for a bot you own.
+    Set bot commands for a bot you own, for users of every language.
     Note: This function can only be used if the Telegram client is a bot account.
     Regular user accounts cannot set bot commands.
 
@@ -515,7 +515,7 @@ async def set_bot_commands(
 
         # Import required types
         from telethon.tl.types import BotCommand, BotCommandScopeDefault
-        from telethon.tl.functions.bots import SetBotCommandsRequest
+        from telethon.tl.functions.bots import ResetBotCommandsRequest, SetBotCommandsRequest
 
         # Create BotCommand objects from the command dictionaries
         bot_commands = [
@@ -525,14 +525,11 @@ async def set_bot_commands(
         # Get the bot entity
         await resolve_entity(bot_username, cl)
 
-        # Set the commands with proper scope
-        await cl(
-            SetBotCommandsRequest(
-                scope=BotCommandScopeDefault(),
-                lang_code="en",  # Default language code
-                commands=bot_commands,
-            )
-        )
+        # An empty language code sets the list for every language without a list of its own.
+        scope = BotCommandScopeDefault()
+        await cl(SetBotCommandsRequest(scope=scope, lang_code="", commands=bot_commands))
+        # Earlier versions wrote only an English list. It would hide the new one.
+        await cl(ResetBotCommandsRequest(scope=scope, lang_code="en"))
 
         return f"Bot commands set for {bot_username}."
     except ImportError as ie:
