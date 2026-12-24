@@ -584,25 +584,53 @@ class MessageSubscriptions:
                 reader["pending"].pop(record["seq"], None)
 
     async def _send_delivery(self, sub_id, delivery_id, body, record=None, *, control_row=None):
+        # One line per outcome so a missing agent run can be traced to a status.
+        # Never log the callback URL (it is a capability) or the body.
+        tag = f"sub={sub_id[:8]} delivery={delivery_id}"
         for attempt in range(4):
             row = control_row if control_row is not None else self.store.rows.get(sub_id)
             if row is None or row["expires"] <= time.time():
+                logger.info("MCP Events delivery skipped %s reason=no_active_subscription", tag)
                 return
             if record is not None:
                 require_scope(row["arguments"])
                 if not self.allowed(row, record):
+                    logger.info("MCP Events delivery skipped %s reason=filtered", tag)
                     return
             try:
                 status, _ = await post_webhook(
                     row["url"], sub_id, delivery_id, body, self._signing_secrets(row)
                 )
-                if 200 <= status < 300 or status < 500 and status not in (408, 425, 429):
-                    return
-            except (OSError, TimeoutError, httpx.HTTPError):
-                pass
+            except (OSError, TimeoutError, httpx.HTTPError) as exc:
+                logger.info(
+                    "MCP Events delivery retry %s attempt=%d error=%s",
+                    tag,
+                    attempt + 1,
+                    type(exc).__name__,
+                )
             except EventError:
-                logger.warning("MCP Events callback destination rejected")
+                logger.warning("MCP Events callback destination rejected %s", tag)
                 return
+            else:
+                if 200 <= status < 300:
+                    logger.info(
+                        "MCP Events delivery delivered %s attempt=%d status=%d",
+                        tag,
+                        attempt + 1,
+                        status,
+                    )
+                    return
+                if status < 500 and status not in (408, 425, 429):
+                    logger.warning(
+                        "MCP Events delivery refused %s attempt=%d status=%d",
+                        tag,
+                        attempt + 1,
+                        status,
+                    )
+                    return
+                logger.info(
+                    "MCP Events delivery retry %s attempt=%d status=%d", tag, attempt + 1, status
+                )
             if attempt < 3:
                 await asyncio.sleep(2**attempt)
-        logger.warning("MCP Events delivery exhausted retries")
+        logger.warning("MCP Events delivery exhausted retries %s", tag)

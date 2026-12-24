@@ -71,7 +71,93 @@ async def test_enable_forum_topics_sends_toggle_forum_request(monkeypatch):
     assert request.channel is entity
     assert request.enabled is True
     assert request.tabs is True
+    if hasattr(request, "sidebar"):
+        assert request.sidebar is False
     assert entity.forum is True
+
+
+class _ToggleForumRequestWithoutSidebar:
+    def __init__(self, channel, enabled, tabs):
+        self.channel = channel
+        self.enabled = enabled
+        self.tabs = tabs
+
+
+class _ToggleForumRequestWithSidebar:
+    def __init__(self, channel, enabled, tabs, sidebar=None):
+        self.channel = channel
+        self.enabled = enabled
+        self.tabs = tabs
+        self.sidebar = sidebar
+
+
+@pytest.mark.asyncio
+async def test_enable_forum_topics_rejects_sidebar_when_telethon_lacks_support(monkeypatch):
+    entity = _supergroup(forum=False)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(
+        functions.channels, "ToggleForumRequest", _ToggleForumRequestWithoutSidebar
+    )
+
+    result = await chats.enable_forum_topics(chat_id=12345, sidebar=True)
+
+    assert result == (
+        "sidebar=True is not supported by the installed Telethon version. "
+        "Upgrade Telethon or omit sidebar."
+    )
+    assert client.requests == []
+    assert entity.forum is False
+
+
+@pytest.mark.asyncio
+async def test_enable_forum_topics_omits_sidebar_when_telethon_lacks_support(monkeypatch):
+    entity = _supergroup(forum=False)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(
+        functions.channels, "ToggleForumRequest", _ToggleForumRequestWithoutSidebar
+    )
+
+    result = await chats.enable_forum_topics(chat_id=12345)
+
+    assert result == "Forum topics enabled for Hermes Topics."
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert isinstance(request, _ToggleForumRequestWithoutSidebar)
+    assert not hasattr(request, "sidebar")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidebar", [True, False])
+async def test_enable_forum_topics_passes_sidebar_when_supported(monkeypatch, sidebar):
+    entity = _supergroup(forum=False)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(functions.channels, "ToggleForumRequest", _ToggleForumRequestWithSidebar)
+
+    result = await chats.enable_forum_topics(chat_id=12345, sidebar=sidebar)
+
+    assert result == "Forum topics enabled for Hermes Topics."
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert request.tabs is True
+    assert request.sidebar is sidebar
 
 
 @pytest.mark.asyncio
@@ -168,6 +254,49 @@ async def test_edit_forum_topic_without_changes_sends_nothing(monkeypatch):
     result = await chats.edit_forum_topic(chat_id=12345, topic_id=42)
 
     assert result == "Nothing to change: pass title, icon_emoji_id, closed or hidden."
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [("create_forum_topic", {"title": "Dev"}), ("edit_forum_topic", {"topic_id": 42})],
+)
+async def test_topic_icon_accepts_the_string_id_list_forum_topic_icons_returns(
+    monkeypatch, tool, arguments
+):
+    client = RecordingClient(SimpleNamespace(updates=[]))
+    _patch_client(monkeypatch, _supergroup(forum=True), client)
+
+    await getattr(chats, tool)(chat_id=12345, icon_emoji_id="5368324170671202286", **arguments)
+
+    (request,) = client.requests
+    assert request.icon_emoji_id == 5368324170671202286
+
+
+@pytest.mark.asyncio
+async def test_edit_forum_topic_removes_the_icon_with_a_string_zero(monkeypatch):
+    client = RecordingClient()
+    _patch_client(monkeypatch, _supergroup(forum=True), client)
+
+    await chats.edit_forum_topic(chat_id=12345, topic_id=42, icon_emoji_id="0")
+
+    (request,) = client.requests
+    assert request.icon_emoji_id == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [("create_forum_topic", {"title": "Dev"}), ("edit_forum_topic", {"topic_id": 42})],
+)
+async def test_topic_icon_rejects_a_non_numeric_id(monkeypatch, tool, arguments):
+    client = RecordingClient()
+    _patch_client(monkeypatch, _supergroup(forum=True), client)
+
+    result = await getattr(chats, tool)(chat_id=12345, icon_emoji_id="📰", **arguments)
+
+    assert "Invalid icon_emoji_id" in result
     assert client.requests == []
 
 
@@ -310,3 +439,134 @@ async def test_list_topics_empty(monkeypatch):
 
     assert result == "No topics found for this chat."
     assert len(client.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tabs,layout", [(True, "tabs"), (False, "list")])
+async def test_set_forum_layout_sends_toggle_forum_request(monkeypatch, tabs, layout):
+    entity = _supergroup(forum=True)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+
+    result = await chats.set_forum_layout(chat_id=12345, tabs=tabs)
+
+    assert result == f"Forum layout for Hermes Topics set to {layout}."
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert isinstance(request, functions.channels.ToggleForumRequest)
+    assert request.channel is entity
+    assert request.enabled is True
+    assert request.tabs is tabs
+    assert entity.forum is True
+    assert entity.forum_tabs is tabs
+
+
+@pytest.mark.asyncio
+async def test_set_forum_layout_requires_forum(monkeypatch):
+    entity = _supergroup(forum=False)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+
+    result = await chats.set_forum_layout(chat_id=12345, tabs=False)
+
+    assert result == (
+        "Forum topics are not enabled for Hermes Topics. " "Use enable_forum_topics first."
+    )
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_set_forum_layout_reports_unchanged_layout(monkeypatch):
+    from telethon.errors import ChatNotModifiedError
+
+    entity = _supergroup(forum=True)
+
+    class NotModifiedClient(RecordingClient):
+        async def __call__(self, request):
+            self.requests.append(request)
+            raise ChatNotModifiedError(request=request)
+
+    client = NotModifiedClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+
+    result = await chats.set_forum_layout(chat_id=12345, tabs=False)
+
+    assert result == "Forum layout for Hermes Topics is already list."
+    assert len(client.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_set_forum_layout_rejects_non_supergroup(monkeypatch):
+    entity = _supergroup(forum=True)
+    entity.megagroup = False
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+
+    result = await chats.set_forum_layout(chat_id=12345, tabs=False)
+
+    assert result == "The specified chat is not a supergroup."
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_set_forum_layout_rejects_sidebar_when_telethon_lacks_support(monkeypatch):
+    entity = _supergroup(forum=True)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(
+        functions.channels, "ToggleForumRequest", _ToggleForumRequestWithoutSidebar
+    )
+
+    result = await chats.set_forum_layout(chat_id=12345, tabs=False, sidebar=True)
+
+    assert result == (
+        "sidebar=True is not supported by the installed Telethon version. "
+        "Upgrade Telethon or omit sidebar."
+    )
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_set_forum_layout_sidebar_implies_tabs(monkeypatch):
+    entity = _supergroup(forum=True)
+    client = RecordingClient()
+
+    async def fake_resolve(chat_id, cl):
+        return entity
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "resolve_entity", fake_resolve)
+    monkeypatch.setattr(functions.channels, "ToggleForumRequest", _ToggleForumRequestWithSidebar)
+
+    result = await chats.set_forum_layout(chat_id=12345, tabs=False, sidebar=True)
+
+    assert result == "Forum layout for Hermes Topics set to sidebar."
+    request = client.requests[0]
+    assert request.tabs is True
+    assert request.sidebar is True
+    assert entity.forum_tabs is True

@@ -1,5 +1,6 @@
 """Shared pytest setup for import-time Telegram configuration."""
 
+import json
 import os
 
 import pytest
@@ -32,6 +33,33 @@ def setup_file_sender(tmp_path, monkeypatch):
         return root
 
     return setup
+
+
+@pytest.fixture
+def javascript_client():
+    """Call tools through MCP as a client that keeps every JSON number as a double.
+
+    Both the arguments and the answer go through JSON, so an ID past 2^53 comes
+    out rounded wherever it travels as a number.
+    """
+    from telegram_mcp import runtime
+
+    def parse(text):
+        return json.loads(text, parse_int=lambda digits: int(float(digits)))
+
+    async def call(tool, **arguments):
+        arguments = parse(json.dumps({"account": "default", **arguments}))
+        result = await runtime.mcp.call_tool(tool, arguments)
+        # Tools with a declared return type answer (content, structured content).
+        (block,) = result[0] if isinstance(result, tuple) else result
+        if block.type != "text":
+            return block
+        try:
+            return parse(block.text)
+        except json.JSONDecodeError:
+            return block.text
+
+    return call
 
 
 @pytest.fixture

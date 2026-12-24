@@ -1,10 +1,10 @@
 from types import SimpleNamespace
 
 import pytest
-from telethon import functions
+from telethon import functions, types
 
 from telegram_mcp import runtime
-from telegram_mcp.tools import profile
+from telegram_mcp.tools import media, profile
 
 # Real avatar ids are this large; as JSON numbers they lose precision past 2^53.
 CURRENT = 5949397220094317026
@@ -81,6 +81,23 @@ async def test_photo_id_tolerates_how_clients_send_large_ids(client, raw):
 
     await profile.delete_profile_photo(photo_id=raw)
 
+    assert fake.deleted == [OLDER]
+
+
+@pytest.mark.asyncio
+async def test_listed_photo_id_survives_javascript_numbers(client, monkeypatch, javascript_client):
+    fake = client([CURRENT, OLDER])
+
+    async def _me(chat_id, cl):
+        return types.User(id=7, is_self=True)
+
+    monkeypatch.setattr(media, "get_client", lambda account=None: fake)
+    monkeypatch.setattr(media, "resolve_entity", _me)
+
+    listed = await javascript_client("list_photos", chat_id="me")
+    result = await javascript_client("delete_profile_photo", photo_id=listed["photos"][1]["id"])
+
+    assert result == f"Profile photo {OLDER} deleted."
     assert fake.deleted == [OLDER]
 
 

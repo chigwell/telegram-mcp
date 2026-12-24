@@ -1,5 +1,6 @@
 """Drafts in forum topics carry the topic in reply_to.top_msg_id (#396)."""
 
+import json
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
@@ -164,3 +165,59 @@ async def test_bad_topic_id_is_rejected_without_a_request(forum_client, bad):
 
     assert result == "Error: topic_id must be a positive integer."
     forum_client.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topic_id", [TOPIC, str(TOPIC), 1])
+async def test_clear_draft_clears_the_draft_of_one_topic(forum_client, topic_id):
+    result = await messages.clear_draft(-1001234567890, topic_id=topic_id, account="test")
+
+    topic = int(topic_id)
+    assert result == f"Draft cleared from topic {topic} of chat -1001234567890."
+    assert forum_client.await_args.args[0].message == ""
+    reply_to = _reply_to(forum_client)
+    assert (reply_to.reply_to_msg_id, reply_to.top_msg_id) == (topic, topic)
+
+
+@pytest.mark.asyncio
+async def test_clear_draft_without_a_topic_clears_the_draft_of_the_chat(forum_client):
+    result = await messages.clear_draft(-1001234567890, account="test")
+
+    assert result == "Draft cleared from chat -1001234567890."
+    assert _reply_to(forum_client) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [0, -5, "general"])
+async def test_clear_draft_refuses_an_invalid_topic_id(forum_client, bad):
+    result = await messages.clear_draft(-1001234567890, topic_id=bad, account="test")
+
+    assert result == "Error: topic_id must be a positive integer."
+    forum_client.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_drafts_names_the_topic_of_each_draft(forum_client, monkeypatch):
+    monkeypatch.setattr(messages, "ensure_connected", AsyncMock())
+    peer = types.PeerChannel(CHANNEL_ID)
+    forum_client.return_value = types.Updates(
+        updates=[
+            types.UpdateDraftMessage(
+                peer=peer,
+                draft=types.DraftMessage(message="in topic", date=DATE),
+                top_msg_id=TOPIC,
+            ),
+            types.UpdateDraftMessage(
+                peer=peer, draft=types.DraftMessage(message="in chat", date=DATE)
+            ),
+        ],
+        users=[],
+        chats=[],
+        date=DATE,
+        seq=0,
+    )
+
+    drafts = json.loads(await messages.get_drafts(account="test"))["drafts"]
+
+    assert drafts[0]["topic_id"] == TOPIC
+    assert "topic_id" not in drafts[1]

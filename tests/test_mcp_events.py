@@ -1192,3 +1192,28 @@ def test_chatgpt_events_not_advertised_without_http_auth(monkeypatch):
             },
         )
         assert "events" not in response_json(response)["result"]["capabilities"]
+
+
+@pytest.mark.asyncio
+async def test_every_delivery_outcome_is_logged(manager, receiver, monkeypatch, caplog):
+    sub = await manager.subscribe(params(), "owner")
+    statuses = iter([429, 202])
+
+    async def post(*args):
+        return next(statuses), b""
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(hooks, "post_webhook", post)
+    monkeypatch.setattr(hooks.asyncio, "sleep", no_sleep)
+    caplog.set_level("INFO", logger=hooks.__name__)
+    await manager._send_delivery(sub["id"], "evt_1", b"{}", record(1))
+    lines = [r.getMessage() for r in caplog.records if "delivery" in r.getMessage()]
+    assert any("evt_1" in m and "status=429" in m and "retry" in m for m in lines)
+    assert any("evt_1" in m and "status=202" in m and "delivered" in m for m in lines)
+    assert all(SECRET not in m and "receiver.example/callback" not in m for m in lines)
+
+    caplog.clear()
+    await manager._send_delivery(sub["id"], "evt_2", b"{}", record(2, chat_id=999))
+    assert any("evt_2" in r.getMessage() and "skipped" in r.getMessage() for r in caplog.records)
