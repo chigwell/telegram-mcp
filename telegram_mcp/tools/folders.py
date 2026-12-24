@@ -596,7 +596,7 @@ async def _folder_chats(peers, cl, resolved, skipped, include_username=False):
     for peer in peers:
         try:
             key = utils.get_peer_id(peer)
-            if key in skipped and not is_chat_allowlist_enabled():
+            if key in skipped:
                 if not _hidden_unknown_peer(peer):
                     row = _unresolved_peer(peer, ValueError())
                     row.pop("resolution_error")
@@ -634,7 +634,7 @@ async def get_folder(
     Args:
         folder_id: The folder ID (get from list_folders)
         skip_resolve_ids: Marked peer IDs whose membership should be returned
-            without resolving or reading those chats. This does not change the folder.
+            without resolving those chats. Omitted when access policy hides unresolved peers.
     """
     try:
         if skip_resolve_ids is not None and (

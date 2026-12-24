@@ -162,7 +162,10 @@ async def test_folder_reports_native_deactivated_group(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_paused_peer_membership_does_not_resolve_it(monkeypatch):
+@pytest.mark.parametrize("restricted", [False, True])
+async def test_paused_peer_membership_does_not_resolve_it(monkeypatch, restricted):
+    if restricted:
+        monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "123")
     from telegram_mcp.tools import folders
 
     peer = types.InputPeerChannel(channel_id=456, access_hash=987654321)
@@ -187,6 +190,9 @@ async def test_paused_peer_membership_does_not_resolve_it(monkeypatch):
         (await folders.get_folder(folder_id=2, skip_resolve_ids=[-1000000000456])).split("\n\n")[0]
     )
     for kind in ("included_chats", "excluded_chats", "pinned_chats"):
+        if restricted:
+            assert result[kind] == []
+            continue
         assert result[kind][0]["id"] == -1000000000456
         assert result[kind][0]["resolution_skipped"] is True
         assert "resolution_error" not in result[kind][0]
