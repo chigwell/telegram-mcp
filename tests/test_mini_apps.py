@@ -14,6 +14,7 @@ from telegram_mcp.tools import messages, mini_apps
 
 BOT_ID = 4242
 ACCOUNT_ID = 777
+APP_ID = 31
 QUERY_ID = -8765432109876543210
 APP_URL = "https://example.test/mini#tgWebAppData=signed-secret"
 BUTTON_URL = "https://example.test/button"
@@ -49,10 +50,27 @@ def _keyboard():
     return types.ReplyKeyboardMarkup(rows=[types.KeyboardButtonRow(buttons=[button])])
 
 
-def _client(monkeypatch, markup=None, menu=None, query_id=None, entity=None):
+def _app(inactive=None, request_write_access=None):
+    app = types.BotApp(
+        id=APP_ID,
+        access_hash=9,
+        short_name="shop",
+        title="Sample Shop",
+        description="",
+        photo=types.PhotoEmpty(id=0),
+        hash=1,
+    )
+    return types.messages.BotApp(
+        app=app, inactive=inactive, request_write_access=request_write_access
+    )
+
+
+def _client(monkeypatch, markup=None, menu=None, query_id=None, entity=None, app=None):
     """A client mock behind the real resolver, so the chat policy runs as in production."""
 
     async def call(request):
+        if isinstance(request, functions.messages.GetBotAppRequest):
+            return app or _app()
         if isinstance(request, functions.users.GetFullUserRequest):
             menu_button = menu or types.BotMenuButton(text="Menu", url=MENU_URL)
             bot_info = SimpleNamespace(menu_button=menu_button)
@@ -101,13 +119,16 @@ async def test_source_uses_the_right_request(case, source, expected, monkeypatch
 
     data = json.loads(await _open(source, platform="android", **extra))
 
-    assert data == {
+    expected_data = {
         "status": "ok",
         "web_app_url": APP_URL,
         "bot_id": BOT_ID,
         "bot_username": "some_bot",
         "account_id": ACCOUNT_ID,
     }
+    if case == "app":
+        expected_data |= {"write_access_requested": False, "write_access_allowed": False}
+    assert data == expected_data
     [request] = _sent(client)
     assert type(request) is expected
     assert request.platform == "android"
@@ -116,13 +137,89 @@ async def test_source_uses_the_right_request(case, source, expected, monkeypatch
     if case == "main":
         assert request.start_param == "x"
     elif case == "app":
-        assert isinstance(request.app.bot_id, types.InputUser)
-        assert (request.app.short_name, request.start_param) == ("shop", "x")
+        # The app that was looked up is the one that is opened.
+        assert request.app == types.InputBotAppID(id=APP_ID, access_hash=9)
+        assert request.start_param == "x"
     elif case == "menu":
         assert (request.from_bot_menu, request.url) == (True, MENU_URL)
     else:
         assert request.url == BUTTON_URL
         assert not getattr(request, "from_bot_menu", None)
+
+
+@pytest.mark.asyncio
+async def test_app_details_are_fetched_before_the_app_is_opened(monkeypatch):
+    client = _client(monkeypatch)
+    await _open("app")
+    sent = [c.args[0] for c in client.await_args_list]
+    assert [type(request) for request in sent] == [
+        functions.messages.GetBotAppRequest,
+        functions.messages.RequestAppWebViewRequest,
+    ]
+    assert isinstance(sent[0].app.bot_id, types.InputUser)
+    assert sent[0].app.short_name == "shop"
+    assert bytes(sent[0])  # the request serializes, nested InputUser included
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [None, False])
+@pytest.mark.parametrize("write", [None, True])
+async def test_first_use_needs_confirmation(confirm, write, monkeypatch):
+    client = _client(monkeypatch, app=_app(inactive=True))
+    refused = await _open("app", confirm_first_use=confirm, allow_write_access=write)
+    assert "confirm_first_use" in refused
+    assert "Sample Shop" in refused
+    assert "send messages" not in refused
+    assert _sent(client) == []
+
+
+@pytest.mark.asyncio
+async def test_first_use_refusal_names_the_write_access_request(monkeypatch):
+    client = _client(monkeypatch, app=_app(inactive=True, request_write_access=True))
+    refused = await _open("app")
+    assert "send messages" in refused
+    assert "allow_write_access" in refused
+    assert _sent(client) == []
+
+
+@pytest.mark.asyncio
+async def test_confirmed_first_use_opens_the_app(monkeypatch):
+    client = _client(monkeypatch, app=_app(inactive=True))
+    assert json.loads(await _open("app", confirm_first_use=True))["status"] == "ok"
+    [request] = _sent(client)
+    assert not request.write_allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inactive", [None, True])
+@pytest.mark.parametrize(
+    "requested, allow, allowed",
+    [
+        (True, True, True),
+        (True, None, False),
+        (True, False, False),
+        (None, True, False),
+        (None, None, False),
+    ],
+)
+async def test_write_access_is_given_only_when_requested_and_allowed(
+    requested, allow, allowed, inactive, monkeypatch
+):
+    app = _app(inactive=inactive, request_write_access=requested)
+    client = _client(monkeypatch, app=app)
+    result = await _open("app", confirm_first_use=inactive, allow_write_access=allow)
+    data = json.loads(result)
+    assert data["write_access_requested"] is bool(requested)
+    assert data["write_access_allowed"] is allowed
+    [request] = _sent(client)
+    assert bool(request.write_allowed) is allowed
+
+
+@pytest.mark.asyncio
+async def test_unknown_app_is_not_opened(monkeypatch):
+    client = _client(monkeypatch, app=types.messages.BotApp(app=types.BotAppNotModified()))
+    assert "details" in await _open("app")
+    assert _sent(client) == []
 
 
 @pytest.mark.asyncio
@@ -192,6 +289,8 @@ async def test_callback_button_is_never_pressed(monkeypatch):
         ({"source": "button", "start_param": "x"}, "start_param does not apply"),
         ({"source": "app", "message_id": 1}, "message_id does not apply"),
         ({"source": "main", "button_text": "Open"}, "button_text does not apply"),
+        ({"source": "main", "confirm_first_use": True}, "confirm_first_use does not apply"),
+        ({"source": "menu", "allow_write_access": True}, "allow_write_access does not apply"),
         ({"source": "menu", "button_index": 0}, "button_index does not apply"),
         ({"source": "button", "button_text": "Open"}, "not both"),
     ],

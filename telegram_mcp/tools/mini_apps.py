@@ -12,9 +12,33 @@ from telegram_mcp.tools.messages import (
 _SOURCE_ARGUMENTS = {
     "main": ("start_param",),
     "menu": (),
-    "app": ("app", "start_param"),
+    "app": ("app", "start_param", "confirm_first_use", "allow_write_access"),
     "button": ("message_id", "button_text", "button_index"),
 }
+
+
+async def _named_app(cl, bot, short_name):
+    """Return (messages.BotApp, error) for a bot's app."""
+    # Telethon does not resolve the bot nested in InputBotAppShortName.
+    app = types.InputBotAppShortName(utils.get_input_user(bot), short_name)
+    info = await cl(functions.messages.GetBotAppRequest(app=app, hash=0))
+    if not isinstance(info.app, types.BotApp):
+        return None, "Telegram returned no details for this app, so it was not opened."
+    return info, None
+
+
+def _first_use_refusal(title, asks_to_write):
+    name = json.dumps(sanitize_name(title), ensure_ascii=False)
+    text = (
+        f"This account has not used the app {name} yet, so it was not opened. "
+        "Ask the user, then call again with confirm_first_use=true."
+    )
+    if asks_to_write:
+        text += (
+            " The bot also asks to send messages to the user; "
+            "add allow_write_access=true only if they agree."
+        )
+    return text
 
 
 @mcp.tool(
@@ -31,6 +55,8 @@ async def open_mini_app(
     message_id: Optional[Union[int, str]] = None,
     button_text: Optional[str] = None,
     button_index: Optional[int] = None,
+    confirm_first_use: Optional[bool] = None,
+    allow_write_access: Optional[bool] = None,
     platform: str = "web",
     account: Optional[str] = None,
 ) -> str:
@@ -41,6 +67,9 @@ async def open_mini_app(
     web_app_query_id is returned, call prolong_web_view with it and bot_id every
     60 seconds while the app is open.
 
+    A named app that this account has not used yet is not opened: the reply says so.
+    Ask the user, then call again with confirm_first_use.
+
     Args:
         chat_id: The bot.
         source: "main" (the bot's main app), "menu" (its menu button), "app" (a
@@ -50,6 +79,10 @@ async def open_mini_app(
         message_id: Message with the button, for "button"; latest if omitted.
         button_text: Exact button text (case-insensitive), for "button".
         button_index: Zero-based button index, for "button"; not with button_text.
+        confirm_first_use: Set to true once the user agreed to open an app that is new
+            to this account, for "app".
+        allow_write_access: Set to true if the user lets the bot send them messages, for
+            "app". Applies only if the app asks for it; off by default.
         platform: Client platform reported to the app.
     """
     try:
@@ -61,6 +94,8 @@ async def open_mini_app(
             message_id=message_id,
             button_text=button_text,
             button_index=button_index,
+            confirm_first_use=confirm_first_use,
+            allow_write_access=allow_write_access,
         )
         for name, value in given.items():
             if value is not None and name not in _SOURCE_ARGUMENTS[source]:
@@ -102,6 +137,7 @@ async def open_mini_app(
                 if asked.lstrip("@").lower() not in [name.lower() for name in names if name]:
                     return "The bot found does not have that username."
 
+        extra = {}
         if source == "button":
             _, keyboard = await _keyboard_message(cl, entity, message_id, limit=20)
             if not keyboard:
@@ -129,11 +165,19 @@ async def open_mini_app(
                 peer=entity, bot=entity, platform=platform, from_bot_menu=True, url=menu.url
             )
         elif source == "app":
-            # Telethon does not resolve the bot nested in InputBotAppShortName.
+            info, error = await _named_app(cl, entity, app)
+            if error:
+                return error
+            asks_to_write = bool(info.request_write_access)
+            if info.inactive and not confirm_first_use:
+                return _first_use_refusal(info.app.title, asks_to_write)
+            may_write = asks_to_write and bool(allow_write_access)
+            extra = {"write_access_requested": asks_to_write, "write_access_allowed": may_write}
             request = functions.messages.RequestAppWebViewRequest(
                 peer=entity,
-                app=types.InputBotAppShortName(utils.get_input_user(entity), app),
+                app=types.InputBotAppID(id=info.app.id, access_hash=info.app.access_hash),
                 platform=platform,
+                write_allowed=may_write or None,
                 start_param=start_param,
             )
         else:
@@ -150,6 +194,7 @@ async def open_mini_app(
             "bot_id": entity.id,
             "bot_username": entity.username,
             "account_id": account_id,
+            **extra,
         }
         if view.query_id is not None:
             # A string keeps the signed 64-bit ID exact in JavaScript clients.
