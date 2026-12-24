@@ -1,6 +1,7 @@
 """Groups MCP tools."""
 
 from typing import Literal, get_args
+from urllib.parse import parse_qs, urlsplit
 
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -1752,6 +1753,18 @@ async def _join_invited_chat(cl, invite_hash) -> str:
     return "Joined chat via invite hash."
 
 
+def _invite_hash(link: str) -> str:
+    """The hash of an invite link (t.me/+hash, t.me/joinchat/hash, tg://join?invite=hash).
+
+    A hash on its own, with or without '+', is accepted too.
+    """
+    url = urlsplit(link.strip())
+    invite = parse_qs(url.query).get("invite")
+    if invite:
+        return invite[0]
+    return url.path.rstrip("/").rsplit("/", 1)[-1].removeprefix("+")
+
+
 def _common_invite_error_message(error_text: str) -> Optional[str]:
     if "expired" in error_text:
         return "The invite hash has expired and is no longer valid."
@@ -1776,13 +1789,7 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        # Extract the hash from the invite link
-        if "/" in link:
-            hash_part = link.split("/")[-1]
-            if hash_part.startswith("+"):
-                hash_part = hash_part[1:]  # Remove the '+' if present
-        else:
-            hash_part = link
+        hash_part = _invite_hash(link)
 
         invite_info = await _check_chat_invite(cl, hash_part, raise_on_flood_wait=True)
         if getattr(invite_info, "chat", None):
@@ -1824,14 +1831,12 @@ async def export_chat_invite(chat_id: Union[int, str], account: Optional[str] = 
 @flood_category("channel_lifecycle")
 async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
     """
-    Import a chat invite by hash. If the chat approves new members, this sends a join request.
+    Import a chat invite by hash or link. If the chat approves new members, this sends a join request.
     """
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        # Remove any prefixes like '+' if present
-        if hash.startswith("+"):
-            hash = hash[1:]
+        hash = _invite_hash(hash)
 
         invite_info = await _check_chat_invite(cl, hash, raise_on_flood_wait=False)
         if getattr(invite_info, "chat", None):
