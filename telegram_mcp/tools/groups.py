@@ -1154,6 +1154,22 @@ async def remove_user(
         return log_and_format_error("remove_user", e, chat_id=chat_id, user_id=user_id)
 
 
+# What set_default_chat_permissions has no parameter for. Telegram replaces the whole set,
+# so a restriction missing from the request is lifted for every member.
+_RESTRICTIONS_WITHOUT_PARAMETER = (
+    "manage_topics",
+    "send_reactions",
+    "edit_rank",
+    "manage_linked_peers",
+)
+
+
+def _restrictions_without_parameter(entity) -> Dict[str, bool]:
+    """The chat's current default restrictions that the tool cannot express."""
+    current = getattr(entity, "default_banned_rights", None)
+    return {name: True for name in _RESTRICTIONS_WITHOUT_PARAMETER if getattr(current, name, None)}
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Set Default Chat Permissions",
@@ -1186,6 +1202,8 @@ async def set_default_chat_permissions(
 
     Pass True to allow, False to restrict. (Internally inverted to match
     Telegram's ChatBannedRights semantics where True means "banned".)
+    Permissions without a parameter here, such as creating topics or reacting to
+    messages, stay as they are.
 
     Args:
         chat_id: ID or username of the chat.
@@ -1219,6 +1237,7 @@ async def set_default_chat_permissions(
             change_info=not change_info,
             invite_users=not invite_users,
             pin_messages=not pin_messages,
+            **_restrictions_without_parameter(entity),
         )
         await cl(
             functions.messages.EditChatDefaultBannedRightsRequest(
