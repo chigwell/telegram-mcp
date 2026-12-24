@@ -1708,7 +1708,9 @@ async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = Non
                 raise
             try:
                 link = await _existing_invite_link(cl, entity)
-            except Exception:
+            except Exception as lookup_error:
+                if _is_flood_wait(lookup_error):
+                    raise
                 logger.warning("Could not read the existing invite link")
                 link = None
             if link:

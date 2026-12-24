@@ -68,6 +68,19 @@ async def test_reports_a_flood_wait_without_another_request(connect, tool):
 
 
 @pytest.mark.asyncio
+async def test_get_invite_link_reports_a_flood_wait_of_the_lookup(connect):
+    client = connect(
+        _channel(), errors.ChatAdminRequiredError(None), errors.FloodWaitError(None, capture=77)
+    )
+
+    result = await groups.get_invite_link(42)
+
+    assert "requires waiting 77 seconds" in result
+    assert "CHAT_ADMIN_REQUIRED" not in result
+    assert client.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_get_invite_link_returns_the_public_link(connect):
     client = connect(_channel(username="public"), errors.ChatAdminRequiredError(None))
 
