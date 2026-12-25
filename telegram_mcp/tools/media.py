@@ -25,6 +25,7 @@ from telegram_mcp import runtime as _runtime
 from telegram_mcp.runtime import *
 
 from telegram_mcp.contact_sheet import ContactSheetUnavailable, build_contact_sheet
+from telegram_mcp.parallel_download import download_media_to_path
 from telegram_mcp.photo_source import (
     AVATAR_SOURCE,
     PHOTO_SOURCES,
@@ -702,12 +703,11 @@ async def _download_into(
     def enforce_download_limit(received: int, total: int) -> None:
         if received > limit or (total and total > limit):
             raise _DownloadLimitExceeded
+        extend_tool_deadline()
 
     try:
-        downloaded = await cl.download_media(
-            target,
-            file=str(temp_dir / staged_name),
-            progress_callback=enforce_download_limit,
+        downloaded = await download_media_to_path(
+            cl, target, str(temp_dir / staged_name), enforce_download_limit
         )
     except _DownloadLimitExceeded:
         return _StagedDownload(error=too_large)
@@ -1511,7 +1511,7 @@ async def view_video(
         async with _VIDEO_SEMAPHORE:
             with tempfile.TemporaryDirectory(prefix="telegram-mcp-video-") as workdir:
                 ext = getattr(getattr(msg, "file", None), "ext", None) or ".mp4"
-                path = await cl.download_media(msg, file=os.path.join(workdir, "video" + ext))
+                path = await download_media_to_path(cl, msg, os.path.join(workdir, "video" + ext))
                 if not path or not os.path.exists(path):
                     return f"Download failed for message {message_id}."
                 info = await video_tools.probe(path, clock.left())

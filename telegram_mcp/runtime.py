@@ -298,6 +298,22 @@ def tool_time_left() -> Optional[float]:
     return deadline - asyncio.get_running_loop().time()
 
 
+# The running tool call's timeout scope; None when it has no limit.
+_TOOL_TIMEOUT: ContextVar[Optional[asyncio.Timeout]] = ContextVar("tool_timeout", default=None)
+
+
+def extend_tool_deadline() -> None:
+    """Restart the running tool call's timeout; for transfers that just made progress.
+
+    A long download then runs for as long as data keeps arriving, while a wedged one
+    still times out. An explicit TELEGRAM_TOOL_TIMEOUT_SECONDS stays a hard limit.
+    """
+    scope = _TOOL_TIMEOUT.get()
+    if scope is None or scope.expired() or os.getenv("TELEGRAM_TOOL_TIMEOUT_SECONDS"):
+        return
+    scope.reschedule(asyncio.get_running_loop().time() + TOOL_TIMEOUT_SECONDS_DEFAULT)
+
+
 def _install_annotation_hook() -> None:
     from mcp.types import CallToolRequest, ServerResult, CallToolResult
 
@@ -313,8 +329,11 @@ def _install_annotation_hook() -> None:
             response = await original_handler(req)
         else:
             deadline_token = _TOOL_DEADLINE.set(asyncio.get_running_loop().time() + timeout)
+            scope_token = None
             try:
-                response = await asyncio.wait_for(original_handler(req), timeout=timeout)
+                async with asyncio.timeout(timeout) as scope:
+                    scope_token = _TOOL_TIMEOUT.set(scope)
+                    response = await original_handler(req)
             except asyncio.TimeoutError:
                 response = ServerResult(
                     CallToolResult(
@@ -335,6 +354,8 @@ def _install_annotation_hook() -> None:
                 )
             finally:
                 _TOOL_DEADLINE.reset(deadline_token)
+                if scope_token is not None:
+                    _TOOL_TIMEOUT.reset(scope_token)
         if isinstance(response, ServerResult) and isinstance(response.root, CallToolResult):
             content = response.root.content
             if content:
