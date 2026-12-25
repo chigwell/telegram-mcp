@@ -6,6 +6,7 @@ import os
 import time
 from contextlib import aclosing
 from contextvars import ContextVar
+from functools import partial
 from telethon.requestiter import RequestIter
 from telegram_mcp import runtime
 
@@ -17,12 +18,65 @@ from telethon.client.downloads import DownloadMethods, _CdnRedirect, _DirectDown
 _account = ContextVar("download_account", default=None)
 
 
-async def _admit(client, rpc):
+class MediaSaveRestricted(Exception):
+    """A fresh private chat check denied the first read."""
+
+
+class _ProfileFlood(Exception):
+    """Keep a profile FloodWait out of Telethon's file retry loop."""
+
+
+class _PrivateRead:
+    """Batch readers that are ready before the profile request starts."""
+
+    def __init__(self, client, user):
+        self.client = client
+        self.user = user
+        self.pending = None
+        self.waiters = {}
+
+    async def _refresh(self):
+        # A late reader must not join a request sent before it obtained its slot.
+        self.pending = None
+        try:
+            allowed = await runtime.private_chat_allows_download(self.client, self.user)
+        except runtime.FLOOD_WAIT_ERRORS as error:
+            raise _ProfileFlood(error) from None
+        except Exception:
+            raise MediaSaveRestricted from None
+        if not allowed:
+            raise MediaSaveRestricted
+
+    async def check(self):
+        if self.pending is None or self.pending.done():
+            self.pending = asyncio.create_task(self._refresh())
+        task = self.pending
+        self.waiters[task] = self.waiters.get(task, 0) + 1
+        try:
+            # A single stripe's timeout must not cancel its siblings' check.
+            await asyncio.shield(task)
+        finally:
+            self.waiters[task] -= 1
+            if not self.waiters[task]:
+                del self.waiters[task]
+                if not task.done():
+                    if self.pending is task:
+                        self.pending = None
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        if delay := runtime._transfer_cooldown("start_media_download", _account.get()):
+            raise runtime._CachedFloodWait(delay)
+
+
+async def _admit(client, rpc, *, guard=None, first_offset=0):
     from telegram_mcp.tools.media_stream import _part_wait
 
     while True:
         if delay := runtime._transfer_cooldown("start_media_download", _account.get()):
             raise runtime._CachedFloodWait(delay)
+        if guard is not None and getattr(rpc, "offset", first_offset) == first_offset:
+            await guard.check()
+        # Reserve only at dispatch. A delayed reader must refresh after every sleep.
         delay = _part_wait(_account.get(), client, rpc)
         if not delay:
             return
@@ -80,7 +134,7 @@ def _write_all(handle, chunk, offset):
         remaining = remaining[written:]
 
 
-async def _document_parts(client, document, worker, stats):
+async def _document_parts(client, document, worker, stats, guard):
     location = utils._get_file_info(document).location
     offset = worker * PART_BYTES
     iterator = None
@@ -104,7 +158,10 @@ async def _document_parts(client, document, worker, stats):
                         if isinstance(iterator, RequestIter):
                             from telegram_mcp.tools.media_stream import _PartClient
 
-                            iterator.client = _PartClient(iterator.client, _admit)
+                            admit = partial(_admit, guard=guard, first_offset=worker * PART_BYTES)
+                            iterator.client = _PartClient(iterator.client, admit)
+                        elif guard is not None and offset == worker * PART_BYTES:
+                            await guard.check()
                     chunk = await asyncio.wait_for(iterator.__anext__(), _part_timeout(client))
             except (ConnectionError, asyncio.TimeoutError, errors.TimedOutError):
                 if retry_used:
@@ -125,7 +182,7 @@ async def _document_parts(client, document, worker, stats):
             await _close_iterator(iterator)
 
 
-async def _parallel_document(client, document, target, progress_callback, stats):
+async def _parallel_document(client, document, target, progress_callback, stats, guard):
     size = document.size
     received = 0
 
@@ -133,7 +190,7 @@ async def _parallel_document(client, document, target, progress_callback, stats)
 
         async def stripe(worker):
             nonlocal received
-            async with aclosing(_document_parts(client, document, worker, stats)) as parts:
+            async with aclosing(_document_parts(client, document, worker, stats, guard)) as parts:
                 async for offset, chunk in parts:
                     expected = min(PART_BYTES, size - offset)
                     if len(chunk) != expected:
@@ -184,6 +241,7 @@ async def download_media_file(
     """
     stats = stats if stats is not None else {}
     stats.update(method="sequential", workers=1, part_retries=0)
+    guard = _PrivateRead(client, entity) if isinstance(entity, types.User) else None
     token = _account.set(account)
     started = time.monotonic()
     document = getattr(message, "document", None)
@@ -193,7 +251,9 @@ async def download_media_file(
             target = Path(f"{file}{utils.get_extension(document)}")
             stats.update(method="parallel", workers=PARALLEL_WORKERS, part_bytes=PART_BYTES)
             try:
-                return await _parallel_document(client, document, target, progress_callback, stats)
+                return await _parallel_document(
+                    client, document, target, progress_callback, stats, guard
+                )
             except (
                 errors.FileReferenceExpiredError,
                 errors.FilerefUpgradeNeededError,
@@ -216,7 +276,9 @@ async def download_media_file(
         from telegram_mcp.tools.media_stream import _SequentialClient
 
         downloader = (
-            _SequentialClient(client, _admit) if isinstance(client, DownloadMethods) else client
+            _SequentialClient(client, partial(_admit, guard=guard))
+            if isinstance(client, DownloadMethods)
+            else client
         )
         downloaded = await downloader.download_media(
             message, file=file, progress_callback=progress_callback
@@ -226,9 +288,11 @@ async def download_media_file(
         ):
             raise IncompleteDownloadError("fallback size differs from declared size")
         return downloaded
-    except BaseException:
+    except BaseException as error:
         if target is not None:
             target.unlink(missing_ok=True)
+        if isinstance(error, _ProfileFlood):
+            raise error.args[0] from None
         raise
     finally:
         _account.reset(token)

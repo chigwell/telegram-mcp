@@ -109,7 +109,13 @@ The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every r
 For a regular attachment, call `start_media_download(chat_id, message_id)`
 and poll `get_media_download(job_id=...)` with the same account and roots.
 Repeat the start call to retry an interrupted job. Completed downloads are
-reused after path and size checks. The server keeps job records under
+reused after path and size checks. For private chats, the server checks both
+participants' saving restrictions before transfer, before publishing the file
+and before returning its path. If Telegram cannot confirm permission, the
+server withholds the file or path. A later restriction does not delete an
+already saved local copy.
+
+The server keeps job records under
 `downloads/.telegram-mcp-media-jobs` in the first allowed root. Use a private
 root per server. Records and downloaded files remain until removed by the
 operator. Run one worker per root. Jobs do not resume automatically on restart.

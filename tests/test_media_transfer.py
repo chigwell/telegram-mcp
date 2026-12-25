@@ -348,19 +348,19 @@ async def test_durable_job_retries_parallel_failure_then_reuses_completed_file(
 
     monkeypatch.setattr(media, "_ensure_allowed_roots", roots)
     monkeypatch.setattr(media, "resolve_entity", entity)
-    monkeypatch.setattr(media, "get_marked_id", lambda value: 123)
+    monkeypatch.setattr(media, "get_marked_id", lambda value: -123)
     monkeypatch.setattr(media, "get_client", lambda account=None: client)
     monkeypatch.setattr(media, "is_multi_mode", lambda: False)
     start = inspect.unwrap(media.start_media_download)
     status = inspect.unwrap(media.get_media_download)
 
-    first = json.loads(await start(chat_id=123, message_id=7))
+    first = json.loads(await start(chat_id=-123, message_id=7))
     await media._media_download_tasks[first["job_id"]]
     failed = json.loads(await status(job_id=first["job_id"]))
     assert failed["status"] == "blocked" and failed["error"]["code"] == "download_failed"
     assert list((tmp_path / "downloads").glob("*.mp4")) == []
 
-    second = json.loads(await start(chat_id=123, message_id=7))
+    second = json.loads(await start(chat_id=-123, message_id=7))
     assert second["job_id"] == first["job_id"] and second["attempt"] == 2
     await media._media_download_tasks[second["job_id"]]
     completed = json.loads(await status(job_id=second["job_id"]))
@@ -368,7 +368,7 @@ async def test_durable_job_retries_parallel_failure_then_reuses_completed_file(
     assert completed["transfer"]["method"] == "parallel"
     assert Path(completed["file_path"]).read_bytes() == payload
     calls = len(client.iterators)
-    reused = json.loads(await start(chat_id=123, message_id=7))
+    reused = json.loads(await start(chat_id=-123, message_id=7))
     assert reused["reused"] and reused["status"] == "downloaded"
     assert len(client.iterators) == calls
     assert list((tmp_path / "downloads").glob(".telegram-mcp-job-*")) == []
@@ -451,3 +451,131 @@ async def test_sequential_dispatch_reserves_every_part(tmp_path, monkeypatch, fa
         for event in (("reserve", offset), ("send", offset))
     ]
     assert client._sender.send is send
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("migrate", [False, True])
+async def test_private_sequential_denial_after_budget_wait(
+    tmp_path, monkeypatch, fallback, migrate
+):
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from unittest.mock import AsyncMock
+    from telegram_mcp.tools import media_stream
+
+    client = TelegramClient(MemorySession(), 12345, "dummy_hash")
+    user = types.User(id=1)
+    profile = SimpleNamespace(id=1, noforwards_my_enabled=False, noforwards_peer_enabled=False)
+    payload = b"x" * (transfer.PARALLEL_MIN_BYTES if fallback else 1024)
+    msg = types.Message(
+        id=7,
+        peer_id=types.PeerUser(1),
+        date=datetime.now(timezone.utc),
+        message="",
+        media=types.MessageMediaDocument(document=message_for(payload).document),
+    )
+    client._sender.send = AsyncMock(side_effect=errors.FileMigrateError(request=None, capture=2))
+    client.get_messages = AsyncMock(return_value=msg)
+    client.session.set_dc(1, "127.0.0.1", 443)
+    exported = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(bytes=payload)))
+    client._borrow_exported_sender = AsyncMock(return_value=exported)
+    client._return_exported_sender = AsyncMock()
+    if fallback:
+        monkeypatch.setattr(
+            transfer,
+            "_parallel_document",
+            AsyncMock(side_effect=errors.FileReferenceExpiredError(request=None)),
+        )
+
+    async def lookup(self, request, **kwargs):
+        return SimpleNamespace(full_user=profile)
+
+    async def wait(delay):
+        profile.noforwards_peer_enabled = True
+
+    monkeypatch.setattr(TelegramClient, "__call__", lookup)
+    # Telethon starts on the account DC and switches on FileMigrateError.
+    waits = iter([None, 1] if migrate else [1])
+    monkeypatch.setattr(media_stream, "_part_wait", lambda *_: next(waits, None))
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    with pytest.raises(transfer.MediaSaveRestricted):
+        await transfer.download_media_file(
+            client, msg, entity=user, file=str(tmp_path / "stage"), progress_callback=None
+        )
+    if migrate:
+        client._sender.send.assert_awaited_once()
+        client._borrow_exported_sender.assert_awaited_once_with(2)
+        client._return_exported_sender.assert_awaited_once_with(exported)
+    else:
+        client._sender.send.assert_not_awaited()
+    exported.send.assert_not_awaited()
+    assert profile.noforwards_peer_enabled
+
+
+@pytest.mark.asyncio
+async def test_late_reader_does_not_join_profile_request_started_before_its_slot():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def lookup(request):
+        restricted = entered.is_set()
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(
+            full_user=SimpleNamespace(
+                id=1, noforwards_my_enabled=restricted, noforwards_peer_enabled=False
+            )
+        )
+
+    guard = transfer._PrivateRead(lookup, types.User(id=1))
+    first = asyncio.create_task(guard.check())
+    await asyncio.wait_for(entered.wait(), 1)
+    late = asyncio.create_task(guard.check())
+    asyncio.get_running_loop().call_soon(release.set)
+    await first
+    with pytest.raises(transfer.MediaSaveRestricted):
+        await late
+
+
+@pytest.mark.asyncio
+async def test_one_reader_timeout_does_not_cancel_a_sibling_profile_check():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def lookup(request):
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(
+            full_user=SimpleNamespace(
+                id=1, noforwards_my_enabled=False, noforwards_peer_enabled=False
+            )
+        )
+
+    guard = transfer._PrivateRead(lookup, types.User(id=1))
+    first = asyncio.create_task(guard.check())
+    second = asyncio.create_task(guard.check())
+    await asyncio.wait_for(entered.wait(), 1)
+    first.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(second, 1)
+
+
+@pytest.mark.asyncio
+async def test_last_reader_cancellation_joins_the_profile_request():
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    async def lookup(request):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    guard = transfer._PrivateRead(lookup, types.User(id=1))
+    reader = asyncio.create_task(guard.check())
+    await asyncio.wait_for(entered.wait(), 1)
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    assert closed.is_set()
