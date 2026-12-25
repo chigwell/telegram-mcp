@@ -332,15 +332,14 @@ async def get_participants(
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        if is_chat_blocklist_enabled():
-            chat_id = await resolve_entity(chat_id, cl)
+        entity = await resolve_entity(chat_id, cl)
 
         # Skip the prefix without retaining it. Basic groups can ignore limit,
         # so explicitly stop once one extra participant proves a next page.
         skip = (page - 1) * page_size
         participants = []
         has_more = False
-        async for participant in cl.iter_participants(chat_id, limit=skip + page_size + 1):
+        async for participant in cl.iter_participants(entity, limit=skip + page_size + 1):
             if skip:
                 skip -= 1
                 continue
@@ -1914,11 +1913,10 @@ async def get_recent_actions(chat_id: Union[int, str], account: Optional[str] = 
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        if is_chat_blocklist_enabled():
-            chat_id = await resolve_entity(chat_id, cl)
+        entity = await resolve_entity(chat_id, cl)
         result = await cl(
             functions.channels.GetAdminLogRequest(
-                channel=chat_id,
+                channel=entity,
                 q="",
                 events_filter=None,
                 admins=[],
