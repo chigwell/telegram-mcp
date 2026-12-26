@@ -729,9 +729,17 @@ async def test_concurrent_downloads_share_the_last_slot_and_recheck_after_wait(
         sleep.assert_awaited_once()
     finally:
         release.set()
-        await pending
-        await a.body_iterator.aclose()
-        await b.body_iterator.aclose()
+        try:
+            # Revoking the grant or pausing the account also stops the first
+            # stream, whose very first block was still in flight.
+            if interrupt in ("revoke", "flood"):
+                with pytest.raises(IOError, match="no longer permitted"):
+                    await pending
+            else:
+                assert await pending == b"tail"
+        finally:
+            await a.body_iterator.aclose()
+            await b.body_iterator.aclose()
     borrowed = download_transport._borrow_exported_sender.await_count
     assert download_transport._return_exported_sender.await_count == borrowed > 0
 
@@ -767,3 +775,180 @@ async def test_wrong_profile_cannot_authorize_a_download(attachment):
         await prepare(0)
     client.get_messages.assert_not_awaited()
     assert not media._tickets
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason", ["noforwards_my_enabled", "noforwards_peer_enabled", "wrong_profile", "rpc"]
+)
+async def test_ticket_rechecks_private_protection_before_streaming(attachment, reason):
+    token = (await prepare())["token"]
+    client = media.get_client("sample")
+    profile = client.return_value.full_user
+    if reason == "rpc":
+        client.side_effect = errors.RPCError(request=None, message="private detail", code=400)
+    elif reason == "wrong_profile":
+        profile.id = 202
+    else:
+        setattr(profile, reason, True)
+    client.iter_download = AsyncMock()
+    response = await media.local_media_stream(request(token))
+    assert response.status_code == 403 and not response.body
+    assert not media._tickets
+    client.iter_download.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_stream_rechecks_private_protection_before_first_read(
+    attachment, monkeypatch, queued
+):
+    slots = asyncio.Semaphore(0 if queued else 1)
+    monkeypatch.setattr(media, "_slots", slots)
+    client = media.get_client("sample")
+    response = await media.local_media_stream(request((await prepare())["token"]))
+    if queued:
+        pending = asyncio.create_task(anext(response.body_iterator))
+        await asyncio.sleep(0)
+        slots.release()
+    else:
+        pending = anext(response.body_iterator)
+    client.return_value.full_user.noforwards_my_enabled = True
+    with pytest.raises(IOError, match="no longer permitted"):
+        await asyncio.wait_for(pending, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,delay", [("1", 300), ("0", 90)])
+async def test_ticket_profile_flood_reports_enforced_wait(attachment, monkeypatch, enabled, delay):
+    monkeypatch.setenv("TELEGRAM_FLOODGATE", enabled)
+    token = (await prepare())["token"]
+    client = media.get_client("sample")
+    client.side_effect = errors.FloodWaitError(request=None, capture=90)
+    response = await media.local_media_stream(request(token))
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == str(delay)
+    assert not media._tickets
+
+
+@pytest.mark.asyncio
+async def test_ticket_observes_flood_during_profile_refresh(attachment, monkeypatch):
+    _, breaker = runtime._floodgate()
+    monkeypatch.setattr(breaker, "_time", lambda: 0)
+    client = media.get_client("sample")
+    token = (await prepare())["token"]
+
+    async def lookup(request):
+        runtime._record_account_flood("prepare_media_stream", "sample", 90)
+        return client.return_value
+
+    client.side_effect = lookup
+    response = await media.local_media_stream(request(token))
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "300"
+    assert not media._tickets
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["dc", "budget", "inflight", "profile_error", "profile_flood"])
+async def test_private_stream_rechecks_first_dispatch_and_delivery(
+    download_transport, monkeypatch, phase
+):
+    client = media.get_client("sample")
+    profile = client.return_value.full_user
+    download = client.iter_download
+    client.iter_download = lambda *args, **kwargs: download(*args, dc_id=2, **kwargs)
+
+    async def send(rpc, **kwargs):
+        if phase == "inflight":
+            profile.noforwards_my_enabled = True
+        return Obj(bytes=b"tail")
+
+    exported = Obj(send=AsyncMock(side_effect=send))
+
+    async def connect(dc_id):
+        if phase == "dc":
+            profile.noforwards_peer_enabled = True
+        elif phase == "profile_error":
+            client.side_effect = errors.RPCError(request=None, message="private detail", code=400)
+        elif phase == "profile_flood":
+            client.side_effect = errors.FloodWaitError(request=None, capture=30)
+        return exported
+
+    download_transport._borrow_exported_sender = AsyncMock(side_effect=connect)
+    download_transport._return_exported_sender = AsyncMock()
+    response = await media.local_media_stream(request((await prepare())["token"]))
+    if phase == "budget":
+        gate, _ = runtime._floodgate()
+        assert gate.try_acquire("sample", "default", slots=999) == 0
+
+        async def wait(delay):
+            assert delay > 0
+            profile.noforwards_peer_enabled = True
+            gate.reset()
+
+        monkeypatch.setattr(asyncio, "sleep", wait)
+
+    with pytest.raises(IOError, match="no longer permitted|Telegram paused"):
+        await anext(response.body_iterator)
+    assert exported.send.await_count == int(phase == "inflight")
+    download_transport._return_exported_sender.assert_awaited_once_with(exported)
+    if phase == "profile_flood":
+        assert media._stream_wait("sample") > 0
+        assert not download_transport._flood_waited_requests
+
+
+@pytest.mark.asyncio
+async def test_file_flood_arriving_during_first_profile_check(download_transport):
+    client = media.get_client("sample")
+    response = await media.local_media_stream(request((await prepare())["token"]))
+    download_transport._sender.send = AsyncMock(return_value=Obj(bytes=b"tail"))
+    checks = 0
+
+    async def lookup(req):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            key = functions.upload.GetFileRequest.CONSTRUCTOR_ID
+            download_transport._flood_waited_requests[key] = time.time() + 90
+        return client.return_value
+
+    client.side_effect = lookup
+    with pytest.raises(IOError, match="Telegram paused"):
+        await anext(response.body_iterator)
+    download_transport._sender.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_first_file_budget_is_reserved_after_profile_rpc(download_transport, monkeypatch):
+    client = media.get_client("sample")
+    response = await media.local_media_stream(request((await prepare())["token"]))
+    now = 0
+    gate = runtime.TelegramRateLimitGate(
+        category_limits={"default": runtime.RateLimitSpec(max_calls=1, window_sec=60)},
+        time_func=lambda: now,
+        jitter_func=lambda *_: 0,
+    )
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    checks = 0
+
+    async def lookup(req):
+        nonlocal checks, now
+        checks += 1
+        if checks == 2:
+            now = 61
+            assert gate.try_acquire("sample", "default") == 0
+        return client.return_value
+
+    async def wait(delay):
+        nonlocal now
+        now += delay
+
+    async def send(rpc, **kwargs):
+        assert now == 121
+        return Obj(bytes=b"tail")
+
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    client.side_effect = lookup
+    download_transport._sender.send = send
+    assert [data async for data in response.body_iterator] == [b"tail"]

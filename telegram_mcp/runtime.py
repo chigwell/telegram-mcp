@@ -158,6 +158,16 @@ def get_marked_id(entity: Any) -> int:
     return entity.id
 
 
+async def private_chat_allows_download(client, user: types.User) -> bool:
+    """Refresh UserFull on every start or resume. Either side can enable protection."""
+    profile = (await client(functions.users.GetFullUserRequest(id=user))).full_user
+    return (
+        profile.id == user.id
+        and not profile.noforwards_my_enabled
+        and not profile.noforwards_peer_enabled
+    )
+
+
 def get_entity_filter_type(entity: Any) -> Optional[str]:
     """Return list_chats-compatible filter type: user/group/channel."""
     entity_type = get_entity_type(entity)
@@ -1050,7 +1060,7 @@ class _CachedFloodWait(Exception):
 FLOOD_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError, _CachedFloodWait)
 _LOCAL_TRANSFERS = {"prepare_media_stream", "send_local_document"}
 # Both transfer commands read history before requesting a grant.
-_TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages"}
+_TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages", "start_media_download"}
 _floodgate_gate: Optional[TelegramRateLimitGate] = None
 _floodgate_breaker: Optional[FloodCircuitBreaker] = None
 

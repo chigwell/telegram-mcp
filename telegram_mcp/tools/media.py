@@ -1,6 +1,8 @@
 """Media MCP tools."""
 
 import asyncio
+import weakref
+from telegram_mcp.media_transfer import MediaSaveRestricted, download_media_file
 import hashlib
 import io
 import json
@@ -41,6 +43,15 @@ from telegram_mcp.tools.messages import (
     in_allowed_topics,
     topic_refusal,
 )
+
+MEDIA_JOB_STATE_SUBDIR = ".telegram-mcp-media-jobs"
+MEDIA_JOB_VERSION = 1
+MEDIA_DOWNLOAD_CONCURRENCY = 2
+
+_media_download_tasks: Dict[str, asyncio.Task] = {}
+_media_job_locks = weakref.WeakValueDictionary()
+_media_download_semaphore: Optional[asyncio.Semaphore] = None
+_media_download_semaphore_loop = None
 
 PHOTO_IDENTIFIER_SEARCH_DEPTH = 100
 PHOTO_SHEET_MAXIMUM_TILES = 12
@@ -263,6 +274,364 @@ def _caption_format_kwargs(caption, parse_mode, custom_emojis):
 
 class _DownloadLimitExceeded(Exception):
     """Stop an in-progress media download once it exceeds the configured limit."""
+
+
+class _MediaJobStateError(Exception):
+    """A persisted job cannot be trusted for an absence/reuse decision."""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _media_save_refusal(entity, message=None) -> Optional[str]:
+    if getattr(entity, "noforwards", False):
+        return "Saving media from this Telegram chat is restricted."
+    attachment = getattr(message, "media", None)
+    if (
+        getattr(message, "noforwards", False)
+        or (getattr(attachment, "ttl_seconds", None) or 0) > 0
+    ):
+        return "Saving this Telegram attachment is restricted."
+    return None
+
+
+async def _media_job_allowed(client, entity, chat_id: int) -> bool:
+    """Bind a fresh protection check to the job's marked peer."""
+    if (
+        get_marked_id(entity) != chat_id
+        or not is_chat_allowed(chat_id, entity)
+        or get_allowed_topics(chat_id, entity)
+        or _media_save_refusal(entity)
+    ):
+        return False
+    if chat_id < 0:
+        return True
+    return isinstance(entity, types.User) and await _runtime.private_chat_allows_download(
+        client, entity
+    )
+
+
+def _media_job_store(root: Path, *, create: bool = True) -> Path:
+    store = (root / DEFAULT_DOWNLOAD_SUBDIR / MEDIA_JOB_STATE_SUBDIR).resolve(strict=False)
+    if not _path_is_within_any_root(store, [root]):
+        raise ValueError("Media job store is outside the allowed root.")
+    if create:
+        store.mkdir(parents=True, exist_ok=True)
+    return store
+
+
+def _media_job_path(root: Path, job_id: str, *, create_store: bool = True) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
+        raise ValueError("invalid job_id")
+    return _media_job_store(root, create=create_store) / f"{job_id}.json"
+
+
+def _save_media_job(root: Path, job: dict) -> None:
+    path = _media_job_path(root, job["job_id"])
+    temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8") as handle:
+            json.dump(job, handle, ensure_ascii=False, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _load_media_job(root: Path, job_id: str) -> Optional[dict]:
+    path = _media_job_path(root, job_id, create_store=False)
+    try:
+        if path.is_symlink():
+            raise ValueError("Invalid job path")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(payload, dict) or payload.get("job_id") != job_id:
+        raise ValueError("invalid media job state")
+    return payload
+
+
+def _media_revision(message) -> tuple[str, Optional[int]]:
+    media = getattr(message, "media", None)
+    attachment = (
+        getattr(message, "document", None)
+        or getattr(message, "photo", None)
+        or getattr(media, "document", None)
+        or getattr(media, "photo", None)
+        or media
+    )
+    payload = {
+        "media_type": type(media).__name__,
+        "media_id": getattr(attachment, "id", None),
+        "size": _known_media_size(message),
+        "mime_type": getattr(attachment, "mime_type", None),
+        "date": getattr(message, "date", None),
+        "edit_date": getattr(message, "edit_date", None),
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, default=json_serializer, ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest(), payload["size"]
+
+
+def _is_downloadable_attachment(message) -> bool:
+    media = getattr(message, "media", None)
+    if media is None or getattr(message, "web_preview", None) is not None:
+        return False
+    media_name = type(media).__name__.lower()
+    return "webpage" not in media_name and getattr(media, "webpage", None) is None
+
+
+def _media_job_id(account: Optional[str], chat_id: int, message_id: int, revision: str) -> str:
+    key = f"{canonical_account_label(account or 'default')}:{chat_id}:{message_id}:{revision}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def _valid_completed_media_file(job: dict, root: Path) -> bool:
+    raw_path = job.get("file_path")
+    expected_bytes = job.get("bytes")
+    if not raw_path or not isinstance(expected_bytes, int) or expected_bytes <= 0:
+        return False
+    try:
+        candidate = Path(raw_path)
+        if candidate.is_symlink() or _is_local_transfer_grant(candidate.resolve(strict=True)):
+            return False
+        resolved = candidate.resolve(strict=True)
+        return (
+            resolved.is_file()
+            and _path_is_within_any_root(resolved, [root])
+            and resolved.stat().st_size == expected_bytes
+            and (job.get("declared_bytes") is None or expected_bytes == job.get("declared_bytes"))
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _public_media_job(job: dict, *, reused: Optional[bool] = None) -> dict:
+    keys = (
+        "job_id",
+        "status",
+        "chat_id",
+        "message_id",
+        "media_revision",
+        "file_path",
+        "bytes",
+        "declared_bytes",
+        "error",
+        "created_at",
+        "started_at",
+        "completed_at",
+        "updated_at",
+        "attempt",
+        "file_validation",
+        "previous_error",
+        "transfer",
+    )
+    result = {"found": True, **{key: job.get(key) for key in keys}}
+    # Older blocked or retried records can still contain a stale final path.
+    if job.get("status") != "downloaded":
+        result["file_path"] = None
+    result["file"] = Path(result["file_path"]).name if result["file_path"] else None
+    if reused is not None:
+        result["reused"] = reused
+    return result
+
+
+def _blocked_media_job(job: dict, code: str, detail: str) -> dict:
+    job.update(
+        {
+            "status": "blocked",
+            "file_path": None,
+            "error": {"code": code, "detail": detail},
+            "updated_at": _utc_now(),
+        }
+    )
+    return job
+
+
+def _get_media_download_semaphore() -> asyncio.Semaphore:
+    global _media_download_semaphore, _media_download_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _media_download_semaphore is None or _media_download_semaphore_loop is not loop:
+        _media_download_semaphore = asyncio.Semaphore(MEDIA_DOWNLOAD_CONCURRENCY)
+        _media_download_semaphore_loop = loop
+    return _media_download_semaphore
+
+
+async def _perform_media_download(job: dict, root: Path, client, entity, message) -> None:
+    job["status"] = "downloading"
+    job["started_at"] = _utc_now()
+    job["updated_at"] = job["started_at"]
+    _save_media_job(root, job)
+
+    output_dir = (root / DEFAULT_DOWNLOAD_SUBDIR).resolve(strict=False)
+    if not _path_is_within_any_root(output_dir, [root]):
+        _blocked_media_job(
+            job,
+            "invalid_download_root",
+            "The downloads directory resolves outside the allowed root.",
+        )
+        _save_media_job(root, job)
+        return
+    output_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix=".telegram-mcp-job-", dir=str(output_dir)))
+    limit = MAX_FILE_BYTES["download_media"]
+    try:
+        requested = temp_dir / job["output_stem"]
+
+        def enforce_download_limit(received: int, total: int) -> None:
+            if received > limit or (total and total > limit):
+                raise _DownloadLimitExceeded
+
+        # A queued job may have waited behind two long transfers.
+        if not await _media_job_allowed(client, entity, job["chat_id"]):
+            _blocked_media_job(job, "media_save_restricted", "Saving media is restricted.")
+            return
+        job["transfer"] = {}
+        downloaded = await download_media_file(
+            client,
+            message,
+            entity=entity,
+            file=str(requested),
+            progress_callback=enforce_download_limit,
+            stats=job["transfer"],
+            account=job["account_key"],
+        )
+        if not downloaded:
+            raise RuntimeError("download returned no file")
+
+        # Recheck before publication. Keep validation and rename free of awaits.
+        if not await _media_job_allowed(client, entity, job["chat_id"]):
+            _blocked_media_job(job, "media_save_restricted", "Saving media is restricted.")
+            return
+        staged = Path(downloaded).resolve(strict=True)
+        if staged.parent != temp_dir.resolve() or staged.is_symlink() or not staged.is_file():
+            raise RuntimeError("invalid staged file")
+        actual_bytes = staged.stat().st_size
+        if actual_bytes <= 0 or actual_bytes > limit:
+            raise _DownloadLimitExceeded
+        if job.get("declared_bytes") is not None and actual_bytes != job["declared_bytes"]:
+            raise RuntimeError("downloaded size does not match Telegram metadata")
+
+        final_path = output_dir / f"{job['output_stem']}{staged.suffix}"
+        if final_path.is_symlink() or _is_local_transfer_grant(final_path):
+            raise ValueError("Invalid download destination")
+        if not _path_is_within_any_root(final_path, [root]):
+            raise RuntimeError("invalid final path")
+        os.replace(staged, final_path)
+        job.update(
+            {
+                "status": "downloaded",
+                "file_path": str(final_path),
+                "bytes": actual_bytes,
+                "error": None,
+                "completed_at": _utc_now(),
+                "updated_at": _utc_now(),
+                "file_validation": "telegram_size_and_regular_file",
+            }
+        )
+    except MediaSaveRestricted:
+        _blocked_media_job(job, "media_save_restricted", "Saving media is restricted.")
+    except FLOOD_WAIT_ERRORS as error:
+        _record_account_flood(
+            "start_media_download", job["account_key"], error.seconds, error=error
+        )
+        _blocked_media_job(job, "flood_wait", "Telegram paused the transfer.")
+    except _DownloadLimitExceeded:
+        _blocked_media_job(
+            job,
+            "media_too_large",
+            f"Media exceeds the download limit of {limit} bytes.",
+        )
+    except asyncio.CancelledError:
+        _blocked_media_job(
+            job,
+            "interrupted",
+            "The server stopped the background download before completion.",
+        )
+        raise
+    except Exception:
+        _blocked_media_job(
+            job,
+            "download_failed",
+            "Telegram media download did not produce a valid final file.",
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        _save_media_job(root, job)
+
+
+async def _run_media_download(job: dict, root: Path, client, entity, message) -> None:
+    async with _get_media_download_semaphore():
+        await _perform_media_download(job, root, client, entity, message)
+
+
+def _track_media_task(job: dict, root: Path, task: asyncio.Task) -> None:
+    job_id = job["job_id"]
+    _media_download_tasks[job_id] = task
+
+    def forget(completed: asyncio.Task) -> None:
+        if _media_download_tasks.get(job_id) is completed:
+            _media_download_tasks.pop(job_id, None)
+            # Cancellation can precede the first instruction of the coroutine.
+            if completed.cancelled() and job["status"] == "queued":
+                _blocked_media_job(job, "interrupted", "The queued download was cancelled.")
+                _save_media_job(root, job)
+        try:
+            completed.result()
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    task.add_done_callback(forget)
+
+
+def _find_media_job_by_id(roots: List[Path], job_id: str) -> tuple[Optional[dict], Optional[Path]]:
+    for root in roots:
+        try:
+            job = _load_media_job(root, job_id)
+        except (OSError, ValueError) as error:
+            raise _MediaJobStateError from error
+        if job is not None:
+            return job, root
+    return None, None
+
+
+def _find_media_job_by_source(
+    roots: List[Path], chat_id: int, message_id: int, account: Optional[str]
+) -> tuple[Optional[dict], Optional[Path]]:
+    account_key = canonical_account_label(account or "default")
+    matches = []
+    for root in roots:
+        store = _media_job_store(root, create=False)
+        if not store.is_dir():
+            continue
+        try:
+            paths = list(store.glob("[0-9a-f]" * 32 + ".json"))
+        except OSError as error:
+            raise _MediaJobStateError from error
+        for path in paths:
+            try:
+                job = _load_media_job(root, path.stem)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as error:
+                raise _MediaJobStateError from error
+            if (
+                job is not None
+                and job.get("chat_id") == chat_id
+                and job.get("message_id") == message_id
+                and job.get("account_key") == account_key
+            ):
+                matches.append((job.get("updated_at") or "", job, root))
+    if not matches:
+        return None, None
+    _, job, root = max(matches, key=lambda item: item[0])
+    return job, root
 
 
 def _apply_file_name(send_kwargs: dict, file_name: Optional[str]) -> None:
@@ -874,6 +1243,331 @@ async def download_media(
             message_id=message_id,
             file_path=file_path,
             media_id=media_id,
+        )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Start Media Download",
+        openWorldHint=True,
+        destructiveHint=True,
+        idempotentHint=True,
+    )
+)
+@with_account(readonly=False, returns_chat_data=True)
+@validate_id("chat_id")
+async def start_media_download(
+    chat_id: Union[int, str],
+    message_id: int,
+    ctx: Optional[Context] = None,
+    account: Optional[str] = None,
+) -> str:
+    """Persist and start an idempotent background media download.
+
+    The durable job is keyed by account, chat, message and Telegram media
+    revision. Repeating this call reuses an active job or a previously verified
+    final file instead of starting a second transfer.
+    """
+    try:
+        if not isinstance(message_id, int) or message_id < 1:
+            return json.dumps(
+                {"error": "message_id must be a positive integer"}, ensure_ascii=False
+            )
+
+        roots, roots_error = await _ensure_allowed_roots(ctx, "start_media_download")
+        if roots_error:
+            return json.dumps(
+                {"error": "download_root_unavailable", "detail": roots_error}, ensure_ascii=False
+            )
+        roots = [root.resolve(strict=True) for root in roots]
+
+        account = account or _CURRENT_ACCOUNT.get()
+        client = get_client(account)
+        if is_chat_blocked(chat_id):
+            return json.dumps({"error": "chat_access_restricted"}, ensure_ascii=False)
+        entity = await resolve_entity(chat_id, client)
+        if not is_chat_allowed(chat_id, entity) or get_allowed_topics(chat_id, entity):
+            return json.dumps({"error": "chat_access_restricted"}, ensure_ascii=False)
+        if refusal := _media_save_refusal(entity):
+            return json.dumps(
+                {"error": "media_save_restricted", "detail": refusal}, ensure_ascii=False
+            )
+        # Check before looking up an existing job, including a completed download.
+        numeric_chat_id = get_marked_id(entity)
+        if not await _media_job_allowed(client, entity, numeric_chat_id):
+            return json.dumps({"error": "media_save_restricted"}, ensure_ascii=False)
+        message = await client.get_messages(entity, ids=message_id)
+        if refusal := _media_save_refusal(entity, message):
+            return json.dumps(
+                {"error": "media_save_restricted", "detail": refusal}, ensure_ascii=False
+            )
+        if not message or not _is_downloadable_attachment(message):
+            return json.dumps(
+                {
+                    "error": "no_downloadable_attachment",
+                    "chat_id": numeric_chat_id,
+                    "message_id": message_id,
+                },
+                ensure_ascii=False,
+            )
+
+        revision, declared_bytes = _media_revision(message)
+        job_id = _media_job_id(account, numeric_chat_id, message_id, revision)
+        lock = _media_job_locks.setdefault(job_id, asyncio.Lock())
+
+        async def persist_and_schedule() -> dict:
+            async with lock:
+                # Both get_messages and waiting for this lock can outlive the initial grant.
+                if not await _media_job_allowed(client, entity, numeric_chat_id):
+                    return {"error": "media_save_restricted"}
+                existing, existing_root = _find_media_job_by_id(roots, job_id)
+                if existing is not None:
+                    if (
+                        existing.get("account_key")
+                        != canonical_account_label(account or "default")
+                        or existing.get("chat_id") != numeric_chat_id
+                        or existing.get("message_id") != message_id
+                        or existing.get("media_revision") != revision
+                    ):
+                        raise _MediaJobStateError
+                    task = _media_download_tasks.get(job_id)
+                    if existing.get("status") == "downloaded":
+                        if _valid_completed_media_file(existing, existing_root):
+                            return _public_media_job(existing, reused=True)
+                        _blocked_media_job(
+                            existing,
+                            "invalid_final_file",
+                            "The recorded final file is missing, changed, or outside the allowed root.",
+                        )
+                        _save_media_job(existing_root, existing)
+                    elif existing.get("status") in {"queued", "downloading"} and task:
+                        return _public_media_job(existing, reused=True)
+                    elif existing.get("status") in {"queued", "downloading"}:
+                        _blocked_media_job(
+                            existing,
+                            "interrupted_by_restart",
+                            "The previous server process ended before the download completed.",
+                        )
+                        _save_media_job(existing_root, existing)
+
+                    previous_error = existing.get("error")
+                    existing.update(
+                        {
+                            "status": "queued",
+                            "error": None,
+                            "previous_error": previous_error,
+                            "started_at": None,
+                            "completed_at": None,
+                            "updated_at": _utc_now(),
+                            "attempt": int(existing.get("attempt") or 0) + 1,
+                            "declared_bytes": declared_bytes,
+                            "output_stem": (
+                                f"telegram_{numeric_chat_id}_{message_id}_"
+                                f"{int(time.time())}_{job_id}"
+                            ),
+                        }
+                    )
+                    job = existing
+                    root = existing_root
+                else:
+                    root = roots[0]
+                    now = _utc_now()
+                    job = {
+                        "version": MEDIA_JOB_VERSION,
+                        "job_id": job_id,
+                        "account_key": canonical_account_label(account or "default"),
+                        "chat_id": numeric_chat_id,
+                        "message_id": message_id,
+                        "media_revision": revision,
+                        "declared_bytes": declared_bytes,
+                        "status": "queued",
+                        "file_path": None,
+                        "bytes": None,
+                        "error": None,
+                        "created_at": now,
+                        "started_at": None,
+                        "completed_at": None,
+                        "updated_at": now,
+                        "attempt": 1,
+                        "output_stem": (
+                            f"telegram_{numeric_chat_id}_{message_id}_"
+                            f"{int(time.time())}_{job_id}"
+                        ),
+                        "previous_error": None,
+                    }
+
+                limit = MAX_FILE_BYTES["download_media"]
+                if declared_bytes is not None and declared_bytes > limit:
+                    _blocked_media_job(
+                        job,
+                        "media_too_large",
+                        f"Media exceeds the download limit of {limit} bytes.",
+                    )
+                    _save_media_job(root, job)
+                    return _public_media_job(job, reused=False)
+
+                if len(_media_download_tasks) >= 32 or job_id in _media_download_tasks:
+                    return {"error": "download_queue_busy"}
+                _save_media_job(root, job)
+                task = asyncio.create_task(
+                    _run_media_download(job, root, client, entity, message),
+                    name=f"telegram-media-{job_id}",
+                )
+                _track_media_task(job, root, task)
+                return _public_media_job(job, reused=existing is not None)
+
+        # Only the scheduled worker outlives the request. Do not detach a pending check.
+        result = await persist_and_schedule()
+        return json.dumps(result, ensure_ascii=False)
+    except asyncio.CancelledError:
+        raise
+    except _MediaJobStateError:
+        return json.dumps(
+            {
+                "found": None,
+                "status": "lookup_failed",
+                "error": "media_job_state_corrupt",
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        detail = log_and_format_error(
+            "start_media_download", e, chat_id=chat_id, message_id=message_id, account=account
+        )
+        return json.dumps(
+            {"error": "start_media_download_failed", "detail": detail},
+            ensure_ascii=False,
+        )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(title="Get Media Download", openWorldHint=True, readOnlyHint=True)
+)
+@with_account(readonly=True, returns_chat_data=True)
+@validate_id("chat_id")
+async def get_media_download(
+    job_id: Optional[str] = None,
+    chat_id: Optional[Union[int, str]] = None,
+    message_id: Optional[int] = None,
+    ctx: Optional[Context] = None,
+    account: Optional[str] = None,
+) -> str:
+    """Return durable background-download status by job or chat/message IDs."""
+    try:
+        account = account or _CURRENT_ACCOUNT.get()
+        by_job = job_id is not None
+        by_source = chat_id is not None or message_id is not None
+        if by_job == by_source:
+            return json.dumps(
+                {"error": "Provide either job_id or both chat_id and message_id."},
+                ensure_ascii=False,
+            )
+        if by_job and not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
+            return json.dumps({"error": "invalid job_id"}, ensure_ascii=False)
+        if by_source and (
+            not isinstance(chat_id, int) or not isinstance(message_id, int) or message_id < 1
+        ):
+            return json.dumps(
+                {"error": "chat_id must be numeric and message_id must be positive"},
+                ensure_ascii=False,
+            )
+        if account is None and is_multi_mode():
+            return json.dumps(
+                {
+                    "error": "account_required",
+                    "detail": "account is required for download lookup in multi-account mode",
+                },
+                ensure_ascii=False,
+            )
+
+        roots, roots_error = await _ensure_allowed_roots(ctx, "get_media_download")
+        if roots_error:
+            return json.dumps(
+                {"error": "download_root_unavailable", "detail": roots_error}, ensure_ascii=False
+            )
+        roots = [root.resolve(strict=True) for root in roots]
+
+        if by_job:
+            job, root = _find_media_job_by_id(roots, job_id)
+        else:
+            job, root = _find_media_job_by_source(roots, chat_id, message_id, account)
+        if job is None or job.get("account_key") != canonical_account_label(account or "default"):
+            return json.dumps(
+                {
+                    "found": False,
+                    "status": "not_found",
+                    "job_id": job_id if by_job else None,
+                    "chat_id": chat_id if by_source else None,
+                    "message_id": message_id if by_source else None,
+                },
+                ensure_ascii=False,
+            )
+
+        source_id = job["chat_id"]
+        # Positive marked IDs are private users, including jobs saved before restart.
+        returning_private_file = source_id > 0 and job.get("status") == "downloaded"
+        if returning_private_file or is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+            if is_chat_blocked(source_id):
+                return json.dumps({"error": "chat_access_restricted"}, ensure_ascii=False)
+            job_account = job.get("account_key")
+            if job_account == "default" and not is_multi_mode():
+                job_account = None
+            client = get_client(job_account)
+            entity = await resolve_entity(source_id, client)
+            if not is_chat_allowed(source_id, entity) or get_allowed_topics(source_id, entity):
+                return json.dumps({"error": "chat_access_restricted"}, ensure_ascii=False)
+            if source_id > 0 and not await _media_job_allowed(client, entity, source_id):
+                return json.dumps({"error": "media_save_restricted"}, ensure_ascii=False)
+
+            # A retry can replace the file while we await Telegram. Never validate or
+            # write back an old attempt, or disclose a different source under this grant.
+            current, _ = _find_media_job_by_id([root], job["job_id"])
+            identity = ("account_key", "chat_id", "message_id", "media_revision")
+            if current is None or any(current.get(key) != job.get(key) for key in identity):
+                raise _MediaJobStateError
+            job = current
+
+        task = _media_download_tasks.get(job["job_id"])
+        changed = False
+        if job.get("status") in {"queued", "downloading"} and task is None:
+            _blocked_media_job(
+                job,
+                "interrupted_by_restart",
+                "The previous server process ended before the download completed.",
+            )
+            changed = True
+        elif job.get("status") == "downloaded" and not _valid_completed_media_file(job, root):
+            _blocked_media_job(
+                job,
+                "invalid_final_file",
+                "The recorded final file is missing, changed, or outside the allowed root.",
+            )
+            changed = True
+        if changed:
+            _save_media_job(root, job)
+
+        return json.dumps(_public_media_job(job), ensure_ascii=False)
+    except _MediaJobStateError:
+        return json.dumps(
+            {
+                "found": None,
+                "status": "lookup_failed",
+                "error": "media_job_state_corrupt",
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        detail = log_and_format_error(
+            "get_media_download",
+            e,
+            job_id=job_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            account=account,
+        )
+        return json.dumps(
+            {"error": "get_media_download_failed", "detail": detail},
+            ensure_ascii=False,
         )
 
 
