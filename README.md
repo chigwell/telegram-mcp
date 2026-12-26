@@ -105,6 +105,19 @@ Set these options in `.env` or the server process environment. The [example envi
 
 The [MCP tool reference](https://docs.telegram-mcp.com/reference/) lists every registered tool with its parameters and input schema.
 
+### Stable history windows
+
+Call `get_dialogs_snapshot` once, then pass its `snapshot_id` with the same
+account and page size for later pages. The server keeps up to eight snapshots
+in memory for 15 minutes. Restart collection if the snapshot expires or access
+changes. A snapshot freezes dialog order, not the contents of each chat.
+
+For newest-first history, call `get_messages(after_id=0, page_size=50, ...)`.
+Keep the returned `top_message_id` and pass `next_before_id` as `before_id`
+until `exhausted` is true. Both before and after bounds are exclusive. Topic
+filtering can leave an empty page with a continuation. For oldest-first
+incremental reads, use `get_messages_after`.
+
 ## Development
 
 Install the Git hooks once with `uv run --locked pre-commit install`. Commits check staged Python files with the locked versions of Black and Flake8. Dockerfile and Compose edits run their own checks. To check the whole tree, run `uv run --locked pre-commit run --all-files`.
