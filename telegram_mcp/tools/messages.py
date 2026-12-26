@@ -2732,7 +2732,25 @@ async def forward_message(
                     " instead of scheduling them."
                 )
         else:
-            await cl.forward_messages(to_entity, ids_to_forward, from_entity)
+            forwarded = await cl.forward_messages(to_entity, ids_to_forward, from_entity)
+            # Telethon returns None in place of each message Telegram did not forward.
+            requested, results = (
+                (ids_to_forward, forwarded)
+                if isinstance(ids_to_forward, list)
+                else ([ids_to_forward], [forwarded])
+            )
+            unavailable = [
+                source_id for source_id, result in zip(requested, results) if result is None
+            ]
+            if unavailable:
+                album_note = (
+                    f" (auto-expanded from message {message_id})" if expanded_from_album else ""
+                )
+                return (
+                    f"{len(requested) - len(unavailable)} messages forwarded from {from_chat_id} "
+                    f"to {to_chat_id}{album_note}. "
+                    f"Source message IDs not forwarded: {unavailable}."
+                )
         count = len(ids_to_forward) if isinstance(ids_to_forward, list) else 1
         # Telegram decides: what it sent at once is not reported as scheduled.
         split = (
