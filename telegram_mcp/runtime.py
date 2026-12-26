@@ -117,6 +117,43 @@ class ValidationError(Exception):
     pass
 
 
+class PeerUnresolvedError(ValueError):
+    """Exact peer lookup exhausted its normal cache recovery."""
+
+
+def source_error_reason(error: Exception) -> Optional[str]:
+    """Return only fixed categories; never serialize provider exception text."""
+    if isinstance(error, PeerUnresolvedError):
+        return "peer_unresolved"
+    categories = (
+        (
+            "authentication_required",
+            (
+                "AuthKeyUnregisteredError",
+                "SessionRevokedError",
+                "SessionExpiredError",
+                "AuthKeyDuplicatedError",
+            ),
+        ),
+        (
+            "source_access_denied",
+            ("ChannelPrivateError", "ChatForbiddenError", "UserBannedInChannelError"),
+        ),
+        ("invalid_peer", ("ChannelInvalidError", "ChatIdInvalidError", "PeerIdInvalidError")),
+    )
+    for reason, names in categories:
+        classes = tuple(
+            cls for name in names if isinstance(cls := getattr(telethon.errors, name, None), type)
+        )
+        if isinstance(error, classes):
+            return reason
+    if isinstance(error, TimeoutError):
+        return "transport_timeout"
+    if isinstance(error, ConnectionError):
+        return "transport_unavailable"
+    return None
+
+
 def json_serializer(obj):
     """Helper function to convert non-serializable objects for JSON serialization."""
     if isinstance(obj, datetime):
@@ -2179,6 +2216,10 @@ def log_and_format_error(
             f"schema is behind the current layer (code: {error_code})."
         )
 
+    reason = source_error_reason(error)
+    suffix = (
+        f" Source check reason: {reason}." if reason and function_name.startswith("get_") else ""
+    )
     # A Telegram-side refusal is something the caller must act on, not a bug to retry. Only
     # the constant error name and the class name are returned: str(error) embeds the request.
     if isinstance(error, RPCError):
@@ -2186,9 +2227,9 @@ def log_and_format_error(
         reported = (
             f"{telegram_name} ({type(error).__name__})" if telegram_name else type(error).__name__
         )
-        return f"An error occurred (code: {error_code}): Telegram returned {reported}."
+        return f"An error occurred (code: {error_code}): Telegram returned {reported}.{suffix}"
 
-    return f"An error occurred (code: {error_code})."
+    return f"An error occurred (code: {error_code}).{suffix}"
 
 
 def privacy_refusal(tool_name: str, chat_id, reason: Optional[str]) -> str:
@@ -3232,7 +3273,7 @@ async def _resolve_with_retries(
             except ValueError as error:
                 last_error = error
 
-    raise ValueError(
+    raise PeerUnresolvedError(
         f"Could not resolve {label} for {identifier!r}, "
         f"including marked variants {_marked_id_candidates(identifier)}"
     ) from last_error
