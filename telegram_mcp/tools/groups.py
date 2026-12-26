@@ -1763,6 +1763,14 @@ async def _check_chat_invite(cl, invite_hash, *, raise_on_flood_wait: bool):
         return None
 
 
+def _already_joined_chat(invite):
+    """The chat of a checked invite, None if the account has yet to join it."""
+    # A peek invite carries its chat too, but only lets nonmembers read it for a while.
+    if isinstance(invite, types.ChatInvitePeek):
+        return None
+    return getattr(invite, "chat", None)
+
+
 async def _join_invited_chat(cl, invite_hash) -> str:
     """Import the invite and report the joined chat when Telegram returns it."""
     try:
@@ -1829,8 +1837,9 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
             return _NOT_AN_INVITE_LINK
 
         invite_info = await _check_chat_invite(cl, hash_part, raise_on_flood_wait=True)
-        if getattr(invite_info, "chat", None):
-            return _invite_chat_result(invite_info.chat, already_member=True)
+        joined_chat = _already_joined_chat(invite_info)
+        if joined_chat:
+            return _invite_chat_result(joined_chat, already_member=True)
 
         return await _join_invited_chat(cl, hash_part)
     except Exception as e:
@@ -1879,8 +1888,9 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
             return _NOT_AN_INVITE_LINK
 
         invite_info = await _check_chat_invite(cl, hash, raise_on_flood_wait=False)
-        if getattr(invite_info, "chat", None):
-            return _invite_chat_result(invite_info.chat, already_member=True)
+        joined_chat = _already_joined_chat(invite_info)
+        if joined_chat:
+            return _invite_chat_result(joined_chat, already_member=True)
 
         try:
             return await _join_invited_chat(cl, hash)

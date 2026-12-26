@@ -81,6 +81,35 @@ async def test_invite_chat_results_and_request_order(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["join_chat_by_link", "import_chat_invite"])
+async def test_invite_that_allows_peeking_is_joined(invite_call, tool_name):
+    chat = types.Channel(id=42, title="Book Club", photo=None, date=None)
+    client = InviteClient(
+        types.ChatInvitePeek(chat=chat, expires=None), SimpleNamespace(chats=[chat])
+    )
+
+    assert await invite_call(tool_name, client) == "Successfully joined chat: Book Club"
+    assert [type(request) for request in client.requests] == [
+        functions.messages.CheckChatInviteRequest,
+        functions.messages.ImportChatInviteRequest,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["join_chat_by_link", "import_chat_invite"])
+async def test_invite_of_a_joined_chat_is_not_imported_again(invite_call, tool_name):
+    chat = types.Channel(id=42, title="Book Club", photo=None, date=None)
+    client = InviteClient(types.ChatInviteAlready(chat=chat))
+
+    assert await invite_call(tool_name, client) == (
+        "You are already a member of this chat: Book Club"
+    )
+    assert [type(request) for request in client.requests] == [
+        functions.messages.CheckChatInviteRequest
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["join_chat_by_link", "import_chat_invite"])
 @pytest.mark.parametrize("already", [True, False], ids=["already-member", "joined"])
 async def test_invite_chat_without_title_uses_default(invite_call, tool_name, already):
     chat = SimpleNamespace(id=42)
