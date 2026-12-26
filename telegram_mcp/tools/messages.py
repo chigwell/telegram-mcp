@@ -5611,15 +5611,20 @@ async def export_unread_messages(
         async for entity, numeric_id in _iter_export_chats(
             cl, chat_ids, result["chats"], stats, resume=resume, tool_name="export_unread_messages"
         ):
-            # Fetch dialog state to get unread_count for this chat
-            try:
-                unread_count = 0
-                for dlg in await cl.get_dialogs(limit=500):
-                    if get_marked_id(dlg.entity) == int(numeric_id):
-                        unread_count = getattr(dlg, "unread_count", 0) or 0
-                        break
-            except Exception:
-                unread_count = 0
+            # Fetch dialog state to get unread_count for this chat. An unknown count is
+            # an error: recording 0 would make resume skip the chat from then on.
+            dialogs = await cl.get_dialogs(limit=500)
+            unread_count = 0
+            for dlg in dialogs:
+                if get_marked_id(dlg.entity) == int(numeric_id):
+                    unread_count = getattr(dlg, "unread_count", 0) or 0
+                    break
+            else:
+                if len(dialogs) >= 500:
+                    return (
+                        f"Error: could not get the unread count of chat {numeric_id}: it is not "
+                        "among the 500 most recent chats. Nothing was written."
+                    )
 
             # Retrieve all unread messages in pages of 100. With unread_count == 0
             # nothing is unread: skip the loop instead of walking the whole history.
