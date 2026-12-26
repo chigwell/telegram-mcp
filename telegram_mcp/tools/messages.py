@@ -5494,6 +5494,11 @@ async def _iter_export_chats(cl, chat_ids, chats, stats, *, resume, tool_name):
             continue
 
         numeric_id = str(get_marked_id(entity))
+        # An earlier run may have recorded a refusal, which is not an export to resume from.
+        for key in {str(chat_id), numeric_id}:
+            entry = chats.get(key)
+            if isinstance(entry, dict) and "error" in entry:
+                del chats[key]
         if resume and numeric_id in chats:
             stats["chats_skipped"] += 1
             continue
