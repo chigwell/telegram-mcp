@@ -40,6 +40,9 @@ class FakeParticipants:
 
         return participants()
 
+    async def get_entity(self, identifier):
+        return identifier
+
     async def get_dialogs(self):
         return []
 
@@ -54,8 +57,12 @@ def client(monkeypatch, tmp_path):
     async def connected(selected):
         selected.connections += 1
 
+    async def already_connected(selected):
+        pass
+
     monkeypatch.setattr(groups, "ensure_connected", connected)
-    monkeypatch.setattr(runtime, "ensure_connected", connected)
+    # The resolver checks the connection again; count only the tool's own check.
+    monkeypatch.setattr(runtime, "ensure_connected", already_connected)
     return client
 
 
