@@ -105,6 +105,34 @@ async def test_a_pinned_file_without_a_caption_is_not_an_empty_message(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True])
+async def test_pinned_document_keeps_media_and_opt_in_caption_formatting(monkeypatch, structured):
+    client = PinnedServer()
+    client.pinned[0].message = "a\u200bb"
+    client.pinned[0].entities = [types.MessageEntityItalic(0, 3)]
+    client.pinned[0].media = _document("plan.pdf")
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    if structured:
+        monkeypatch.setenv("TELEGRAM_STRUCTURED_FORMATTING", "1")
+    else:
+        monkeypatch.delenv("TELEGRAM_STRUCTURED_FORMATTING", raising=False)
+    monkeypatch.setattr(messages, "get_client", lambda account=None: client)
+    monkeypatch.setattr(messages, "resolve_entity", AsyncMock(return_value=CHANNEL))
+
+    result = json.loads(await messages.get_pinned_messages(chat_id=-1001777000000))
+    record = result["results"][0]
+    assert record["media"] == "document: plan.pdf"
+    assert record["text"] == "ab"
+    if structured:
+        assert record["caption_entities"] == [{"type": "italic", "offset": 0, "length": 2}]
+        assert record["formatting_incomplete"] is True
+        assert "entity_partially_sanitized" in record["formatting_incomplete_reasons"]
+    else:
+        assert "caption_entities" not in record
+        assert "formatting_incomplete" not in record
+
+
+@pytest.mark.asyncio
 async def test_last_interaction_names_the_media(monkeypatch):
     user = types.PeerUser(ALICE.id)
     client = AsyncMock()

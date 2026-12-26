@@ -86,6 +86,94 @@ def _joiner_glues_text(text: str, index: int) -> bool:
     )
 
 
+def _keep_character(text: str, index: int, ch: str, preserve_emoji: bool) -> bool:
+    if ch in ("\u200c", "\u200d") and _joiner_glues_text(text, index):
+        return True
+    if unicodedata.category(ch) not in ("Cc", "Cf"):
+        return not _INVISIBLE_CHARS.match(ch)
+    return ch in ("\n", "\t") or (
+        preserve_emoji and (ch == "\u200d" or "\U000e0020" <= ch <= "\U000e007f")
+    )
+
+
+def _visible_characters(text: str, preserve_emoji: bool) -> list[tuple[int, str]]:
+    # Collapse excessive newlines exactly as _EXCESSIVE_NEWLINES would, but keep
+    # each surviving newline paired with its raw index.
+    collapsed = []
+    run = 0
+    for i, ch in enumerate(text):
+        if not _keep_character(text, i, ch, preserve_emoji):
+            continue
+        if ch == "\n":
+            run += 1
+            if run > 2:
+                continue
+        else:
+            run = 0
+        collapsed.append((i, ch))
+
+    # Strip leading/trailing whitespace exactly as str.strip() would.
+    low, high = 0, len(collapsed)
+    while low < high and collapsed[low][1].isspace():
+        low += 1
+    while high > low and collapsed[high - 1][1].isspace():
+        high -= 1
+    return collapsed[low:high]
+
+
+def _utf16_offsets(length: int, visible: list[tuple[int, str]]) -> list[int]:
+    offsets = [0] * (length + 1)
+    seen = 0
+    units = 0
+    for boundary in range(length + 1):
+        offsets[boundary] = units
+        if seen < len(visible) and visible[seen][0] == boundary:
+            ch = visible[seen][1]
+            units += 2 if ord(ch) > 0xFFFF else 1
+            seen += 1
+
+    return offsets
+
+
+def sanitize_user_content_with_offsets(
+    text: Optional[str], max_length: int = 4096, *, preserve_emoji: bool = False
+) -> tuple[str, List[int], int, bool]:
+    """Sanitize text and map raw character boundaries onto the result.
+
+    Returns ``(result, offsets, covered, truncated)``:
+
+    - ``result`` is exactly what :func:`sanitize_user_content` returns.
+    - ``offsets`` has ``len(text) + 1`` entries; ``offsets[i]`` is the boundary
+      before raw character ``i`` measured in UTF-16 code units of ``result``
+      (the unit Telegram entities count in). Boundaries whose character was
+      dropped map to the next surviving boundary.
+    - ``covered`` is the raw index one past the last character that survived
+      sanitization, stripping and truncation. An entity ending beyond it lost
+      part of its range to the sanitizer.
+    - ``truncated`` says whether the length limit was hit and the marker added.
+
+    Used to project Telegram entity ranges without shifting them: the raw text
+    keeps its offsets, the emitted text may have fewer characters. The
+    truncation marker itself is not addressable and is excluded from the map.
+    """
+    if not text:
+        return "[empty]", [0], 0, False
+
+    visible = _visible_characters(text, preserve_emoji)
+
+    if not visible:
+        return "[empty]", [0] * (len(text) + 1), 0, False
+
+    truncated = len(visible) > max_length
+    visible = visible[:max_length]
+    covered = visible[-1][0] + 1 if visible else 0
+    result = "".join(ch for _, ch in visible)
+    if truncated:
+        result += "... [truncated]"
+
+    return result, _utf16_offsets(len(text), visible), covered, truncated
+
+
 def sanitize_user_content(
     text: Optional[str], max_length: int = 4096, *, preserve_emoji: bool = False
 ) -> str:
@@ -102,38 +190,9 @@ def sanitize_user_content(
     This does NOT attempt keyword-based injection detection (too brittle).
     The real defence is the structural JSON boundary in tool results.
     """
-    if not text:
-        return "[empty]"
-
-    cleaned = []
-    for i, ch in enumerate(text):
-        if ch in ("\u200c", "\u200d") and _joiner_glues_text(text, i):
-            cleaned.append(ch)
-        elif unicodedata.category(ch) in ("Cc", "Cf"):
-            # Strip control characters except \n (0x0a) and \t (0x09)
-            if ch in ("\n", "\t"):
-                cleaned.append(ch)
-            elif preserve_emoji and (ch == "\u200d" or "\U000e0020" <= ch <= "\U000e007f"):
-                cleaned.append(ch)
-            # else: drop the character
-        elif not _INVISIBLE_CHARS.match(ch):
-            # Zero-width / invisible characters outside Cc/Cf (line/paragraph separators)
-            cleaned.append(ch)
-    result = "".join(cleaned)
-
-    # Collapse excessive newlines
-    result = _EXCESSIVE_NEWLINES.sub("\n\n", result)
-
-    # Strip leading/trailing whitespace
-    result = result.strip()
-
-    if not result:
-        return "[empty]"
-
-    # Truncate
-    if len(result) > max_length:
-        result = result[:max_length] + "... [truncated]"
-
+    result, _offsets, _covered, _truncated = sanitize_user_content_with_offsets(
+        text, max_length=max_length, preserve_emoji=preserve_emoji
+    )
     return result
 
 
