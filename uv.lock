@@ -2123,7 +2123,7 @@ wheels = [
 
 [[package]]
 name = "telegram-mcp"
-version = "3.5.63"
+version = "3.5.64"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
