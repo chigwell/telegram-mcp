@@ -3105,17 +3105,58 @@ async def _get_cached_input_peer(client: Any, identifier: Union[int, str]) -> An
         return None
 
 
-def _check_resolve_floodgate() -> None:
+def _check_resolve_floodgate() -> Optional[str]:
+    """Take a resolve_guard slot for an uncached username lookup.
+
+    Returns the account label when this call was granted the half-open trial
+    of the ``resolve_username`` breaker, else None. _floodgate_settle settles
+    under the outer tool's name (get_chat, get_history, ...), never under
+    ``resolve_username``, so the caller must resolve that trial itself
+    (_settle_resolve_trial); otherwise it stays in flight and every later
+    uncached lookup is refused until restart.
+    """
     if not _get_floodgate_enabled():
-        return
+        return None
     label = _CURRENT_ACCOUNT.get()
     if not label:
-        return
+        return None
     gate, breaker = _floodgate()
-    breaker.check("resolve_username", label)
+    trial = breaker.check("resolve_username", label)
     wait = gate.try_acquire(label, "resolve_guard")
     if wait:
+        if trial:
+            breaker.release_trial("resolve_username", label)
         raise TelegramRateLimitedError(label, "resolve_guard", wait)
+    return label if trial else None
+
+
+def _settle_resolve_trial(label: Optional[str], error: Optional[BaseException]) -> None:
+    """Resolve a ``resolve_username`` trial granted by _check_resolve_floodgate.
+
+    A lookup that went through closes the breaker, unless another call recorded
+    a FloodWait while the trial was in flight: that wait is newer than the
+    trial's grant and stays in force. A FloodWait from any request of the lookup
+    (the follow-up entity fetch included) reopens the breaker here, because
+    log_and_format_error records only ResolveUsernameRequest waits under
+    ``resolve_username``. Any other ending (a missing username, a dropped
+    connection, a cancellation) gives the trial back without closing the
+    breaker, so the next lookup becomes the trial. Never raises.
+    """
+    if not label:
+        return
+    try:
+        _, breaker = _floodgate()
+        if isinstance(error, Exception) and _is_flood_wait(error):
+            seconds = getattr(error, "seconds", None) or 0
+            _record_breaker_flood(breaker, "resolve_username", label, seconds)
+        # The trial was granted after the cooldown had elapsed, so a running one
+        # means a newer FloodWait: release_trial keeps it, record_success would not.
+        elif error is None and breaker.cooldown_remaining("resolve_username", label) is None:
+            breaker.record_success("resolve_username", label)
+        else:
+            breaker.release_trial("resolve_username", label)
+    except Exception:
+        pass
 
 
 async def _call_resolver_for_identifier(
@@ -3133,7 +3174,14 @@ async def _call_resolver_for_identifier(
     if is_username:
         has_cached = await _get_cached_input_peer(client, identifier) is not None
         if not has_cached:
-            _check_resolve_floodgate()
+            trial_label = _check_resolve_floodgate()
+            try:
+                result = await get(identifier)
+            except BaseException as error:
+                _settle_resolve_trial(trial_label, error)
+                raise
+            _settle_resolve_trial(trial_label, None)
+            return result
     return await get(identifier)
 
 
