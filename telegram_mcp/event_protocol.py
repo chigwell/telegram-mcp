@@ -32,6 +32,7 @@ from telegram_mcp.event_source import (
 HEARTBEAT_SECONDS = 30.0
 EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENT_TRANSPORT = ContextVar("telegram_mcp_event_transport", default="stdio")
+CHATGPT_EVENTS = ContextVar("telegram_mcp_chatgpt_events", default=False)
 CORRELATION_KEY = "io.modelcontextprotocol/subscriptionId"
 
 
@@ -161,7 +162,7 @@ class EventProtocol:
             return {"events": []}
         delivery = ["poll", "push"]
         if self.webhooks is not None and self.owner is not None:
-            delivery.append("webhook")
+            delivery = ["webhook"] if CHATGPT_EVENTS.get() else [*delivery, "webhook"]
         definitions = event_definitions(delivery)
         if "webhook" not in delivery:
             for definition in definitions:
@@ -323,7 +324,10 @@ def install_events(server):
         if EVENT_TRANSPORT.get() == "sse":
             return result
         extensions = {**(getattr(result, "extensions", None) or {}), EVENTS_EXTENSION: {}}
-        return result.model_copy(update={"extensions": extensions})
+        update = {"extensions": extensions}
+        if CHATGPT_EVENTS.get():
+            update["events"] = {}
+        return result.model_copy(update=update)
 
     low.get_capabilities = capabilities
     low.request_handlers[EventRequest] = protocol.handle

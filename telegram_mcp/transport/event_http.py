@@ -131,7 +131,8 @@ def with_events(app, server):
         return app
     state = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     path = state / "telegram-mcp" / "subscriptions.json"
-    subscriptions = MessageSubscriptions(path, {owner})
+    chatgpt_compat = os.getenv("TELEGRAM_MCP_CHATGPT_EVENTS", "").strip() == "1"
+    subscriptions = MessageSubscriptions(path, {owner}, chatgpt_compat=chatgpt_compat)
     app.state.telegram_webhooks = subscriptions
     original_lifespan = app.router.lifespan_context
 

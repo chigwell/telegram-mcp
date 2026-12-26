@@ -1091,6 +1091,110 @@ async def test_terminal_registration_rebinds_alias_as_fresh_subscribe(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("modern", [False, True])
+async def test_chatgpt_events_webhook_lifecycle(monkeypatch, tmp_path, modern):
+    monkeypatch.setenv("TELEGRAM_MCP_CHATGPT_EVENTS", "1")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    app = enabled_app(monkeypatch)
+    deliveries = []
+
+    async def callback(url, sub_id, delivery_id, body, secrets):
+        event = json.loads(body)
+        if event.get("type") == "verification":
+            return 200, json.dumps({"challenge": event["challenge"]}).encode()
+        deliveries.append((sub_id, delivery_id, event))
+        return 204, b""
+
+    monkeypatch.setattr(hooks, "post_webhook", callback)
+    async with (
+        app.app.router.lifespan_context(app.app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost:8765"
+        ) as client,
+    ):
+
+        async def call(method, arguments=None):
+            headers = http_headers()
+            if modern:
+                headers["MCP-Protocol-Version"] = "2026-07-28"
+                headers["Mcp-Method"] = method
+                if arguments and "name" in arguments:
+                    headers["Mcp-Name"] = arguments["name"]
+            return response_json(
+                await client.post(
+                    "/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": method,
+                        "params": arguments or {},
+                    },
+                )
+            )["result"]
+
+        initialization = (
+            await call("server/discover")
+            if modern
+            else await call(
+                "initialize",
+                {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            )
+        )
+        assert initialization["capabilities"]["events"] == {}
+        assert (await call("events/list"))["events"][0]["delivery"] == ["webhook"]
+
+        arguments = params()
+        sub_id = (await call("events/subscribe", arguments))["id"]
+        service = app.app.state.telegram_webhooks
+        await service._control(sub_id, {"type": "gap", "cursor": None})
+        await service._control(sub_id, {"type": "terminated", "error": {"code": -32024}})
+        events._append_event(record(1, out=True))
+        events._append_event(record(2, chat_id=456))
+        events._append_event(record(3))
+        await eventually(lambda: len(deliveries) == 1)
+        received_sub, header_id, event = deliveries[0]
+        assert received_sub == sub_id
+        assert header_id == event["eventId"]
+        assert event["data"]["message_id"] == 3
+        assert set(event["data"]) == {"account", "chat_id", "message_id", "timestamp"}
+        assert not event.get("type")
+
+        arguments["delivery"].pop("secret")
+        for _ in range(2):
+            result = await call("events/unsubscribe", arguments)
+            assert not (set(result) - {"resultType"})
+        assert sub_id not in service.store.rows
+
+
+def test_chatgpt_events_not_advertised_without_http_auth(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_MCP_CHATGPT_EVENTS", "1")
+    monkeypatch.delenv("TELEGRAM_MCP_HTTP_TOKEN", raising=False)
+    with TestClient(
+        enabled_app(monkeypatch, authenticated=False), base_url="http://localhost:8765"
+    ) as client:
+        response = client.post(
+            "/mcp",
+            headers=http_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            },
+        )
+        assert "events" not in response_json(response)["result"]["capabilities"]
+
+
+@pytest.mark.asyncio
 async def test_every_delivery_outcome_is_logged(manager, receiver, monkeypatch, caplog):
     sub = await manager.subscribe(params(), "owner")
     statuses = iter([429, 202])
@@ -1113,3 +1217,162 @@ async def test_every_delivery_outcome_is_logged(manager, receiver, monkeypatch, 
     caplog.clear()
     await manager._send_delivery(sub["id"], "evt_2", b"{}", record(2, chat_id=999))
     assert any("evt_2" in r.getMessage() and "skipped" in r.getMessage() for r in caplog.records)
+
+
+@pytest.fixture
+def chatgpt_manager(tmp_path):
+    return hooks.MessageSubscriptions(
+        tmp_path / "private" / "subscriptions.json", chatgpt_compat=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_refresh_reports_restart_gap(chatgpt_manager, receiver):
+    first = await chatgpt_manager.subscribe(params(), "owner")
+    assert not first["truncated"]
+    restored = hooks.MessageSubscriptions(chatgpt_manager.store.path, chatgpt_compat=True)
+    await restored.start()
+    try:
+        # An event sent after the restart gives the client a current cursor,
+        # so the cursor alone no longer reveals the gap.
+        events._append_event(record())
+        await eventually(lambda: len(receiver) == 1)
+        refresh = {**params(), "cursor": receiver[0][1]["cursor"]}
+        result = await restored.subscribe(refresh, "owner")
+        assert result["id"] == first["id"]
+        assert result["truncated"]
+        # The report must not rewind the live worker or repeat its deliveries.
+        events._append_event(record(2))
+        await eventually(lambda: len(receiver) == 2)
+        assert [data["data"]["message_id"] for _, data, _ in receiver] == [1, 2]
+    finally:
+        await restored.close()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_refresh_reports_overflow_during_slow_delivery(chatgpt_manager, monkeypatch):
+    monkeypatch.setattr(events, "_event_log", deque(maxlen=2))
+    release = asyncio.Event()
+    started = asyncio.Event()
+    delivered = []
+    controls = []
+
+    async def post(url, sub_id, delivery_id, body, secrets):
+        data = json.loads(body)
+        if data.get("type") == "verification":
+            return 200, json.dumps({"challenge": data["challenge"]}).encode()
+        if "type" in data:
+            controls.append(data)
+            return 200, b""
+        started.set()
+        await release.wait()
+        delivered.append(data)
+        return 200, b""
+
+    monkeypatch.setattr(hooks, "post_webhook", post)
+    await chatgpt_manager.start()
+    try:
+        await chatgpt_manager.subscribe(params(), "owner")
+        events._append_event(record(1))
+        await asyncio.wait_for(started.wait(), 2)
+        for message_id in (2, 3, 4):
+            events._append_event(record(message_id))
+        release.set()
+        await eventually(lambda: len(delivered) == 3)
+        assert sorted(event["data"]["message_id"] for event in delivered) == [1, 3, 4]
+        refresh = {**params(), "cursor": hooks.cursor(events._event_seq)}
+        assert (await chatgpt_manager.subscribe(refresh, "owner"))["truncated"]
+        assert controls == []
+    finally:
+        release.set()
+        await chatgpt_manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_cursor", [False, True])
+async def test_chatgpt_resubscribe_reports_termination(
+    chatgpt_manager, receiver, monkeypatch, with_cursor
+):
+    await chatgpt_manager.start()
+    try:
+        first = await chatgpt_manager.subscribe(params(), "owner")
+        monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "123")
+        events._append_event(record(1))
+        await eventually(lambda: first["id"] not in chatgpt_manager.store.rows)
+        refresh = {**params(), **({"cursor": first["cursor"]} if with_cursor else {})}
+        with pytest.raises(hooks.EventError) as denied:
+            await chatgpt_manager.subscribe(refresh, "owner")
+        assert denied.value.code == -32024
+
+        monkeypatch.delenv("TELEGRAM_BLOCKED_CHAT_IDS")
+        result = await chatgpt_manager.subscribe(refresh, "owner")
+        assert result["id"] == first["id"]
+        assert result["truncated"]
+        events._append_event(record(2))
+        expected = [1, 2] if with_cursor else [2]
+        await eventually(lambda: len(receiver) == len(expected))
+        assert sorted(data["data"]["message_id"] for _, data, _ in receiver) == expected
+    finally:
+        await chatgpt_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_gap_report_survives_a_lost_response_then_clears(
+    chatgpt_manager, receiver, monkeypatch
+):
+    await chatgpt_manager.subscribe(params(), "owner")
+    restored = hooks.MessageSubscriptions(chatgpt_manager.store.path, chatgpt_compat=True)
+    await restored.start()
+    try:
+        assert (await restored.subscribe(params(), "owner"))["truncated"]
+        # The client may never have received that response and retries.
+        assert (await restored.subscribe(params(), "owner"))["truncated"]
+        now = time.time()
+        monkeypatch.setattr(hooks.time, "time", lambda: now + 300)
+        assert not (await restored.subscribe(params(), "owner"))["truncated"]
+    finally:
+        await restored.close()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_failed_refresh_keeps_the_gap_report(chatgpt_manager, receiver, monkeypatch):
+    await chatgpt_manager.subscribe(params(), "owner")
+    restored = hooks.MessageSubscriptions(chatgpt_manager.store.path, chatgpt_compat=True)
+    await restored.start()
+    try:
+        save = restored.store.save
+
+        def fail_save():
+            raise OSError("write failed")
+
+        monkeypatch.setattr(restored.store, "save", fail_save)
+        with pytest.raises(OSError, match="write failed"):
+            await restored.subscribe(params(), "owner")
+        now = time.time()
+        monkeypatch.setattr(hooks.time, "time", lambda: now + 300)
+        monkeypatch.setattr(restored.store, "save", save)
+        assert (await restored.subscribe(params(), "owner"))["truncated"]
+    finally:
+        await restored.close()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_unsubscribe_discards_the_gap_report(chatgpt_manager, receiver):
+    await chatgpt_manager.subscribe(params(), "owner")
+    restored = hooks.MessageSubscriptions(chatgpt_manager.store.path, chatgpt_compat=True)
+    await restored.start()
+    try:
+        p = params()
+        p["delivery"].pop("secret")
+        await restored.unsubscribe(p, "owner")
+        assert not (await restored.subscribe(params(), "owner"))["truncated"]
+    finally:
+        await restored.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [None, 86_400_000])
+async def test_chatgpt_lifetime_bounds_time_to_detect_a_gap(chatgpt_manager, receiver, ttl):
+    result = await chatgpt_manager.subscribe({**params(), "ttlMs": ttl}, "owner")
+    remaining = chatgpt_manager.store.rows[result["id"]]["expires"] - time.time()
+    assert 0 < remaining <= 900
