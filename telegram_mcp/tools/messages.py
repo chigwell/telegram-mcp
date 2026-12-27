@@ -5630,12 +5630,13 @@ async def export_unread_messages(
             # nothing is unread: skip the loop instead of walking the whole history.
             exported_msgs: list = []
             collected = 0
+            offset_id = 0
 
             while unread_count:
                 batch = await cl.get_messages(
                     entity,
                     limit=min(100, max(unread_count - collected, 1)),
-                    add_offset=collected,
+                    offset_id=offset_id,
                 )
                 if not batch:
                     break
@@ -5647,6 +5648,8 @@ async def export_unread_messages(
                 # Stop when we've covered the unread range (or hit the end)
                 if len(batch) < 100 or collected >= unread_count:
                     break
+                # New arrivals shift positional offsets. Continue before the oldest ID.
+                offset_id = batch[-1].id
 
             _record_export_chat(
                 result["chats"],
