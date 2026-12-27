@@ -1502,6 +1502,17 @@ async def get_full_chat(chat_id: Union[int, str], account: Optional[str] = None)
             if members is not None:
                 participants_count = len(members)
 
+        raw_linked_chat_id = getattr(full_chat, "linked_chat_id", None)
+        # ChannelFull.linked_chat_id is a bare channel/supergroup ID; mark it to match
+        # the -100... chat IDs returned and accepted by the rest of the tools.
+        linked_chat_id = (
+            utils.get_peer_id(types.PeerChannel(raw_linked_chat_id))
+            if isinstance(raw_linked_chat_id, int)
+            and not isinstance(raw_linked_chat_id, bool)
+            and raw_linked_chat_id > 0
+            else raw_linked_chat_id
+        )
+
         result = {
             "id": get_marked_id(chat) if chat else None,
             "title": sanitize_name(getattr(chat, "title", None)) if chat else None,
@@ -1510,7 +1521,7 @@ async def get_full_chat(chat_id: Union[int, str], account: Optional[str] = None)
                 getattr(full_chat, "about", None) or "", max_length=1024
             ),
             "participants_count": participants_count,
-            "linked_chat_id": getattr(full_chat, "linked_chat_id", None),
+            "linked_chat_id": linked_chat_id,
         }
 
         return json.dumps(result, ensure_ascii=False)
