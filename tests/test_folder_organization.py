@@ -7,9 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from telethon import functions, types
+from telethon import TelegramClient, functions, types
+from telethon._updates import EntityCache
 from telethon.errors import BadRequestError
 
+from telegram_mcp import runtime
+from telegram_mcp.floodgate import RateLimitSpec, TelegramRateLimitGate
 from telegram_mcp.tools import folders
 
 
@@ -56,6 +59,8 @@ def config(chats=3, pinned=2):
 
 
 class Client:
+    _self_id = None
+
     def __init__(self, definition=None, premium=False, app_config=None):
         self.filters = [types.DialogFilterDefault(), definition or private_folder()]
         self.premium = premium
@@ -64,9 +69,11 @@ class Client:
         self.reject = False
         self.on_resolve = None
 
-    async def get_me(self):
+    async def get_me(self, input_peer=False):
         if isinstance(self.premium, BaseException):
             raise self.premium
+        if input_peer:
+            return types.InputPeerUser(99, 999)
         return SimpleNamespace(id=99, premium=self.premium)
 
     async def get_input_entity(self, identifier):
@@ -95,6 +102,42 @@ class Client:
         return [
             r for r in self.requests if isinstance(r, functions.messages.UpdateDialogFilterRequest)
         ]
+
+
+class IdentityClient(Client):
+    """Looks up the account the way Telethon does: a request until the ID is known."""
+
+    get_me = TelegramClient.get_me
+    _self_id = TelegramClient._self_id
+
+    def __init__(self, definition):
+        super().__init__(definition)
+        self._mb_entity_cache = EntityCache()
+
+    async def __call__(self, request):
+        if isinstance(request, functions.users.GetUsersRequest):
+            self.requests.append(request)
+            return [types.User(id=99, is_self=True, access_hash=999)]
+        return await super().__call__(request)
+
+    @property
+    def identity_lookups(self):
+        return [r for r in self.requests if isinstance(r, functions.users.GetUsersRequest)]
+
+
+@pytest.fixture
+def request_budget(monkeypatch):
+    """Give the floodgate a default budget of the given number of requests."""
+    monkeypatch.delenv("TELEGRAM_FLOODGATE", raising=False)
+
+    def install(max_calls):
+        gate = TelegramRateLimitGate(
+            category_limits={"default": RateLimitSpec(max_calls, 60.0, jitter_sec=0.0)}
+        )
+        monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+        monkeypatch.setattr(runtime, "_floodgate_breaker", runtime.FloodCircuitBreaker())
+
+    return install
 
 
 @pytest.fixture
@@ -959,6 +1002,56 @@ async def test_saved_messages_can_be_added_and_removed_once(client, monkeypatch,
     assert client.filters[1].include_peers == [types.InputPeerUser(2, 202)]
     assert await folders.remove_chat_from_folder(2, "me") == "Chat me was not in folder 2."
     assert len(client.updates) == 2
+
+
+@pytest.fixture
+def saved_messages_client(client, monkeypatch):
+    cl = IdentityClient(private_folder(include_peers=[types.InputPeerSelf()]))
+    monkeypatch.setattr(folders, "get_client", lambda account=None: cl)
+    return cl
+
+
+@pytest.mark.asyncio
+async def test_repeated_changes_look_up_saved_messages_once(saved_messages_client, request_budget):
+    request_budget(6)  # five calls plus one identity lookup
+
+    assert await folders.add_chat_to_folder(2, 3) == "Chat 3 added to folder 2."
+    assert await folders.add_chat_to_folder(2, 3) == "Chat 3 is already in folder 2."
+    assert await folders.add_chat_to_folder(2, 4) == "Chat 4 added to folder 2."
+    assert await folders.remove_chat_from_folder(2, 3) == "Chat 3 removed from folder 2."
+    assert await folders.remove_chat_from_folder(2, 3) == "Chat 3 was not in folder 2."
+
+    assert len(saved_messages_client.identity_lookups) == 1
+    assert len(saved_messages_client.updates) == 3
+    # All six slots are spent, so the next call is refused before any request.
+    sent = len(saved_messages_client.requests)
+    refused = await folders.add_chat_to_folder(2, 5)
+    assert "Rate limit exceeded (FloodGate)" in refused
+    assert len(saved_messages_client.requests) == sent
+
+
+@pytest.mark.asyncio
+async def test_a_known_account_id_spends_no_slot(saved_messages_client, request_budget):
+    saved_messages_client._mb_entity_cache.set_self_user(99, False, 999)
+    request_budget(2)
+
+    assert await folders.add_chat_to_folder(2, 3) == "Chat 3 added to folder 2."
+    assert await folders.remove_chat_from_folder(2, 3) == "Chat 3 removed from folder 2."
+    assert saved_messages_client.identity_lookups == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool", [folders.add_chat_to_folder, folders.remove_chat_from_folder], ids=["add", "remove"]
+)
+async def test_identity_lookup_waits_for_the_budget(saved_messages_client, request_budget, tool):
+    request_budget(1)  # spent by the call itself, none left for the lookup
+
+    result = await tool(2, 3)
+
+    assert "Rate limit exceeded (FloodGate)" in result
+    assert saved_messages_client.identity_lookups == []
+    assert saved_messages_client.updates == []
 
 
 @pytest.mark.asyncio

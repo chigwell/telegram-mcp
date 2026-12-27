@@ -116,18 +116,33 @@ def _stable_peer_id(peer, self_id=None):
     return utils.get_peer_id(peer)
 
 
+async def _own_account_id(cl) -> Optional[int]:
+    """ID of the logged-in account, or None if the session is not authorized.
+
+    Telethon keeps the ID after the first lookup. Only a lookup that is sent to
+    Telegram reserves a slot of the request budget.
+    """
+    if not cl._self_id:
+        label = _CURRENT_ACCOUNT.get()
+        wait = try_floodgate_budget_admission(label, "default")
+        if wait:
+            raise TelegramRateLimitedError(label, "default", wait)
+    me = await cl.get_me(input_peer=True)
+    return None if me is None else me.user_id
+
+
 async def _snapshot_self_id(cl, filters, extra_peers=()):
     """Account ID for _stable_peer_id, read only when a peer is Saved Messages."""
     folder_peers = (
         peer for f in filters for field in _PEER_FIELDS.values() for peer in getattr(f, field, [])
     )
     if any(isinstance(peer, types.InputPeerSelf) for peer in (*extra_peers, *folder_peers)):
-        me = await cl.get_me()
-        if me is None:
+        self_id = await _own_account_id(cl)
+        if self_id is None:
             raise _FolderValidationError(
                 "Account identity is unavailable; snapshot would be incomplete."
             )
-        return me.id
+        return self_id
     return None
 
 
@@ -379,10 +394,9 @@ async def _apply_folder_patch(target, patch, self_id, cl):
             if peer is None:
                 peer = await resolve_input_entity(peer_id, cl)
             if isinstance(peer, types.InputPeerSelf) and self_id is None:
-                me = await cl.get_me()
-                if me is None:
+                self_id = await _own_account_id(cl)
+                if self_id is None:
                     raise _FolderValidationError("Error: account identity is unavailable.")
-                self_id = me.id
             if _stable_peer_id(peer, self_id) != peer_id:
                 raise _FolderValidationError(
                     "Error: resolved peer identity differs from requested ID."
