@@ -19,7 +19,7 @@ from telegram_mcp.tools.messages import (
 )
 
 # Recent messages get_chat looks through for the last one of a chat's allowed topics
-# when they cannot be read as one thread (General, or several topics).
+# when there are several, which cannot be read as one thread.
 LAST_MESSAGE_TOPIC_WINDOW = 20
 
 
@@ -1258,8 +1258,7 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
                 record["archived"] = getattr(dialog, "folder_id", 0) == 1
 
             # In a topic-limited chat the last message is the allowed topics' newest, if
-            # any: one thread is read directly, General or several topics from a short
-            # window of the chat.
+            # any: one topic is read directly, several from a short window of the chat.
             allowed_topics = get_allowed_topics(chat_id, entity)
             thread = topic_thread_kwargs(entity, allowed_topics)
             window = 1 if allowed_topics is None or thread else LAST_MESSAGE_TOPIC_WINDOW
