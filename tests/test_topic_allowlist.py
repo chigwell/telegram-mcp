@@ -318,7 +318,7 @@ def test_topic_helpers():
     forum = _forum()
     assert messages.topic_thread_kwargs(forum, None) == {}
     assert messages.topic_thread_kwargs(forum, allowed) == {"reply_to": IT}
-    assert messages.topic_thread_kwargs(forum, frozenset({GENERAL})) == {}
+    assert messages.topic_thread_kwargs(forum, frozenset({GENERAL})) == {"reply_to": GENERAL}
     assert messages.topic_thread_kwargs(forum, frozenset({IT, OTHER})) == {}
     assert messages.topic_thread_kwargs(SimpleNamespace(forum=False), allowed) == {}
 
@@ -481,6 +481,32 @@ async def test_list_messages_keeps_to_the_allowed_topics(monkeypatch):
         "text of 52",
         "text of 50",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limited", [True, False], ids=["allowlist", "topic_id"])
+async def test_busy_topics_do_not_hide_general(monkeypatch, limited):
+    if limited:
+        monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", f"{CHAT}:{GENERAL}")
+    topic = {} if limited else {"topic_id": GENERAL}
+    busy = [_msg(msg_id, OTHER) for msg_id in range(100, 130)]
+    client = FakeForumClient([_msg(50, GENERAL), _msg(51, GENERAL), *busy])
+    _patch_tools(monkeypatch, messages, client)
+
+    assert _texts(await messages.list_messages(chat_id=CHAT, **topic)) == [
+        "text of 51",
+        "text of 50",
+    ]
+    first = await messages.get_messages(chat_id=CHAT, page_size=1, **topic)
+    second = await messages.get_messages(chat_id=CHAT, page=2, page_size=1, **topic)
+    assert "text of 51" in first and "text of 50" in second
+
+    if limited:
+        context = json.loads(await messages.get_message_context(chat_id=CHAT, message_id=51))
+        assert [record["id"] for record in context["results"]] == [50, 51]
+        _patch_tools(monkeypatch, events, client)
+        latest = json.loads(await events.get_messages_after(chat_id=CHAT, limit=5))
+        assert [record["id"] for record in latest["messages"]] == [50, 51]
 
 
 @pytest.mark.asyncio

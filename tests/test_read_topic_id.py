@@ -173,10 +173,10 @@ async def test_explicit_topic_inside_allowlist_wins(client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_general_topic_is_filtered_client_side(client):
+async def test_general_topic_is_read_server_side(client):
     result = await messages.list_messages(chat_id=CHAT, limit=50, topic_id=GENERAL)
 
-    assert client.get_kwargs == {"limit": 50}
+    assert client.get_kwargs == {"limit": 50, "reply_to": GENERAL}
     assert _ids(result) == [12]
 
 
