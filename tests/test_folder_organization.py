@@ -909,6 +909,59 @@ async def test_saved_messages_can_be_added_by_stable_account_id(client, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["include_peers", "pinned_peers"])
+@pytest.mark.parametrize("action", ["add", "remove"])
+async def test_chats_can_be_changed_in_a_folder_with_saved_messages(client, field, action):
+    client.filters[1] = private_folder(
+        include_peers=[types.InputPeerUser(2, 202)], pinned_peers=[]
+    )
+    getattr(client.filters[1], field).append(types.InputPeerSelf())
+
+    if action == "add":
+        result = await folders.add_chat_to_folder(folder_id=2, chat_id=3)
+        assert result == "Chat 3 added to folder 2."
+        expected = [types.InputPeerUser(2, 202), types.InputPeerUser(3, 999)]
+    else:
+        result = await folders.remove_chat_from_folder(folder_id=2, chat_id=2)
+        assert result == "Chat 2 removed from folder 2."
+        expected = []
+
+    updated = client.updates[0].filter
+    kept = getattr(updated, field)
+    assert types.InputPeerSelf() in kept
+    others = [
+        peer
+        for peer in updated.include_peers + updated.pinned_peers
+        if peer != types.InputPeerSelf()
+    ]
+    assert others == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer", [types.InputPeerSelf(), types.InputPeerUser(99, 999)], ids=["self", "own-id"]
+)
+async def test_saved_messages_can_be_added_and_removed_once(client, monkeypatch, peer):
+    async def saved_messages(*args):
+        return peer
+
+    monkeypatch.setattr(folders, "resolve_input_entity", saved_messages)
+
+    assert await folders.add_chat_to_folder(2, "me") == "Chat me added to folder 2."
+    assert client.filters[1].include_peers == [types.InputPeerUser(2, 202), peer]
+
+    # Whichever form was sent, the folder can hold the account's own chat as InputPeerSelf.
+    client.filters[1].include_peers[1] = types.InputPeerSelf()
+    assert await folders.add_chat_to_folder(2, "me") == "Chat me is already in folder 2."
+    assert len(client.updates) == 1
+
+    assert await folders.remove_chat_from_folder(2, "me") == "Chat me removed from folder 2."
+    assert client.filters[1].include_peers == [types.InputPeerUser(2, 202)]
+    assert await folders.remove_chat_from_folder(2, "me") == "Chat me was not in folder 2."
+    assert len(client.updates) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("action", ["add", "remove"])
 async def test_chat_updates_preserve_folder_metadata(client, shared, action):
