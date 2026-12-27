@@ -1,7 +1,8 @@
 """Allow the chats of chosen Telegram folders (TELEGRAM_ALLOWED_FOLDERS).
 
 A folder is read once per account at startup and again when Telegram reports
-that folders changed. Refreshes are coalesced per account: one
+that folders changed. After a failed read the next access check schedules
+a background retry. Refreshes are coalesced per account: one
 messages.getDialogFilters call is in flight, updates that arrive during it
 queue a single follow-up, and reads are spaced by _REFRESH_MIN_INTERVAL.
 A FloodWait is reported through the process floodgate. Until an account's
@@ -56,6 +57,9 @@ _generations: dict[str, int] = {}
 _refreshing: dict[str, bool] = {}
 _refresh_dirty: dict[str, bool] = {}
 _refresh_not_before: dict[str, float] = {}
+# Only failed reads need a retry. A successfully loaded folder may be empty.
+_failed_reads: dict[str, Any] = {}
+_retries: dict[str, asyncio.Task] = {}
 
 
 def configured_folder_ids(raw: Optional[str] = None) -> Optional[frozenset[int]]:
@@ -101,8 +105,31 @@ def allowed_chat_ids(account: Optional[str]) -> frozenset[int]:
     chats of every loaded account apply, as TELEGRAM_ALLOWED_CHAT_IDS does.
     """
     if account is not None:
+        if account in _failed_reads:
+            _schedule_retry(account)
         return _members.get(account, frozenset())
+    for label in tuple(_failed_reads):
+        _schedule_retry(label)
     return frozenset().union(*_members.values())
+
+
+def _schedule_retry(label: str) -> None:
+    """Checks share a retry without invalidating a read like a folder edit would."""
+    if label in _retries or _refreshing.get(label):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # A synchronous check can only use already loaded members.
+
+    async def retry() -> None:
+        # A folder update may have started or completed a refresh in the meantime.
+        if label in _failed_reads and not _refreshing.get(label):
+            await refresh(label, _failed_reads[label])
+
+    task = loop.create_task(retry())
+    _retries[label] = task
+    task.add_done_callback(lambda _: _retries.pop(label, None))
 
 
 def _peer_id(peer: Any, self_id: Optional[int]) -> Optional[int]:
@@ -216,6 +243,7 @@ async def _load_members(label: str, client: Any) -> None:
     wanted = configured_folder_ids()
     if wanted is None:
         _members.pop(label, None)
+        _failed_reads.pop(label, None)
         return
     generation = _generations.get(label, 0) + 1
     _generations[label] = generation
@@ -230,11 +258,12 @@ async def _load_members(label: str, client: Any) -> None:
         members = folder_members(filters, wanted, self_id)
         if _generations.get(label) == generation:
             _members[label] = members
-    except _FLOOD_ERRORS as error:
-        _report_flood(label, error)
-        _defer_after_flood(label, error)
-        _log_unreadable()
-    except Exception:
+            _failed_reads.pop(label, None)
+    except Exception as error:
+        if isinstance(error, _FLOOD_ERRORS):
+            _report_flood(label, error)
+            _defer_after_flood(label, error)
+        _failed_reads[label] = client
         _log_unreadable()
 
 
@@ -246,6 +275,7 @@ async def refresh(label: str, client: Any) -> None:
     """
     if configured_folder_ids() is None:
         _members.pop(label, None)
+        _failed_reads.pop(label, None)
         _refresh_dirty.pop(label, None)
         return
     if _refreshing.get(label):
