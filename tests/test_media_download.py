@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from telethon import types
+from telethon import TelegramClient, types
 
 from telegram_mcp.tools import media
 
@@ -237,6 +237,39 @@ async def test_download_media_stages_atomically_and_preserves_detected_extension
     assert result == f"Media downloaded to {final_path.resolve()}."
     assert final_path.read_bytes() == b"new"
     assert list(tmp_path.iterdir()) == [final_path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested, detected, saved",
+    [
+        ("report v1.2.pdf", ".pdf", "report v1.2.pdf"),
+        ("photo 2026.12.27.jpg", ".webp", "photo 2026.12.27.webp"),
+        ("backup.tar.gz", "", "backup.tar.gz"),
+        ("notes v1.2", ".pdf", "notes v1.2.pdf"),
+        ("Letter to Dr. Smith", ".pdf", "Letter to Dr. Smith.pdf"),
+        ("clip", ".mp4", "clip.mp4"),
+        ("song.ogg", ".mp3", "song.mp3"),
+        ("archive.zip", ".7z", "archive.7z"),
+        ("archive.7z", ".zip", "archive.zip"),
+    ],
+)
+async def test_download_media_keeps_dots_that_are_part_of_the_name(
+    tmp_path, monkeypatch, requested, detected, saved
+):
+    message = _message(size=3)
+
+    async def download(file, kwargs):
+        # Telethon's own rule: it adds an extension only to a name that has none.
+        path = Path(TelegramClient._get_proper_filename(str(file), "document", detected))
+        path.write_bytes(b"new")
+        return str(path)
+
+    client = _Client(message, download)
+    result = await _call_download(monkeypatch, tmp_path / requested, client, message)
+
+    assert result == f"Media downloaded to {(tmp_path / saved).resolve()}."
+    assert [path.name for path in tmp_path.iterdir()] == [saved]
 
 
 @pytest.mark.asyncio
