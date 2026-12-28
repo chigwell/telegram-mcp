@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
 import pytest
+from telethon import types, utils
 from telethon.tl.functions.users import GetFullUserRequest
 
 from telegram_mcp.tools import profile
@@ -119,8 +120,8 @@ def test_birthday_format_including_hidden_year_and_missing_parts():
     [
         (None, None, None, None),
         (42, "example_channel", None, "https://t.me/example_channel"),
-        (42, None, None, "42"),
-        (42, None, ValueError("channel unavailable"), "42"),
+        (42, None, None, "-1000000000042"),
+        (42, None, ValueError("channel unavailable"), "-1000000000042"),
     ],
 )
 async def test_get_full_user_personal_channel(
@@ -129,7 +130,9 @@ async def test_get_full_user_personal_channel(
     user = _User(id=7)
     client = AsyncMock(
         return_value=SimpleNamespace(
-            users=[user], full_user=_FullUser(about="Example", personal_channel_id=channel_id)
+            users=[user],
+            chats=[],
+            full_user=_FullUser(about="Example", personal_channel_id=channel_id),
         )
     )
     client.get_entity.return_value = SimpleNamespace(username=username)
@@ -150,5 +153,44 @@ async def test_get_full_user_personal_channel(
     assert request.id is user
     expected_calls = [call(request)]
     if channel_id is not None:
-        expected_calls.append(call.get_entity(channel_id))
+        expected_calls.append(call.get_entity(types.PeerChannel(channel_id)))
     assert client.mock_calls == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_get_full_user_personal_channel_uses_peer_channel_and_chats(monkeypatch):
+    user, raw_id = _User(id=7), 2012345678
+    channel = types.Channel(
+        id=raw_id, title="Alice", photo=types.ChatPhotoEmpty(), date=None, username="alice_blog"
+    )
+
+    async def strict_get_entity(entity):
+        peer = utils.get_peer(entity)
+        if isinstance(peer, types.PeerChannel) and peer.channel_id == raw_id:
+            return SimpleNamespace(
+                id=raw_id,
+                username=None,
+                usernames=[SimpleNamespace(username="alice_collectible", active=True)],
+            )
+        raise ValueError(f"Could not find the input entity for {peer}")
+
+    client = AsyncMock(
+        return_value=SimpleNamespace(
+            users=[user],
+            chats=[channel],
+            full_user=_FullUser(about="", personal_channel_id=raw_id),
+        )
+    )
+    client.get_entity.side_effect = strict_get_entity
+    monkeypatch.setattr(profile, "get_client", lambda account: client)
+    monkeypatch.setattr(profile, "ensure_connected", AsyncMock())
+    monkeypatch.setattr(profile, "resolve_entity", AsyncMock(return_value=user))
+
+    _, resp = await profile.mcp.call_tool("get_full_user", {"username": 7, "account": "default"})
+    assert json.loads(resp["result"])["personal_channel"] == "https://t.me/alice_blog"
+    client.get_entity.assert_not_called()
+
+    client.return_value.chats = []
+    _, resp = await profile.mcp.call_tool("get_full_user", {"username": 7, "account": "default"})
+    assert json.loads(resp["result"])["personal_channel"] == "https://t.me/alice_collectible"
+    client.get_entity.assert_awaited_once_with(types.PeerChannel(raw_id))

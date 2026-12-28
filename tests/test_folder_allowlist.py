@@ -67,6 +67,8 @@ def _clean_state(monkeypatch):
     monkeypatch.setattr(folder_allowlist, "_refreshing", {})
     monkeypatch.setattr(folder_allowlist, "_refresh_dirty", {})
     monkeypatch.setattr(folder_allowlist, "_refresh_not_before", {})
+    monkeypatch.setattr(folder_allowlist, "_failed_reads", {})
+    monkeypatch.setattr(folder_allowlist, "_retries", {})
     # Spacing is covered on its own; the rest of these tests stay off the clock.
     monkeypatch.setattr(folder_allowlist, "_REFRESH_MIN_INTERVAL", 0.0)
 
@@ -196,6 +198,100 @@ def test_read_failure_fails_closed(monkeypatch, caplog):
     assert not is_chat_allowed(111)
     assert "Could not read Telegram folders" in caplog.text
     assert "secret-payload" not in caplog.text
+
+
+def test_access_retries_failed_startup_once_without_allowing_chats_early(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDERS", "7")
+    client = FakeClient([folder(7, include=[ALICE])], error=OSError())
+
+    async def scenario():
+        await folder_allowlist.install("default", client)
+        client.error = None
+        # A listing can check many chats before the background read even starts.
+        for _ in range(10):
+            assert not is_chat_allowed(111)
+        await asyncio.sleep(0)
+        assert _dialog_filter_reads(client) == 2
+        assert not is_chat_allowed(111)
+        await folder_allowlist._retries["default"]
+        assert is_chat_allowed(111)
+        assert not is_chat_allowed(222)
+        await asyncio.sleep(0)
+        assert _dialog_filter_reads(client) == 2
+
+    asyncio.run(scenario())
+
+
+def test_retry_is_account_scoped_and_stops_after_an_empty_read(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDERS", "7")
+    work = FakeClient([folder(7)], error=OSError())
+    home = FakeClient([folder(7, include=[BOB])], error=OSError())
+
+    async def scenario():
+        await folder_allowlist.install("work", work)
+        await folder_allowlist.install("home", home)
+        assert not folder_allowlist.allowed_chat_ids("work")
+        await folder_allowlist._retries["work"]
+        assert _dialog_filter_reads(work) == 2
+        assert _dialog_filter_reads(home) == 1
+        # A second failure can be retried, a valid empty folder cannot.
+        work.error = None
+        assert not folder_allowlist.allowed_chat_ids("work")
+        await folder_allowlist._retries["work"]
+        assert not folder_allowlist.allowed_chat_ids("work")
+        await asyncio.sleep(0)
+        assert _dialog_filter_reads(work) == 3
+        assert _dialog_filter_reads(home) == 1
+
+    asyncio.run(scenario())
+
+
+def test_folder_update_can_satisfy_a_pending_retry(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDERS", "7")
+    client = FakeClient([folder(7, include=[ALICE])], error=OSError())
+
+    async def scenario():
+        await folder_allowlist.install("default", client)
+        assert not is_chat_allowed(111)  # Schedules a retry.
+        client.error = None
+        callback, _ = client.handlers[0]
+        # A real edit starts its own read before the retry gets a turn.
+        await callback(types.UpdateDialogFilters())
+        assert is_chat_allowed(111)
+        assert _dialog_filter_reads(client) == 2
+
+    asyncio.run(scenario())
+
+
+def test_access_retry_waits_for_flood_deadline(monkeypatch):
+    from telethon.errors import FloodWaitError
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDERS", "7")
+    client = FakeClient(
+        [folder(7, include=[ALICE])], error=FloodWaitError(request=None, capture=90)
+    )
+    real_sleep = asyncio.sleep
+    waits = []
+
+    async def fake_sleep(delay):
+        if delay > 0:
+            waits.append(delay)
+            assert _dialog_filter_reads(client) == 1
+            assert not is_chat_allowed(111)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    async def scenario():
+        await folder_allowlist.install("default", client)
+        client.error = None
+        assert not is_chat_allowed(111)
+        await folder_allowlist._retries["default"]
+        assert is_chat_allowed(111)
+        assert _dialog_filter_reads(client) == 2
+
+    asyncio.run(scenario())
+    assert waits == [pytest.approx(90, abs=0.1)]
 
 
 def test_folder_update_reloads_membership(monkeypatch):

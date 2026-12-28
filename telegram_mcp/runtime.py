@@ -158,6 +158,16 @@ def get_marked_id(entity: Any) -> int:
     return entity.id
 
 
+async def private_chat_allows_download(client, user: types.User) -> bool:
+    """Refresh UserFull on every start or resume. Either side can enable protection."""
+    profile = (await client(functions.users.GetFullUserRequest(id=user))).full_user
+    return (
+        profile.id == user.id
+        and not profile.noforwards_my_enabled
+        and not profile.noforwards_peer_enabled
+    )
+
+
 def get_entity_filter_type(entity: Any) -> Optional[str]:
     """Return list_chats-compatible filter type: user/group/channel."""
     entity_type = get_entity_type(entity)
@@ -298,6 +308,22 @@ def tool_time_left() -> Optional[float]:
     return deadline - asyncio.get_running_loop().time()
 
 
+# The running tool call's timeout scope; None when it has no limit.
+_TOOL_TIMEOUT: ContextVar[Optional[asyncio.Timeout]] = ContextVar("tool_timeout", default=None)
+
+
+def extend_tool_deadline() -> None:
+    """Restart the running tool call's timeout; for transfers that just made progress.
+
+    A long download then runs for as long as data keeps arriving, while a wedged one
+    still times out. An explicit TELEGRAM_TOOL_TIMEOUT_SECONDS stays a hard limit.
+    """
+    scope = _TOOL_TIMEOUT.get()
+    if scope is None or scope.expired() or os.getenv("TELEGRAM_TOOL_TIMEOUT_SECONDS"):
+        return
+    scope.reschedule(asyncio.get_running_loop().time() + TOOL_TIMEOUT_SECONDS_DEFAULT)
+
+
 def _install_annotation_hook() -> None:
     from mcp.types import CallToolRequest, ServerResult, CallToolResult
 
@@ -313,8 +339,11 @@ def _install_annotation_hook() -> None:
             response = await original_handler(req)
         else:
             deadline_token = _TOOL_DEADLINE.set(asyncio.get_running_loop().time() + timeout)
+            scope_token = None
             try:
-                response = await asyncio.wait_for(original_handler(req), timeout=timeout)
+                async with asyncio.timeout(timeout) as scope:
+                    scope_token = _TOOL_TIMEOUT.set(scope)
+                    response = await original_handler(req)
             except asyncio.TimeoutError:
                 response = ServerResult(
                     CallToolResult(
@@ -335,6 +364,8 @@ def _install_annotation_hook() -> None:
                 )
             finally:
                 _TOOL_DEADLINE.reset(deadline_token)
+                if scope_token is not None:
+                    _TOOL_TIMEOUT.reset(scope_token)
         if isinstance(response, ServerResult) and isinstance(response.root, CallToolResult):
             content = response.root.content
             if content:
@@ -1029,7 +1060,7 @@ class _CachedFloodWait(Exception):
 FLOOD_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError, _CachedFloodWait)
 _LOCAL_TRANSFERS = {"prepare_media_stream", "send_local_document"}
 # Both transfer commands read history before requesting a grant.
-_TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages"}
+_TRANSFER_RETRY_TOOLS = _LOCAL_TRANSFERS | {"list_messages", "start_media_download"}
 _floodgate_gate: Optional[TelegramRateLimitGate] = None
 _floodgate_breaker: Optional[FloodCircuitBreaker] = None
 
@@ -3084,17 +3115,58 @@ async def _get_cached_input_peer(client: Any, identifier: Union[int, str]) -> An
         return None
 
 
-def _check_resolve_floodgate() -> None:
+def _check_resolve_floodgate() -> Optional[str]:
+    """Take a resolve_guard slot for an uncached username lookup.
+
+    Returns the account label when this call was granted the half-open trial
+    of the ``resolve_username`` breaker, else None. _floodgate_settle settles
+    under the outer tool's name (get_chat, get_history, ...), never under
+    ``resolve_username``, so the caller must resolve that trial itself
+    (_settle_resolve_trial); otherwise it stays in flight and every later
+    uncached lookup is refused until restart.
+    """
     if not _get_floodgate_enabled():
-        return
+        return None
     label = _CURRENT_ACCOUNT.get()
     if not label:
-        return
+        return None
     gate, breaker = _floodgate()
-    breaker.check("resolve_username", label)
+    trial = breaker.check("resolve_username", label)
     wait = gate.try_acquire(label, "resolve_guard")
     if wait:
+        if trial:
+            breaker.release_trial("resolve_username", label)
         raise TelegramRateLimitedError(label, "resolve_guard", wait)
+    return label if trial else None
+
+
+def _settle_resolve_trial(label: Optional[str], error: Optional[BaseException]) -> None:
+    """Resolve a ``resolve_username`` trial granted by _check_resolve_floodgate.
+
+    A lookup that went through closes the breaker, unless another call recorded
+    a FloodWait while the trial was in flight: that wait is newer than the
+    trial's grant and stays in force. A FloodWait from any request of the lookup
+    (the follow-up entity fetch included) reopens the breaker here, because
+    log_and_format_error records only ResolveUsernameRequest waits under
+    ``resolve_username``. Any other ending (a missing username, a dropped
+    connection, a cancellation) gives the trial back without closing the
+    breaker, so the next lookup becomes the trial. Never raises.
+    """
+    if not label:
+        return
+    try:
+        _, breaker = _floodgate()
+        if isinstance(error, Exception) and _is_flood_wait(error):
+            seconds = getattr(error, "seconds", None) or 0
+            _record_breaker_flood(breaker, "resolve_username", label, seconds)
+        # The trial was granted after the cooldown had elapsed, so a running one
+        # means a newer FloodWait: release_trial keeps it, record_success would not.
+        elif error is None and breaker.cooldown_remaining("resolve_username", label) is None:
+            breaker.record_success("resolve_username", label)
+        else:
+            breaker.release_trial("resolve_username", label)
+    except Exception:
+        pass
 
 
 async def _call_resolver_for_identifier(
@@ -3112,7 +3184,14 @@ async def _call_resolver_for_identifier(
     if is_username:
         has_cached = await _get_cached_input_peer(client, identifier) is not None
         if not has_cached:
-            _check_resolve_floodgate()
+            trial_label = _check_resolve_floodgate()
+            try:
+                result = await get(identifier)
+            except BaseException as error:
+                _settle_resolve_trial(trial_label, error)
+                raise
+            _settle_resolve_trial(trial_label, None)
+            return result
     return await get(identifier)
 
 

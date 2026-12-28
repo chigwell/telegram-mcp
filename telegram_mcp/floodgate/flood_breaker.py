@@ -135,18 +135,24 @@ class FloodCircuitBreaker:
         """Read a running suspension without claiming the next trial."""
         return self._cooldown_remaining((operation, phone), self._time())
 
-    def check(self, operation: str, phone: str | None) -> None:
+    def check(self, operation: str, phone: str | None) -> bool:
         """Raise if this operation is suspended for this account.
 
         Calls with no phone are never suspended: the breaker is per-account and
         an unattributed call cannot be charged to one.
+
+        Returns True when this very call was granted the half-open trial, so a
+        caller that checks under a name other than its own tool's can resolve
+        that trial itself (see ``release_trial``).
         """
+        # vendored-modification: the return value and release_trial are not in
+        # telethon-floodgate; callers that ignore the value are unaffected.
         if not phone:
-            return
+            return False
         key = (operation, phone)
         state = self._states.get(key)
         if state is None or state == _CLOSED:
-            return
+            return False
         now = self._time()
         if state == _OPEN:
             remaining = self._cooldown_remaining(key, now)
@@ -156,7 +162,7 @@ class FloodCircuitBreaker:
             # trial -- claimed here, released by record_flood/record_success.
             self._states[key] = _HALF_OPEN
             self._probe_in_flight.add(key)
-            return
+            return True
         # HALF_OPEN: a trial granted to someone else is still awaiting its
         # Telegram call. Until it reports back, this operation is still
         # suspended: letting everyone through would send the whole backlog at
@@ -168,6 +174,7 @@ class FloodCircuitBreaker:
             raise TelegramOperationSuspendedError(
                 operation, phone, min(self._cooldown_seconds, 2.0)
             )
+        return False
 
     def record_flood(
         self,
@@ -271,6 +278,24 @@ class FloodCircuitBreaker:
                 operation,
                 phone,
             )
+
+    def release_trial(self, operation: str, phone: str | None) -> None:
+        """Give back a granted half-open trial that produced no verdict.
+
+        For a trial whose call never reached Telegram or ended without an
+        answer (a local rate-limit refusal, a cancellation, a dropped
+        connection). Unlike record_success it does not close the breaker: the
+        pair returns to OPEN with its already elapsed cooldown, so the next
+        call is granted a fresh trial. No-op when no trial is in flight.
+        """
+        if not phone:
+            return
+        key = (operation, phone)
+        if key not in self._probe_in_flight:
+            return
+        self._probe_in_flight.discard(key)
+        if self._states.get(key) == _HALF_OPEN:
+            self._states[key] = _OPEN
 
     def reset(self, operation: str | None = None, phone: str | None = None) -> None:
         """Drop breaker state (all, or one operation/phone slice)."""

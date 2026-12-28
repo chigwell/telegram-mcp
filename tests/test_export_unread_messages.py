@@ -65,12 +65,14 @@ class FakeExportClient:
         self.get_dialogs_calls.append({"limit": limit})
         return list(self._dialogs)
 
-    async def get_messages(self, entity, limit=100, add_offset=0, **kwargs):
+    async def get_messages(self, entity, limit=100, add_offset=0, offset_id=0, **kwargs):
         self.get_messages_calls.append(
-            {"entity": entity, "limit": limit, "add_offset": add_offset}
+            {"entity": entity, "limit": limit, "add_offset": add_offset, "offset_id": offset_id}
         )
         chat_id = getattr(entity, "id", entity)
         msgs = self._messages_by_chat.get(chat_id, [])
+        if offset_id:
+            msgs = [msg for msg in msgs if msg.id < offset_id]
         return msgs[add_offset : add_offset + limit]
 
 
@@ -123,9 +125,9 @@ async def test_export_unread_replaces_invalid_previous_json(monkeypatch, tmp_pat
     [
         (0, 150, []),  # Issue #296: never fetch the whole history for a read chat.
         (100, 150, [(100, 0)]),
-        (101, 150, [(100, 0), (1, 100)]),
+        (101, 150, [(100, 0), (1, 51)]),
         (101, 7, [(100, 0)]),
-        (101, 100, [(100, 0), (1, 100)]),
+        (101, 100, [(100, 0), (1, 1)]),
     ],
 )
 async def test_export_unread_pages(tmp_path, monkeypatch, unread, available, calls):
@@ -141,7 +143,8 @@ async def test_export_unread_pages(tmp_path, monkeypatch, unread, available, cal
     out = tmp_path / "out.json"
     result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
 
-    assert [(c["limit"], c["add_offset"]) for c in client.get_messages_calls] == calls
+    assert [(c["limit"], c["offset_id"]) for c in client.get_messages_calls] == calls
+    assert all(c["add_offset"] == 0 for c in client.get_messages_calls)
     client.send_read_acknowledge.assert_not_awaited()
     expected_ids = [msg.id for msg in history[:unread]]
     summary = _summary(result)
@@ -150,6 +153,32 @@ async def test_export_unread_pages(tmp_path, monkeypatch, unread, available, cal
     entry = json.loads(out.read_text(encoding="utf-8"))["chats"][str(chat_id)]
     assert entry["unread_count_at_export"] == unread
     assert entry["messages_exported"] == len(expected_ids)
+    assert [msg["id"] for msg in entry["messages"]] == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_export_unread_new_arrival_between_pages(tmp_path, monkeypatch):
+    chat_id = -100123
+    expected_ids = list(range(202, 0, -2))
+    history = [_fake_message(i) for i in expected_ids]
+
+    class BusyClient(FakeExportClient):
+        async def get_messages(self, entity, **kwargs):
+            page = await super().get_messages(entity, **kwargs)
+            if len(self.get_messages_calls) == 1:
+                history.insert(0, _fake_message(203))
+            return page
+
+    client = BusyClient(
+        dialogs=[_dialog(chat_id, unread_count=len(history))],
+        messages_by_chat={chat_id: history},
+    )
+    _patch_export(monkeypatch, client, tmp_path)
+    out = tmp_path / "out.json"
+    result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
+
+    assert _summary(result)["messages_exported"] == len(expected_ids)
+    entry = json.loads(out.read_text(encoding="utf-8"))["chats"][str(chat_id)]
     assert [msg["id"] for msg in entry["messages"]] == expected_ids
 
 

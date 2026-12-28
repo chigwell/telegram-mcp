@@ -27,6 +27,7 @@ class RecordingClient:
         }
         self.album = []
         self.build_updates = None  # callable(request) -> updates echoing its random_ids
+        self.not_forwarded = set()
 
     async def resolve(self, identifier, client):
         assert client is self
@@ -49,9 +50,16 @@ class RecordingClient:
     async def forward_messages(self, *args, **kwargs):
         self.legacy.append((args, kwargs))
         ids = args[1]
-        if isinstance(ids, list):
-            return [types.Message(id=i + 1000, peer_id=types.PeerUser(22)) for i in ids]
-        return types.Message(id=ids + 1000, peer_id=types.PeerUser(22))
+        # Like Telethon: a list for a list, one result for an int, None where not forwarded.
+        sent = [
+            (
+                None
+                if i in self.not_forwarded
+                else types.Message(id=i + 1000, peer_id=types.PeerUser(22))
+            )
+            for i in (ids if isinstance(ids, list) else [ids])
+        ]
+        return sent if isinstance(ids, list) else sent[0]
 
     async def get_messages(self, entity, *, ids):
         self.reads.append(ids)
@@ -102,6 +110,60 @@ async def test_legacy_album_and_explicit_batch_are_unchanged(client, message_id,
     assert client.legacy == [((client.peers["destination"], expected, client.peers["source"]), {})]
     assert client.resolve_calls == ["source", "destination"]
     assert len(client.reads) == (2 if expand and isinstance(message_id, int) else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message_id,expected",
+    [
+        ([10, 12], "2 messages forwarded from source to destination."),
+        (
+            10,
+            "Album of 2 messages forwarded from source to destination "
+            "(auto-expanded from message 10).",
+        ),
+    ],
+)
+async def test_legacy_summary_when_everything_is_forwarded(client, message_id, expected):
+    client.album = [
+        types.Message(id=i, peer_id=types.PeerChannel(11), grouped_id=99) for i in [9, 10]
+    ]
+    assert await messages.forward_message("source", message_id, "destination") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message_id,not_forwarded,count,missing",
+    [
+        ([10, 11, 12], {11}, 2, [11]),
+        ([10, 11], {11}, 1, [11]),
+        ([10, 11], {10, 11}, 0, [10, 11]),
+        ([10], {10}, 0, [10]),
+        (10, {10}, 0, [10]),
+    ],
+)
+async def test_legacy_forward_reports_ids_telethon_could_not_forward(
+    client, message_id, not_forwarded, count, missing
+):
+    client.not_forwarded = not_forwarded
+    result = await messages.forward_message("source", message_id, "destination")
+    assert result == (
+        f"{count} messages forwarded from source to destination. "
+        f"Source message IDs not forwarded: {missing}."
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_album_reports_ids_telethon_could_not_forward(client):
+    client.album = [
+        types.Message(id=i, peer_id=types.PeerChannel(11), grouped_id=99) for i in [9, 10, 11]
+    ]
+    client.not_forwarded = {9}
+    result = await messages.forward_message("source", 10, "destination")
+    assert result == (
+        "2 messages forwarded from source to destination (auto-expanded from message 10). "
+        "Source message IDs not forwarded: [9]."
+    )
 
 
 @pytest.mark.asyncio

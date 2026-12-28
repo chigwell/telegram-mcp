@@ -109,3 +109,16 @@ async def test_date_range_filters_in_iteration_order_and_stops_at_limit(patch_cl
     )
 
     assert [row["id"] for row in json.loads(result)["results"]] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1])
+@pytest.mark.parametrize("filters", [{"search_query": "x"}, {"from_date": DAY}, {"to_date": DAY}])
+async def test_nonpositive_filtered_limit_is_refused(patch_client, limit, filters):
+    client = _RecordingClient([_msg(1, MIDNIGHT)])
+    patch_client(client)
+
+    result = await messages.list_messages(chat_id=-1001, limit=limit, **filters)
+
+    assert result == "Error: limit must be a positive integer."
+    assert client.calls == [] and client.get_messages_calls == []

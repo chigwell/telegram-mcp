@@ -8,7 +8,7 @@ import os
 import secrets
 import stat
 import time
-from functools import partial
+from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,8 +18,9 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
-from telethon import errors, functions, types
+from telethon import errors, types
 from telethon.requestiter import RequestIter
+from telethon.client.downloads import DownloadMethods
 
 from telegram_mcp import runtime
 from telegram_mcp.runtime import (
@@ -97,7 +98,7 @@ def _stream_wait(account):
     return _transfer_cooldown("prepare_media_stream", account)
 
 
-def _issue_ticket(scope, client, msg, offset):
+def _issue_ticket(scope, client, entity, msg, offset):
     if wait := _stream_wait(scope[0]):
         raise ToolError(_floodgate_rate_limited_message("prepare_media_stream", wait))
     now = time.monotonic()
@@ -107,7 +108,7 @@ def _issue_ticket(scope, client, msg, offset):
     if len(_tickets) >= 32:
         raise ToolError("Too many pending downloads.")
     token = secrets.token_urlsafe(32)
-    _tickets[token] = (now + 60, scope, client, msg, offset)
+    _tickets[token] = (now + 60, scope, client, entity, msg, offset)
     return token
 
 
@@ -134,13 +135,7 @@ async def prepare_media_stream(
             or is_chat_blocked(chat_id, entity)
         ):
             raise ToolError("Chat unavailable.")
-        # Private chat protection lives on UserFull and can change between resumes.
-        profile = (await client(functions.users.GetFullUserRequest(id=entity))).full_user
-        if (
-            profile.id != chat_id
-            or profile.noforwards_my_enabled
-            or profile.noforwards_peer_enabled
-        ):
+        if not await runtime.private_chat_allows_download(client, entity):
             raise ToolError("Chat unavailable.")
         msg = await client.get_messages(entity, ids=message_id)
     except ToolError:
@@ -154,7 +149,7 @@ async def prepare_media_stream(
         raise ToolError("Invalid stream offset.")
     return json.dumps(
         {
-            "token": _issue_ticket(scope, client, msg, offset),
+            "token": _issue_ticket(scope, client, entity, msg, offset),
             "size": doc.size,
             "fingerprint": hashlib.sha256(f"{doc.id}:{doc.size}".encode()).hexdigest(),
             "name": msg.file.name,
@@ -199,6 +194,32 @@ class _PartClient:
             raise runtime._CachedFloodWait(error.seconds) from None
 
 
+class _SequentialClient(_PartClient, DownloadMethods):
+    """Bind Telethon's download helpers to a per-transfer dispatch wrapper.
+
+    Delegating download_media to the underlying client would bind the inner
+    iterators to that client and bypass admission. CDN redirects create a
+    separate client, which needs the same wrapper.
+    """
+
+    async def download_media(self, *args, **kwargs):
+        # Telethon closes the file on an aborted read, but the iterator also
+        # owns a borrowed DC sender. Close all iterators, including redirects.
+        async with AsyncExitStack() as self._downloads:
+            return await super().download_media(*args, **kwargs)
+
+    def _iter_download(self, *args, **kwargs):
+        from telegram_mcp.media_transfer import _close_iterator
+
+        iterator = super()._iter_download(*args, **kwargs)
+        self._downloads.push_async_callback(_close_iterator, iterator)
+        return iterator
+
+    async def _get_cdn_client(self, redirect):
+        client = await self._client._get_cdn_client(redirect)
+        return _PartClient(client, self._admit)
+
+
 def _part_wait(account, client, rpc):
     # Telethon checks this cache only on entry to _call. A sibling can receive
     # a short wait while we are queued, so recheck before reserving a slot.
@@ -216,35 +237,71 @@ def _check_download(scope):
         raise IOError("Download no longer permitted.")
 
 
-async def _admit_download(scope, client=None, rpc=None):
-    while True:
-        _check_download(scope)
-        wait = _part_wait(scope[0], client, rpc)
-        if not wait:
-            return
-        await asyncio.sleep(wait)
+async def _ticket_allowed(client, entity, scope):
+    try:
+        return (
+            entity.id == scope[1]
+            and not is_chat_blocked(scope[1], entity)
+            and await runtime.private_chat_allows_download(client, entity)
+        )
+    except FLOOD_WAIT_ERRORS as error:
+        _record_account_flood("prepare_media_stream", scope[0], error.seconds, error=error)
+        raise
+    except Exception:
+        return False
 
 
-async def _body(client, msg, offset, scope):
+async def _body(client, entity, msg, offset, scope):
     account = scope[0]
     remaining = msg.document.size - offset
-    async with _slots:
+    first = True
+
+    async def check_first_block():
         _check_download(scope)
+        try:
+            allowed = await _ticket_allowed(client, entity, scope)
+        except FLOOD_WAIT_ERRORS:
+            # The profile wait was recorded for this account. Do not let Telethon
+            # handle it as a file RPC failure or retry the read.
+            raise IOError("Telegram paused the download.") from None
+        if not allowed:
+            raise IOError("Download no longer permitted.")
+        _check_download(scope)
+
+    async def admit(transport=None, rpc=None):
+        while True:
+            if first:
+                # Recheck after DC connection and after each budget wait.
+                await check_first_block()
+            else:
+                _check_download(scope)
+            # No await between reservation and the actual request.
+            wait = _part_wait(account, transport, rpc)
+            if not wait:
+                return
+            await asyncio.sleep(wait)
+
+    async with _slots:
+        await check_first_block()
         stream = client.iter_download(msg, offset=offset, request_size=BLOCK)
         try:
             # Telethon may connect to another DC or reach EOF without issuing a request.
             on_dispatch = isinstance(stream, RequestIter)
             if on_dispatch:
-                stream.client = _PartClient(stream.client, partial(_admit_download, scope))
+                stream.client = _PartClient(stream.client, admit)
             parts = aiter(stream)
             while remaining:
                 if not on_dispatch:
-                    await _admit_download(scope)
+                    await admit()
                 data = await anext(parts, None)
                 if data is None:
                     raise IOError("Incomplete Telegram download.")
                 if not data or len(data) > remaining:
                     raise IOError("Invalid Telegram block.")
+                if first:
+                    # The first request itself can outlive permission to deliver it.
+                    await check_first_block()
+                    first = False
                 remaining -= len(data)
                 yield data
         except FLOOD_WAIT_ERRORS as error:
@@ -269,11 +326,23 @@ async def local_media_stream(request: Request) -> Response:
     ticket = _tickets.pop(auth[7:], None)
     if not ticket or ticket[0] <= time.monotonic() or not _permitted(*ticket[1]):
         return Response(status_code=403)
-    _, scope, client, msg, offset = ticket
+    expires, scope, client, entity, msg, offset = ticket
+    if wait := _stream_wait(scope[0]):
+        return Response(status_code=429, headers={"Retry-After": str(math.ceil(wait))})
+    # A one-use ticket can outlive the UserFull permission checked at prepare.
+    try:
+        if not await _ticket_allowed(client, entity, scope):
+            return Response(status_code=403)
+    except FLOOD_WAIT_ERRORS as error:
+        delay = max(1, error.seconds, math.ceil(_stream_wait(scope[0]) or 0))
+        return Response(status_code=429, headers={"Retry-After": str(delay)})
+    if expires <= time.monotonic() or not _permitted(*scope):
+        return Response(status_code=403)
+    # A sibling may have received a flood wait while the profile RPC was in flight.
     if wait := _stream_wait(scope[0]):
         return Response(status_code=429, headers={"Retry-After": str(math.ceil(wait))})
     return StreamingResponse(
-        _body(client, msg, offset, scope),
+        _body(client, entity, msg, offset, scope),
         media_type="application/octet-stream",
         headers={"Content-Length": str(msg.document.size - offset), "Cache-Control": "no-store"},
     )

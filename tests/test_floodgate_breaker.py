@@ -296,3 +296,27 @@ def test_long_flood_wait_trips_immediately_for_server_duration():
     breaker.check(OP, PHONE)  # half-open trial allowed after server deadline
     breaker.record_success(OP, PHONE)
     breaker.check(OP, PHONE)
+
+
+def test_check_reports_the_granted_trial_and_release_trial_gives_it_back():
+    from telegram_mcp.floodgate.flood_breaker import (
+        FloodCircuitBreaker,
+        TelegramOperationSuspendedError,
+    )
+
+    now = [0.0]
+    breaker = FloodCircuitBreaker(threshold=1, cooldown_seconds=10.0, time_func=lambda: now[0])
+    assert breaker.check("op", "acc") is False
+    breaker.record_flood("op", "acc")
+    now[0] = 11.0
+
+    assert breaker.check("op", "acc") is True
+    with pytest.raises(TelegramOperationSuspendedError):
+        breaker.check("op", "acc")
+
+    breaker.release_trial("op", "acc")
+    assert breaker.check("op", "acc") is True
+    breaker.record_success("op", "acc")
+    assert breaker.check("op", "acc") is False
+    breaker.release_trial("op", "acc")
+    assert breaker.check("op", "acc") is False

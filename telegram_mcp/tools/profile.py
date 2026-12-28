@@ -368,20 +368,43 @@ def _business_profile(full_user) -> dict:
     return profile
 
 
-async def _resolve_personal_channel(cl, full_user) -> Optional[str]:
-    """Return the public link, or the channel ID when the link is unavailable."""
+def _channel_username(channel) -> Optional[str]:
+    """Return the primary or first active collectible username on a channel."""
+    if channel is None:
+        return None
+    username = getattr(channel, "username", None)
+    if username:
+        return username
+    for entry in getattr(channel, "usernames", None) or ():
+        if getattr(entry, "active", True) and getattr(entry, "username", None):
+            return entry.username
+    return None
+
+
+async def _resolve_personal_channel(cl, full_user, chats=None) -> Optional[str]:
+    """Return the public link, or the marked channel ID when the link is unavailable."""
     channel_id = getattr(full_user, "personal_channel_id", None)
     if not channel_id:
         return None
 
-    try:
-        channel = await cl.get_entity(channel_id)
-        username = getattr(channel, "username", None)
-        if username:
-            return f"https://t.me/{username}"
-    except Exception:
-        pass
-    return str(channel_id)
+    is_bare_id = (
+        isinstance(channel_id, int) and not isinstance(channel_id, bool) and channel_id > 0
+    )
+    peer = types.PeerChannel(channel_id) if is_bare_id else channel_id
+    channel = next(
+        (c for c in (chats or ()) if isinstance(c, types.Channel) and c.id == channel_id),
+        None,
+    )
+    if channel is None:
+        try:
+            channel = await cl.get_entity(peer)
+        except Exception:
+            channel = None
+
+    username = _channel_username(channel)
+    if username:
+        return f"https://t.me/{username}"
+    return str(utils.get_peer_id(peer)) if is_bare_id else str(channel_id)
 
 
 @mcp.tool(
@@ -413,7 +436,9 @@ async def get_full_user(username: Union[int, str], account: Optional[str] = None
         full_user = full.full_user
         avatar_id = _current_avatar_id(user)
 
-        personal_channel = await _resolve_personal_channel(cl, full_user)
+        personal_channel = await _resolve_personal_channel(
+            cl, full_user, getattr(full, "chats", None)
+        )
         birthday_str = _birthday_string(full_user)
 
         result = {
