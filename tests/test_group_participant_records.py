@@ -41,6 +41,7 @@ async def test_participant_records_are_sanitized_and_omit_missing_usernames(monk
     monkeypatch.setattr(groups, "get_client", lambda account=None: client)
     monkeypatch.setattr(groups, "ensure_connected", connected)
     monkeypatch.setattr(groups, "resolve_entity", resolve)
+    monkeypatch.setattr(groups, "resolve_input_entity", resolve)
 
     result = await tool(chat_id=-123)
     records = json.loads(result.split("\n\n")[0])["results"]

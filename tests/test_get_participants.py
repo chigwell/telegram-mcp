@@ -40,7 +40,7 @@ class FakeParticipants:
 
         return participants()
 
-    async def get_entity(self, identifier):
+    async def get_input_entity(self, identifier):
         return identifier
 
     async def get_dialogs(self):

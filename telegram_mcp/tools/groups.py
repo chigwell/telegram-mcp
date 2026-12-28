@@ -332,7 +332,7 @@ async def get_participants(
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        entity = await resolve_entity(chat_id, cl)
+        entity = await resolve_input_entity(chat_id, cl)
 
         # Skip the prefix without retaining it. Basic groups can ignore limit,
         # so explicitly stop once one extra participant proves a next page.
@@ -1923,7 +1923,7 @@ async def get_recent_actions(chat_id: Union[int, str], account: Optional[str] = 
     try:
         cl = get_client(account)
         await ensure_connected(cl)
-        entity = await resolve_entity(chat_id, cl)
+        entity = await resolve_input_entity(chat_id, cl)
         result = await cl(
             functions.channels.GetAdminLogRequest(
                 channel=entity,
