@@ -853,7 +853,8 @@ async def edit_forum_topic(
         closed: True closes the topic, False reopens it.
         hidden: True hides the General topic, False shows it (General topic only).
 
-    Returns a JSON result with chat_id, topic_id and the fields that were changed.
+    Returns a JSON result with chat_id, topic_id and the fields that were changed
+    (icon_emoji_id as a string).
     """
     changes = {
         "title": title,
@@ -885,6 +886,8 @@ async def edit_forum_topic(
             functions.messages.EditForumTopicRequest(peer=entity, topic_id=topic_id, **changes)
         )
 
+        if "icon_emoji_id" in changes:
+            changes["icon_emoji_id"] = str(changes["icon_emoji_id"])
         record = {"chat_id": get_marked_id(entity), "topic_id": topic_id, **changes}
         return format_tool_result([record])
     except Exception as e:

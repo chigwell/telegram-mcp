@@ -149,6 +149,20 @@ def parse_large_id(value: Union[int, str]) -> int:
     return int(str(value).strip().strip("\"'"))
 
 
+def stringify_large_ints(data: Any) -> Any:
+    """Copy a raw Telegram dump with every integer of 2^53 or more as a string.
+
+    For to_dict() output, where the 64-bit fields are not picked one by one.
+    """
+    if isinstance(data, dict):
+        return {key: stringify_large_ints(value) for key, value in data.items()}
+    if isinstance(data, list):
+        return [stringify_large_ints(value) for value in data]
+    if isinstance(data, int) and abs(data) >= 2**53:
+        return str(data)
+    return data
+
+
 def get_marked_id(entity: Any) -> int:
     """Return a Telethon-compatible marked ID for an entity."""
     if isinstance(entity, (Channel, ChannelForbidden)):

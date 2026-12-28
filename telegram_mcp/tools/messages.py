@@ -580,7 +580,8 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
 
     grouped_id = getattr(msg, "grouped_id", None)
     if grouped_id:
-        d["grouped_id"] = grouped_id  # album: messages sharing one grouped_id form a single group
+        # Messages sharing one grouped_id form an album. A string: it goes past 2^53.
+        d["grouped_id"] = str(grouped_id)
 
     topic_id = message_topic_id(msg, forum)
     if topic_id:
