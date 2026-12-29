@@ -652,6 +652,11 @@ async def test_title_utf16_boundary(client):
         {"color": 8},
         {"exclude_archived": "false"},
         {"title_entities": [{"_": "GetDialogFiltersRequest"}]},
+        {
+            "title_entities": [
+                {"_": "MessageEntityCustomEmoji", "offset": 0, "length": 2, "document_id": "x"}
+            ]
+        },
     ],
 )
 async def test_invalid_patch_never_writes(client, patch):
@@ -947,3 +952,15 @@ async def test_chat_updates_preserve_folder_metadata(client, shared, action):
     after = updated.to_dict()
     for key in before.keys() - {"include_peers", "pinned_peers"}:
         assert after[key] == before[key]
+
+
+@pytest.mark.asyncio
+async def test_javascript_client_restores_a_custom_emoji_title(client, javascript_client):
+    emoji = types.MessageEntityCustomEmoji(offset=0, length=2, document_id=5390871221226233431)
+    client.filters[1].title = types.TextWithEntities("🙂", [emoji])
+
+    definition = (await javascript_client("get_folder_snapshot"))["folders"][1]["definition"]
+    await javascript_client("update_folder", folder_id=2, patch={**definition, "color": 1})
+
+    assert client.updates[0].filter.title == types.TextWithEntities("🙂", [emoji])
+    assert definition["title_entities"][0]["document_id"] == "5390871221226233431"

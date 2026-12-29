@@ -197,3 +197,12 @@ def test_poll_question_and_answers_are_part_of_the_record():
         "question": "Which model?",
         "answers": ["Qwen", "Gemma"],
     }
+
+
+@pytest.mark.asyncio
+async def test_album_id_reaches_a_javascript_client_intact(client, javascript_client):
+    client.get_messages.return_value = [_post(grouped_id=13987654321098765)]
+
+    result = await javascript_client("get_history", chat_id=MARKED_CHANNEL_ID)
+
+    assert result["results"][0]["grouped_id"] == "13987654321098765"

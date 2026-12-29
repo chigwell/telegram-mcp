@@ -570,3 +570,14 @@ async def test_set_forum_layout_sidebar_implies_tabs(monkeypatch):
     assert request.tabs is True
     assert request.sidebar is True
     assert entity.forum_tabs is True
+
+
+@pytest.mark.asyncio
+async def test_edit_forum_topic_reports_the_icon_id_as_a_string(monkeypatch, javascript_client):
+    _patch_client(monkeypatch, _supergroup(forum=True), RecordingClient())
+
+    result = await javascript_client(
+        "edit_forum_topic", chat_id=12345, topic_id=42, icon_emoji_id="5390871221226233431"
+    )
+
+    assert result["results"][0]["icon_emoji_id"] == "5390871221226233431"
