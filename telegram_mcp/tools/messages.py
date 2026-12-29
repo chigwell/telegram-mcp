@@ -3331,6 +3331,11 @@ async def report_spam(chat_id: Union[int, str], account: Optional[str] = None) -
         return log_and_format_error("report_spam", e, chat_id=chat_id)
 
 
+# Telegram deletes a long history in batches: a positive offset in the
+# AffectedHistory result means the same request has to be sent again.
+_DELETE_HISTORY_MAX_BATCHES = 100
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Delete Chat History",
@@ -3348,33 +3353,45 @@ async def delete_chat_history(
     """
     Clear the full message history of a chat.
 
+    Telegram deletes a long history in batches; the request is repeated until
+    nothing is left. If the result says more remain, call the tool again.
+
     Args:
         chat_id: Chat ID or username.
         max_id: Delete messages up to this ID; 0 deletes all messages (default).
         revoke: If True, delete for both parties (default False = only for you).
     """
+    scope = "for both parties" if revoke else "for you"
+    pts_count = batches = 0
     try:
         cl = get_client(account)
         await ensure_connected(cl)
         entity = await resolve_entity(chat_id, cl)
-        result = await cl(
-            functions.messages.DeleteHistoryRequest(peer=entity, max_id=max_id, revoke=revoke)
-        )
-        pts_count = getattr(result, "pts_count", 0)
-        offset = getattr(result, "offset", 0)
-        scope = "for both parties" if revoke else "for you"
+        while batches < _DELETE_HISTORY_MAX_BATCHES:
+            result = await cl(
+                functions.messages.DeleteHistoryRequest(peer=entity, max_id=max_id, revoke=revoke)
+            )
+            batches += 1
+            pts_count += getattr(result, "pts_count", 0)
+            offset = getattr(result, "offset", 0)
+            if offset <= 0:
+                break
+        state = "partly cleared" if offset > 0 else "cleared"
         record_audit_event(
             tool="delete_chat_history",
             chat_id=chat_id,
-            outcome=f"cleared {scope} (pts_count={pts_count}, offset={offset})",
+            outcome=f"{state} {scope} (pts_count={pts_count}, offset={offset})",
             account=account,
             revoke=revoke,
             extra={"max_id": max_id, "pts_count": pts_count, "offset": offset},
         )
-        return (
-            f"Chat {chat_id} history cleared {scope}: "
+        reply = (
+            f"Chat {chat_id} history {state} {scope}: "
             f"{pts_count} messages deleted (offset={offset})."
         )
+        if offset > 0:
+            reply += " More messages remain: call delete_chat_history again to continue."
+        return reply
     except telethon.errors.rpcerrorlist.ChatAdminRequiredError:
         record_audit_event(
             tool="delete_chat_history",
@@ -3385,22 +3402,30 @@ async def delete_chat_history(
             extra={"max_id": max_id},
         )
         return "Cannot delete chat history: admin privileges are required."
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
         record_audit_event(
             tool="delete_chat_history",
             chat_id=chat_id,
-            outcome=f"error: {type(e).__name__}",
+            outcome=f"{'partial' if batches else 'error'}: {type(e).__name__}",
             account=account,
             revoke=revoke,
-            extra={"max_id": max_id},
+            extra={"max_id": max_id, "pts_count": pts_count},
         )
-        return log_and_format_error(
+        if isinstance(e, asyncio.CancelledError):
+            raise
+        reply = log_and_format_error(
             "delete_chat_history",
             e,
             chat_id=chat_id,
             max_id=max_id,
             revoke=revoke,
         )
+        if batches:
+            reply += (
+                f" {pts_count} messages were already deleted {scope}."
+                " Check the chat before retrying."
+            )
+        return reply
 
 
 async def _delete_message_batch(cl, entity, message_ids, revoke):

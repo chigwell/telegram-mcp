@@ -1,6 +1,8 @@
 """Tests for local audit logging of destructive message operations (Closes #321)."""
 
+import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -174,3 +176,56 @@ async def test_delete_chat_history_admin_refusal_audit(audit_log, mock_telethon)
     entry = json.loads(lines[0])
     assert entry["tool"] == "delete_chat_history"
     assert entry["outcome"] == "refused: ChatAdminRequiredError"
+
+
+def _affected(pts_count, offset):
+    return SimpleNamespace(pts=1, pts_count=pts_count, offset=offset)
+
+
+@pytest.mark.asyncio
+async def test_delete_chat_history_repeats_until_nothing_is_left(audit_log, mock_telethon):
+    """A positive AffectedHistory offset means the same request has to be sent again."""
+    mock_telethon.side_effect = [_affected(100, 7), _affected(7, 0)]
+
+    res = await messages.delete_chat_history(chat_id=3003, max_id=900, revoke=True)
+
+    assert res == "Chat 3003 history cleared for both parties: 107 messages deleted (offset=0)."
+    requests = [call.args[0] for call in mock_telethon.await_args_list]
+    assert [(r.max_id, r.revoke) for r in requests] == [(900, True), (900, True)]
+    entry = json.loads(audit_log.read_text(encoding="utf-8"))
+    assert entry["outcome"] == "cleared for both parties (pts_count=107, offset=0)"
+
+
+@pytest.mark.asyncio
+async def test_delete_chat_history_stops_at_the_batch_cap(audit_log, mock_telethon, monkeypatch):
+    """A history longer than the cap is reported as partly cleared, not as cleared."""
+    monkeypatch.setattr(messages, "_DELETE_HISTORY_MAX_BATCHES", 2, raising=False)
+    mock_telethon.return_value = _affected(100, 7)
+
+    res = await messages.delete_chat_history(chat_id=3003)
+
+    assert mock_telethon.await_count == 2
+    assert "history partly cleared for you: 200 messages deleted (offset=7)" in res
+    assert "call delete_chat_history again" in res
+    entry = json.loads(audit_log.read_text(encoding="utf-8"))
+    assert entry["outcome"].startswith("partly cleared for you")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ConnectionError(), asyncio.CancelledError()])
+async def test_delete_chat_history_reports_a_failure_between_batches(
+    audit_log, mock_telethon, error
+):
+    """Messages already deleted are reported when a later batch fails or is cancelled."""
+    mock_telethon.side_effect = [_affected(100, 7), error]
+
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await messages.delete_chat_history(chat_id=3003)
+    else:
+        res = await messages.delete_chat_history(chat_id=3003)
+        assert "100 messages were already deleted for you" in res
+
+    entry = json.loads(audit_log.read_text(encoding="utf-8"))
+    assert entry["outcome"] == f"partial: {type(error).__name__}"
+    assert entry["extra"] == {"max_id": 0, "pts_count": 100}
