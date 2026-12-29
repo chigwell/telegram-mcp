@@ -5773,7 +5773,7 @@ async def export_chat_history(
             chat_title = (
                 getattr(entity, "title", None)
                 or getattr(entity, "username", None)
-                or f"{getattr(entity, 'first_name', '')} {getattr(entity, 'last_name', '')}".strip()
+                or person_name(entity).strip()
                 or str(numeric_id)
             )
 

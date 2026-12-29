@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from telethon.tl import types
 
 from telegram_mcp import runtime
 from telegram_mcp.tools import messages
@@ -299,3 +300,36 @@ async def test_export_chat_history_passes_numeric_string_id_to_resolver_as_int(
 
     assert seen == [1008]
     assert res["messages_exported"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "names, expected",
+    [
+        ({"first_name": "Alice"}, "Alice"),
+        ({"last_name": "Smith"}, "Smith"),
+        ({"first_name": "Alice", "last_name": "Smith"}, "Alice Smith"),
+        ({"first_name": " Alice\n", "last_name": " "}, "Alice"),
+        ({"first_name": " "}, "1001"),
+        ({"deleted": True}, "Deleted Account"),
+        ({}, "1001"),
+        ({"first_name": "Alice", "username": "alice"}, "alice"),
+    ],
+)
+async def test_export_titles_a_private_chat_without_none(monkeypatch, tmp_path, names, expected):
+    # Telegram omits missing name parts, so a user has them as None, not as "".
+    user = types.User(id=1001, **names)
+    client = FakeChatHistoryClient(messages_by_chat={1001: [_fake_message(1)]})
+    _patch_export(monkeypatch, client, tmp_path)
+
+    async def resolve_user(raw_id, cl):
+        return user
+
+    monkeypatch.setattr(messages, "resolve_entity", resolve_user)
+    out = tmp_path / "history.json"
+
+    result = await messages.export_chat_history(chat_id=1001, output_path=str(out))
+
+    assert _summary(result)["messages_exported"] == 1
+    chat_data = json.loads(out.read_text(encoding="utf-8"))["chats"]["1001"]
+    assert chat_data["chat_title"] == expected
