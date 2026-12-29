@@ -2438,12 +2438,7 @@ def format_entity(entity) -> Dict[str, Any]:
         if getattr(entity, "username", None):
             result["username"] = entity.username
     elif hasattr(entity, "first_name"):
-        name_parts = []
-        if entity.first_name:
-            name_parts.append(entity.first_name)
-        if hasattr(entity, "last_name") and entity.last_name:
-            name_parts.append(entity.last_name)
-        result["name"] = sanitize_name(" ".join(name_parts))
+        result["name"] = sanitize_name(person_name(entity))
         result["type"] = "user"
         if hasattr(entity, "username") and entity.username:
             result["username"] = entity.username
