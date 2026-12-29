@@ -9,7 +9,9 @@ import pytest
 import telethon.errors.rpcerrorlist
 from telethon.tl import types
 
-from telegram_mcp import audit
+from telegram_mcp import audit, runtime
+from telegram_mcp.floodgate.flood_breaker import FloodCircuitBreaker
+from telegram_mcp.floodgate.rate_limit_gate import TelegramRateLimitGate
 from telegram_mcp.tools import messages
 
 
@@ -152,7 +154,7 @@ async def test_delete_chat_history_audit(audit_log, mock_telethon):
     mock_telethon.return_value = mock_res
 
     res = await messages.delete_chat_history(chat_id=3003, max_id=0, revoke=True, account="userA")
-    assert "100 messages deleted" in res
+    assert "1 request done, nothing remains (pts_count=100, offset=0)" in res
 
     lines = audit_log.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 1
@@ -189,7 +191,11 @@ async def test_delete_chat_history_repeats_until_nothing_is_left(audit_log, mock
 
     res = await messages.delete_chat_history(chat_id=3003, max_id=900, revoke=True)
 
-    assert res == "Chat 3003 history cleared for both parties: 107 messages deleted (offset=0)."
+    # pts_count counts Telegram's events, so it is not presented as a number of messages.
+    assert res == (
+        "Chat 3003 history cleared for both parties: 2 requests done, "
+        "nothing remains (pts_count=107, offset=0)."
+    )
     requests = [call.args[0] for call in mock_telethon.await_args_list]
     assert [(r.max_id, r.revoke) for r in requests] == [(900, True), (900, True)]
     entry = json.loads(audit_log.read_text(encoding="utf-8"))
@@ -205,14 +211,57 @@ async def test_delete_chat_history_stops_at_the_batch_cap(audit_log, mock_teleth
     res = await messages.delete_chat_history(chat_id=3003)
 
     assert mock_telethon.await_count == 2
-    assert "history partly cleared for you: 200 messages deleted (offset=7)" in res
-    assert "call delete_chat_history again" in res
+    assert "history partly cleared for you: 2 requests done, more remains" in res
+    assert "(pts_count=200, offset=7)" in res
+    assert "Call delete_chat_history again" in res
     entry = json.loads(audit_log.read_text(encoding="utf-8"))
     assert entry["outcome"].startswith("partly cleared for you")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [ConnectionError(), asyncio.CancelledError()])
+async def test_delete_chat_history_paces_batches_with_the_local_budget(
+    audit_log, mock_telethon, monkeypatch
+):
+    """Each request takes one channel_lifecycle slot, and a spent budget stops the loop."""
+    now = [0.0]
+    gate = TelegramRateLimitGate(time_func=lambda: now[0], jitter_func=lambda low, high: 0.0)
+    monkeypatch.setattr(runtime, "_floodgate_gate", gate)
+    monkeypatch.setattr(runtime, "_floodgate_breaker", FloodCircuitBreaker())
+    mock_telethon.return_value = _affected(100, 7)
+
+    async def clear():
+        return await messages.delete_chat_history(chat_id=3003, account="userA")
+
+    first = await clear()
+    assert mock_telethon.await_count == 3
+    assert "partly cleared for you: 3 requests done, more remains" in first
+    assert "local pacing requires waiting 5.0 minutes" in first
+    assert json.loads(audit_log.read_text(encoding="utf-8"))["extra"]["batches"] == 3
+
+    assert "FloodGate" in await clear()
+    assert mock_telethon.await_count == 3
+
+    now[0] = 301.0
+    await clear()
+    assert mock_telethon.await_count == 6
+
+    # A history that needs one request still costs one slot.
+    now[0] = 602.0
+    mock_telethon.return_value = _affected(5, 0)
+    replies = [await clear() for _ in range(4)]
+    assert mock_telethon.await_count == 9
+    assert "FloodGate" in replies[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionError(),
+        asyncio.CancelledError(),
+        telethon.errors.rpcerrorlist.ChatAdminRequiredError(request=None),
+    ],
+)
 async def test_delete_chat_history_reports_a_failure_between_batches(
     audit_log, mock_telethon, error
 ):
@@ -224,8 +273,11 @@ async def test_delete_chat_history_reports_a_failure_between_batches(
             await messages.delete_chat_history(chat_id=3003)
     else:
         res = await messages.delete_chat_history(chat_id=3003)
-        assert "100 messages were already deleted for you" in res
+        assert (
+            "partly cleared for you: 1 request done before this, more remains (pts_count=100)"
+        ) in res
+        assert ("admin privileges are required" in res) == ("ChatAdmin" in type(error).__name__)
 
     entry = json.loads(audit_log.read_text(encoding="utf-8"))
     assert entry["outcome"] == f"partial: {type(error).__name__}"
-    assert entry["extra"] == {"max_id": 0, "pts_count": 100}
+    assert entry["extra"] == {"max_id": 0, "batches": 1, "pts_count": 100}
