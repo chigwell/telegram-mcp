@@ -556,7 +556,7 @@ async def _folder_chats(peers, cl, include_username=False):
             chat_info = {
                 "id": get_marked_id(entity),
                 "name": sanitize_name(
-                    getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
+                    getattr(entity, "title", None) or person_name(entity) or "Unknown"
                 ),
                 "type": get_entity_type(entity),
             }

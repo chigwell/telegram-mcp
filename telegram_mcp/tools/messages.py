@@ -4321,9 +4321,7 @@ async def search_global(
                 continue
             if not in_allowed_topics(msg, get_allowed_topics(chat_id, chat)):
                 continue
-            chat_name = (
-                getattr(chat, "title", None) or getattr(chat, "first_name", "") or str(chat_id)
-            )
+            chat_name = getattr(chat, "title", None) or person_name(chat) or str(chat_id)
             records.append(
                 {
                     "chat_name": sanitize_name(chat_name),
