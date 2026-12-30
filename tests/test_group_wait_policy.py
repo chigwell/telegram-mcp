@@ -295,3 +295,29 @@ async def test_messages_stay_in_order_while_a_group_is_looked_up(group_policy):
     records = events._pending_group_msgs[("main", GROUP_ID)]
     assert [record["message_id"] for record in records] == [1, 2, 3]
     assert client.asked == [100]
+
+
+@pytest.mark.asyncio
+async def test_messages_stay_in_order_after_a_group_is_looked_up(group_policy):
+    client = _GroupClient(GROUP)
+    group_policy(client, blocked="@other")
+
+    async def receive_when_the_lookup_is_over(message):
+        while not (events._group_lookups and events._group_lookups["main", GROUP_ID][1].done()):
+            await asyncio.sleep(0)
+        await events._on_new_incoming(message, "main")
+
+    await asyncio.gather(
+        receive_when_the_lookup_is_over(_group_message(GROUP, 3)),
+        *(events._on_new_incoming(_group_message(MIN_GROUP, n), "main") for n in (1, 2)),
+    )
+    later = [_group_message(chat, n) for n, chat in enumerate((MIN_GROUP, GROUP, None, GROUP), 4)]
+    await asyncio.gather(*(events._on_new_incoming(m, "main") for m in later))
+
+    records = events._pending_group_msgs[("main", GROUP_ID)]
+    assert [record["message_id"] for record in records] == [1, 2, 3, 4, 5, 6, 7]
+
+    key, (_, lookup) = events._group_lookups.popitem()
+    events._group_lookups[key] = (0.0, lookup)
+    await events._on_new_incoming(_group_message(GROUP, 8), "main")
+    assert client.asked == [100]  # A complete group needs no new lookup.

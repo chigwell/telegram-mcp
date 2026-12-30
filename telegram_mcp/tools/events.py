@@ -269,15 +269,18 @@ async def _known_group(event, account: Optional[str]) -> Optional[Any]:
     now = time.monotonic()
     complete = policy_lookup.is_complete(event.chat, event.chat_id)
     valid_until, lookup = _group_lookups.get(key, (0.0, None))
-    if complete and (lookup is None or lookup.done()):
+    if complete and lookup is None:
         return event.chat
     # A reconnect cancels the request that is under way, and the lookup with it.
-    if lookup is None or lookup.cancelled() or (lookup.done() and valid_until <= now):
+    if not complete and (
+        lookup is None or lookup.cancelled() or (lookup.done() and valid_until <= now)
+    ):
         peer = event.input_chat
         if not isinstance(peer, InputPeerChannel) or utils.get_peer_id(peer) != event.chat_id:
             peer = event.chat_id
         lookup = asyncio.create_task(_look_up_group(get_client(account), peer, account))
         _group_lookups[key] = (now + _GROUP_LOOKUP_SECONDS, lookup)
+    # Also when the lookup is over: messages that waited for it may not have gone on yet.
     await asyncio.wait([lookup])
     if complete:
         return event.chat  # Waited only to stay behind earlier messages of the group.
