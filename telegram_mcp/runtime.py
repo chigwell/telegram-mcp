@@ -105,6 +105,7 @@ from sanitize import (
     sanitize_name,
 )
 from sanitize import (  # noqa: F401 - shared helpers exported to tool modules
+    hidden_text,
     sanitize_dict,
     format_tool_result,
 )

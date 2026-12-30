@@ -137,6 +137,20 @@ def sanitize_user_content(
     return result
 
 
+# Region flags (England, Scotland, US states) are spelled with invisible tag letters.
+_FLAG_TAGS = re.compile("\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{4,6}\U000e007f")
+
+
+def hidden_text(text: str) -> str:
+    """Words spelled with Unicode tag characters, "" when there are none.
+
+    U+E0020-U+E007E are an invisible copy of ASCII: people see nothing, a model can
+    read them. sanitize_user_content drops them, this says what was dropped.
+    """
+    tags = re.findall("[\U000e0020-\U000e007e]", _FLAG_TAGS.sub("", text))
+    return "".join(chr(ord(ch) - 0xE0000) for ch in tags)
+
+
 def sanitize_name(text: Optional[str], max_length: int = 256) -> str:
     """Sanitize a display name (username, chat title, sender name).
 
