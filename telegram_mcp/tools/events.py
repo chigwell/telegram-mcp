@@ -30,6 +30,7 @@ from typing_extensions import TypedDict
 
 from telethon import events as _events
 from telethon import utils
+from telethon.tl.types import PeerChannel
 
 from telegram_mcp.account_labels import canonical_account_label
 from telegram_mcp.runtime import *  # mcp, clients, ToolAnnotations, log_and_format_error
@@ -242,10 +243,27 @@ async def _on_new_incoming(event, account: Optional[str] = None) -> None:
         if getattr(sender, "is_self", False) or getattr(event.message, "out", False):
             return
         chat_id = event.chat_id
-        if (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()) and not is_chat_allowed(
-            chat_id, sender
-        ):
-            return
+        if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+            chat = sender
+            if not event.is_private:
+                # The policies name the group, not the person who writes in it.
+                if is_chat_blocked(None, sender):
+                    return
+                chat = event.chat
+                if chat is None and utils.resolve_id(chat_id)[1] is PeerChannel:
+                    # Only a username rule needs the entity; basic groups have no username.
+                    allowed = get_effective_allowed_chat_ids() or set()
+                    blocked_names = any(isinstance(x, str) for x in get_blocked_chat_ids())
+                    allowed_names = any(isinstance(x, str) for x in allowed)
+                    if blocked_names or (allowed_names and not is_chat_allowed(chat_id)):
+                        try:
+                            chat = await event.get_chat()
+                        except Exception:
+                            pass
+                        if chat is None and blocked_names:
+                            return
+            if not is_chat_allowed(chat_id, chat):
+                return
         if not event.is_private:
             _enqueue_group_message(event, sender, account)
             _get_activity_event().set()
