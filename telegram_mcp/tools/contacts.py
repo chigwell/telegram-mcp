@@ -30,13 +30,14 @@ def _contact_records(users):
     return records
 
 
-async def _contact_id_is_visible(contact_id, cl, resolve_usernames):
+async def _contact_id_is_visible(contact_id, cl, resolve_usernames, hide_unresolved=False):
     entity = None
     if resolve_usernames:
         try:
             entity = await resolve_entity(contact_id, cl)
         except Exception:
-            pass
+            if hide_unresolved:
+                return False
     return is_chat_allowed(contact_id, entity)
 
 
@@ -932,6 +933,19 @@ async def list_contact_aliases(account: Optional[str] = None) -> str:
     """
     try:
         aliases = load_aliases()
+        contact_ids = {record["id"] for record in aliases.values()}
+        # Aliases store no username, so a rule that names one needs a lookup. Without an
+        # answer a username in the blocklist cannot be ruled out, so the contact is left out.
+        blocked_names = any(isinstance(rule, str) for rule in get_blocked_chat_ids())
+        allowed_names = any(isinstance(r, str) for r in get_effective_allowed_chat_ids() or ())
+        by_username = blocked_names or allowed_names
+        cl = get_client(account) if contact_ids and by_username else None
+        shown = {
+            cid
+            for cid in contact_ids
+            if await _contact_id_is_visible(cid, cl, by_username, hide_unresolved=blocked_names)
+        }
+        aliases = {key: record for key, record in aliases.items() if record["id"] in shown}
         if not aliases:
             return "No aliases saved."
         by_contact: Dict[int, Dict[str, Any]] = {}
