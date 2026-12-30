@@ -309,6 +309,42 @@ def test_phone_login_gives_up_after_three_invalid_codes(monkeypatch):
     assert [call["code"] for call in client.code_calls] == ["00000", "00001", "00002"]
 
 
+class _BotClient(_PhoneClient):
+    def __init__(self, error=None):
+        super().__init__()
+        self.error = error
+        self.bot_tokens = []
+
+    def sign_in(self, *, bot_token):
+        self.bot_tokens.append(bot_token)
+        if self.error:
+            raise self.error
+        self._authorized = True
+
+
+def test_phone_login_signs_in_with_a_bot_token_without_requesting_a_code(monkeypatch):
+    client = _BotClient()
+    monkeypatch.setattr("builtins.input", lambda _prompt="": " 123456:ABC-DEF ")
+
+    session_string_generator._phone_login(client)
+
+    assert client.phone is None  # no login code was requested
+    assert client.bot_tokens == ["123456:ABC-DEF"]
+
+
+def test_phone_login_hides_the_bot_token_when_sign_in_fails(monkeypatch, capsys):
+    client = _BotClient(error=ValueError("bad token 123456:ABC-DEF"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "123456:ABC-DEF")
+
+    with pytest.raises(SystemExit):
+        session_string_generator._phone_login(client)
+
+    captured = capsys.readouterr()
+    assert "Bot sign-in failed: ValueError" in captured.out
+    assert "ABC-DEF" not in captured.out + captured.err
+    assert client.disconnected is True
+
+
 def _bytes_stdout(encoding):
     """A strict TextIOWrapper standing in for a redirected console stream."""
     return io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict", write_through=True)

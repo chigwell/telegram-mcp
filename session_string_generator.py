@@ -176,6 +176,17 @@ def _code_delivery_hint(sent) -> str:
 def _phone_login(client: TelegramClient) -> None:
     phone = input("Please enter your phone (or bot token): ")
 
+    if ":" in phone:
+        # As in Telethon's start(): only a bot token contains a colon, and it needs no code.
+        try:
+            client.sign_in(bot_token=phone.strip())
+        except Exception as e:
+            # The error text could repeat the token, so name only the error type.
+            print(f"\nBot sign-in failed: {type(e).__name__}")
+            client.disconnect()
+            sys.exit(1)
+        return
+
     try:
         sent = client.send_code_request(phone)
     except errors.FloodWaitError as e:
