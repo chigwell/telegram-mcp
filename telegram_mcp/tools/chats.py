@@ -1429,7 +1429,7 @@ async def resolve_username(username: str, account: Optional[str] = None) -> str:
         if (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()) and not is_chat_allowed(
             peer_id, entity
         ):
-            return check_chat_access(peer_id, entity)
+            return check_chat_access(peer_id, entity, shown_as=clean_user)
         if users:
             u = users[0]
             entity_info.update(
