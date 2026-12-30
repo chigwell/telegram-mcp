@@ -2007,16 +2007,24 @@ def is_chat_allowed(chat_identifier: Any, entity: Any = None) -> bool:
     return False
 
 
-def check_chat_access(chat_identifier: Any, entity: Any = None) -> Optional[str]:
-    """Return an error message if chat access is restricted, or None if allowed."""
+def check_chat_access(
+    chat_identifier: Any, entity: Any = None, shown_as: Optional[str] = None
+) -> Optional[str]:
+    """Return an error message if chat access is restricted, or None if allowed.
+
+    The message names the chat the way the caller did: by the alias or title an ID was
+    resolved from, or by ``shown_as``. The ID of a restricted chat must not appear in it
+    unless the caller gave that ID.
+    """
+    shown = shown_as or alias_wording(chat_identifier) or chat_identifier
     if _chat_policy_action.get() is None and is_chat_blocked(chat_identifier, entity):
         return (
-            f"Access to chat '{chat_identifier}' is restricted by privacy policy "
+            f"Access to chat '{shown}' is restricted by privacy policy "
             "(TELEGRAM_BLOCKED_CHAT_IDS)."
         )
     if not is_chat_allowed(chat_identifier, entity):
         return (
-            f"Access to chat '{chat_identifier}' is restricted by privacy policy "
+            f"Access to chat '{shown}' is restricted by privacy policy "
             "(TELEGRAM_ALLOWED_CHAT_IDS)."
         )
     return None
@@ -3362,8 +3370,11 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
         if is_chat_blocked(resolved_id, policy_entity) or is_chat_blocked(identifier):
             redaction = _chat_policy_action.get()
             if redaction is None:
+                # Some tools return this message as it is.
+                shown_as = alias_wording(original) or str(original)
                 raise ChatAccessDeniedError(
-                    check_chat_access(resolved_id, policy_entity) or check_chat_access(identifier)
+                    check_chat_access(resolved_id, policy_entity, shown_as=shown_as)
+                    or check_chat_access(identifier, shown_as=shown_as)
                 )
             redaction[0] = True
         if allowlist_applies:

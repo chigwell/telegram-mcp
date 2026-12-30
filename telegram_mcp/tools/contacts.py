@@ -874,7 +874,7 @@ async def set_contact_alias(
         if (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()) and not is_chat_allowed(
             target, entity
         ):
-            return check_chat_access(target, entity)
+            return check_chat_access(target, entity, shown_as=chat_id)
         formatted = format_entity(entity)
 
         def _store(aliases):
