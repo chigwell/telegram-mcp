@@ -615,7 +615,7 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
                 title = getattr(chat, "title", None) or _peer_person_name(chat)
                 if title:
                     finfo["from_chat"] = sanitize_name(title)
-                uname = getattr(chat, "username", None)
+                uname = public_username(chat)
                 if uname:
                     finfo["from_username"] = uname
             fwd_chat_id = getattr(fo, "chat_id", None)
@@ -4458,7 +4458,7 @@ async def search_public_posts(
                 is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
             ) and not is_chat_allowed(chat_id, chat):
                 continue
-            username = getattr(chat, "username", None)
+            username = public_username(chat)
             records.append(
                 {
                     "chat_name": sanitize_name(getattr(chat, "title", None) or str(chat_id)),

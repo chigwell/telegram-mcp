@@ -14,7 +14,7 @@ def _participant_record(participant) -> dict:
         "id": participant.id,
         "name": sanitize_name(person_name(participant)),
     }
-    username = getattr(participant, "username", None)
+    username = public_username(participant)
     if username:
         record["username"] = sanitize_name(username)
     return record
@@ -1694,8 +1694,8 @@ async def _export_invite_link(cl, entity) -> str:
 
 async def _existing_invite_link(cl, entity) -> Optional[str]:
     """The public link of a chat, or the invite link in its full info."""
-    if getattr(entity, "username", None):
-        return f"https://t.me/{entity.username}"
+    if username := public_username(entity):
+        return f"https://t.me/{username}"
     if isinstance(entity, Channel):
         full = await cl(functions.channels.GetFullChannelRequest(channel=entity))
     elif isinstance(entity, Chat):

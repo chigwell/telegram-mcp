@@ -261,7 +261,7 @@ async def _on_new_incoming(event, account: Optional[str] = None) -> None:
                 "first_id": msg_id,
                 "last_id": msg_id,
                 "name": utils.get_display_name(sender) or str(chat_id),
-                "username": getattr(sender, "username", None),
+                "username": public_username(sender),
             }
         else:
             # Handlers for the same chat can interleave across the get_sender()
@@ -287,7 +287,7 @@ def _enqueue_group_message(event, sender, account: Optional[str]) -> None:
         "message_id": msg.id,
         "sender_id": getattr(sender, "id", None),
         "sender": sanitize_name(utils.get_display_name(sender) or str(event.chat_id)),
-        "username": getattr(sender, "username", None),
+        "username": public_username(sender),
         "text": sanitize_user_content(getattr(msg, "message", None) or "", max_length=500),
         "reply_to": reply_to,
         "date": date.isoformat() if date is not None else None,

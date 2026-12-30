@@ -1096,8 +1096,8 @@ async def list_chats(
 
             record["type"] = get_entity_type(entity)
 
-            if hasattr(entity, "username") and entity.username:
-                record["username"] = entity.username
+            if username := public_username(entity):
+                record["username"] = username
 
             # Add unread count if available
             unread_count = getattr(dialog, "unread_count", 0) or 0
@@ -1208,8 +1208,8 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
         if hasattr(entity, "title"):
             record["title"] = sanitize_name(entity.title)
             record["type"] = get_entity_type(entity)
-            if hasattr(entity, "username") and entity.username:
-                record["username"] = entity.username
+            if username := public_username(entity):
+                record["username"] = username
 
             # Fetch participants count reliably
             try:
@@ -1221,8 +1221,8 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
         elif is_user:
             record["name"] = sanitize_name(person_name(entity))
             record["type"] = get_entity_type(entity)
-            if entity.username:
-                record["username"] = entity.username
+            if username := public_username(entity):
+                record["username"] = username
             if entity.phone:
                 record["phone"] = entity.phone
             record["bot"] = bool(entity.bot)
@@ -1519,7 +1519,7 @@ async def get_full_chat(chat_id: Union[int, str], account: Optional[str] = None)
         result = {
             "id": get_marked_id(chat) if chat else None,
             "title": sanitize_name(getattr(chat, "title", None)) if chat else None,
-            "username": getattr(chat, "username", None) if chat else None,
+            "username": public_username(chat),
             "about": sanitize_user_content(
                 getattr(full_chat, "about", None) or "", max_length=1024
             ),
@@ -1694,8 +1694,8 @@ async def get_common_chats(
             if hasattr(chat, "title") and chat.title:
                 line += f", Title: {sanitize_name(chat.title)}"
             line += f", Type: {get_entity_type(chat)}"
-            if hasattr(chat, "username") and chat.username:
-                line += f", Username: @{chat.username}"
+            if username := public_username(chat):
+                line += f", Username: @{username}"
             lines.append(line)
 
         return "\n".join(lines)

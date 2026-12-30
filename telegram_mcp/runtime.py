@@ -2447,13 +2447,13 @@ def format_entity(entity) -> Dict[str, Any]:
         result["name"] = sanitize_name(entity.title)
         # Supergroups are Channel objects too, so the class alone does not tell them apart.
         result["type"] = get_entity_filter_type(entity) or "channel"
-        if getattr(entity, "username", None):
-            result["username"] = entity.username
+        if username := public_username(entity):
+            result["username"] = username
     elif hasattr(entity, "first_name"):
         result["name"] = sanitize_name(person_name(entity))
         result["type"] = "user"
-        if hasattr(entity, "username") and entity.username:
-            result["username"] = entity.username
+        if username := public_username(entity):
+            result["username"] = username
         if hasattr(entity, "phone") and entity.phone:
             result["phone"] = entity.phone
 
@@ -3430,6 +3430,21 @@ def person_name(entity) -> str:
     return name
 
 
+def public_username(entity) -> Optional[str]:
+    """The username to show for a user or chat, and to build its t.me links with.
+
+    With a collectible username Telegram leaves ``username`` empty and lists every
+    name in ``usernames``, the main one first (https://core.telegram.org/api/fragment).
+    """
+    username = getattr(entity, "username", None)
+    if username:
+        return username
+    for item in getattr(entity, "usernames", None) or ():
+        if getattr(item, "active", False):
+            return item.username
+    return None
+
+
 def get_sender_name(message) -> str:
     """Helper function to get sender name from a message.
 
@@ -3453,7 +3468,7 @@ def get_sender_name(message) -> str:
 def get_sender_username(message) -> Optional[str]:
     """Public @username of the message sender, if any (sanitized)."""
     sender = getattr(message, "sender", None)
-    username = getattr(sender, "username", None) if sender else None
+    username = public_username(sender)
     return sanitize_name(username) if username else None
 
 

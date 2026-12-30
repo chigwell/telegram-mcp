@@ -20,7 +20,7 @@ def _contact_records(users):
             "id": user.id,
             "name": sanitize_name(name),
         }
-        username = getattr(user, "username", "")
+        username = public_username(user)
         if username:
             record["username"] = username
         phone = getattr(user, "phone", "")
@@ -164,11 +164,11 @@ async def get_direct_chat_by_contact(contact_query: str, account: Optional[str] 
             if not contact:
                 continue
             name = person_name(contact)
-            username = getattr(contact, "username", "")
+            usernames = _entity_usernames(contact)
             phone = getattr(contact, "phone", "")
             if (
                 contact_query.lower() in name.lower()
-                or (username and username_query and username_query in username.lower())
+                or (username_query and any(username_query in u for u in usernames))
                 or (phone and phone_query in phone)
             ):
                 found_contacts.append(contact)
@@ -190,8 +190,8 @@ async def get_direct_chat_by_contact(contact_query: str, account: Optional[str] 
                         "chat_id": get_marked_id(dialog.entity),
                         "contact": contact_name,
                     }
-                    if getattr(contact, "username", ""):
-                        record["username"] = contact.username
+                    if username := public_username(contact):
+                        record["username"] = username
                     if dialog.unread_count:
                         record["unread"] = dialog.unread_count
                     records.append(record)
