@@ -137,18 +137,24 @@ def sanitize_user_content(
     return result
 
 
-# Region flags (England, Scotland, US states) are spelled with invisible tag letters.
-_FLAG_TAGS = re.compile("\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{4,6}\U000e007f")
+# The flags of England, Scotland and Wales are spelled with invisible tag letters. They are
+# the only such sequences Unicode recommends, so any other word behind a flag is hidden text.
+_SUBDIVISION_FLAGS = re.compile(
+    "\U0001f3f4(?:%s)\U000e007f"
+    % "|".join(
+        "".join(chr(0xE0000 + ord(ch)) for ch in code) for code in ("gbeng", "gbsct", "gbwls")
+    )
+)
 
 
-def hidden_text(text: str) -> str:
-    """Words spelled with Unicode tag characters, "" when there are none.
+def hidden_character_count(text: str) -> int:
+    """How many letters of text are invisible Unicode tag characters.
 
-    U+E0020-U+E007E are an invisible copy of ASCII: people see nothing, a model can
-    read them. sanitize_user_content drops them, this says what was dropped.
+    U+E0020-U+E007E are an invisible copy of ASCII: people see nothing, a model can read
+    them. sanitize_user_content drops them. Only their number is reported, because the
+    words may be instructions for the model.
     """
-    tags = re.findall("[\U000e0020-\U000e007e]", _FLAG_TAGS.sub("", text))
-    return "".join(chr(ord(ch) - 0xE0000) for ch in tags)
+    return len(re.findall("[\U000e0020-\U000e007e]", _SUBDIVISION_FLAGS.sub("", text)))
 
 
 def sanitize_name(text: Optional[str], max_length: int = 256) -> str:
