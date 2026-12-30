@@ -2479,6 +2479,16 @@ def format_entity(entity) -> Dict[str, Any]:
 RICH_PARSE_MODES = {"rich", "rich_md", "rich_markdown", "rich_html"}
 
 
+def classic_parse_mode(parse_mode: Optional[str]) -> Optional[str]:
+    """Return parse_mode as Telethon takes it.
+
+    Telethon has no 'plain' mode and raises for the word; None keeps the text as written.
+    """
+    if parse_mode and parse_mode.lower() == "plain":
+        return None
+    return parse_mode
+
+
 async def account_is_premium(client) -> bool:
     """Fresh Premium check at call time — Premium can expire or be bought anytime."""
     me = await client.get_me()

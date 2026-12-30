@@ -270,7 +270,7 @@ def _caption_format_kwargs(caption, parse_mode, custom_emojis):
         return {"formatting_entities": entities}, None
     if parse_mode is None:
         return {}, None
-    return {"parse_mode": None if parse_mode.lower() == "plain" else parse_mode}, None
+    return {"parse_mode": classic_parse_mode(parse_mode)}, None
 
 
 class _DownloadLimitExceeded(Exception):
