@@ -79,6 +79,30 @@ async def test_inspect_document_text(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        (b"\xff\xfe" + "Имя\t1".encode("utf-16-le"), "Имя\t1"),
+        (b"\xfe\xff" + "Имя\t1".encode("utf-16-be"), "Имя\t1"),
+        ("Имя\t1".encode("utf-8"), "Имя\t1"),
+        ("\ufeffname".encode("utf-8"), "\ufeffname"),  # a UTF-8 mark is kept, as before
+        ("café".encode("latin-1"), "café"),
+    ],
+)
+async def test_inspect_document_decodes_text(monkeypatch, data, expected):
+    msg = SimpleNamespace(
+        id=34,
+        media=object(),
+        file=SimpleNamespace(name="report.txt", mime_type="text/plain"),
+    )
+    client = MockClient(message=msg, media_bytes=data)
+    monkeypatch.setattr(media, "get_client", lambda account=None: client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value="entity"))
+
+    assert await _inspect_document(123, 34) == expected
+
+
+@pytest.mark.asyncio
 async def test_inspect_document_pdf(monkeypatch):
     pdf_bytes = _make_dummy_pdf()
     msg = SimpleNamespace(

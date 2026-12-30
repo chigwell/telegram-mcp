@@ -2463,8 +2463,10 @@ async def inspect_document(
 
         # 3. If this is a text file (TXT, CSV, JSON, MD, LOG, etc.)
         if is_text:
+            # A UTF-16 byte order mark names the encoding; other text is tried as UTF-8.
+            is_utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
             try:
-                text_content = data.decode("utf-8")
+                text_content = data.decode("utf-16" if is_utf16 else "utf-8")
             except UnicodeDecodeError:
                 text_content = data.decode("latin-1", errors="replace")
             del data
