@@ -1416,9 +1416,8 @@ async def get_scheduled_messages(chat_id: Union[int, str], account: Optional[str
             return f"No scheduled messages in chat {chat_id}."
         lines = [f"Scheduled messages in chat {chat_id} ({len(messages)}):"]
         for msg in messages:
-            preview = sanitize_user_content(getattr(msg, "message", ""), max_length=100).replace(
-                "\n", "\\n"
-            )
+            text = getattr(msg, "message", "") or rich_message_text(msg)
+            preview = sanitize_user_content(text, max_length=100).replace("\n", "\\n")
             date_iso = msg.date.isoformat() if getattr(msg, "date", None) else "unknown"
             line = f"ID: {msg.id} | Scheduled: {date_iso} | Text: {preview}"
             media_label = get_media_label(msg)
