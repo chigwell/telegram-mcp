@@ -5,7 +5,7 @@ import math
 
 from telegram_mcp.runtime import *
 from telegram_mcp import transcription
-from sanitize import MESSAGE_BODY_MAX_LENGTH
+from sanitize import MESSAGE_BODY_MAX_LENGTH, url_field
 from telegram_mcp.keyboards import CALLBACK_KINDS, button_action, keyboard_of
 from telegram_mcp.audit import record_audit_event
 from pydantic import StrictInt
@@ -295,11 +295,12 @@ def _web_preview(msg):
     page = getattr(msg, "web_preview", None)
     if page is None or not getattr(page, "url", None):
         return None
-    preview = {
-        k: sanitize_user_content(v, max_length=2048)
-        for k in ("url", "site_name", "title", "description")
+    preview = url_field(page.url)
+    preview.update(
+        (k, sanitize_user_content(v, max_length=2048))
+        for k in ("site_name", "title", "description")
         if (v := getattr(page, k, None))
-    }
+    )
     mime = getattr(getattr(page, "document", None), "mime_type", None) or ""
     if mime.startswith(("video/", "image/")):
         preview["image"] = mime.split("/")[0]
@@ -929,6 +930,7 @@ async def get_messages(
     with long text shortened. "Message" itself is plain text. "rich" lines list blocks
     too (heading, table, details...), each before what is inside it.
     button_rows says what each button does (kind, url, copied text...).
+    url_omitted replaces a url that cannot be returned exactly.
     web_preview is the link card: image is its picture (download_media saves it),
     image_size and above_text are set only when the author chose them.
     Args:

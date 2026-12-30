@@ -8,8 +8,10 @@ import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
 from telethon.tl import types
 
+from telegram_mcp.keyboards import keyboard_of
 from telegram_mcp.tools import messages
 
 DATE = datetime(2026, 12, 30, tzinfo=timezone.utc)
@@ -130,17 +132,36 @@ def test_each_button_says_what_it_does():
     assert "secret" not in messages.format_message_line(msg)
 
 
-def test_invisible_characters_in_a_url_do_not_reach_the_line():
-    dirty = "https://example.com/\u202ea\u200b"
-    page = types.WebPage(id=1, url=dirty, display_url="example.com", hash=0)
-    button = types.KeyboardInlineButton(text="Site", type=types.InlineButtonTypeUrl(url=dirty))
+def _card_and_button(url):
+    page = types.WebPage(id=1, url=url, display_url="example.com", hash=0)
+    button = types.KeyboardInlineButton(text="Site", type=types.InlineButtonTypeUrl(url=url))
     msg = _msg(
         "menu",
         media=types.MessageMediaWebPage(webpage=page),
         reply_markup=types.ReplyInlineMarkup(rows=[types.KeyboardInlineButtonRow([button])]),
     )
-    assert _part(msg, "web_preview")["url"] == "https://example.com/a"
-    assert _part(msg, "button_rows")[0][0]["url"] == "https://example.com/a"
+    record = messages.message_to_dict(msg)
+    return [
+        _part(msg, "web_preview"),
+        _part(msg, "button_rows")[0][0],
+        record["web_preview"],
+        keyboard_of(msg).buttons[0].record(),
+    ]
+
+
+def test_a_long_signed_url_is_returned_exactly():
+    url = "https://files.example.com/a.mp4?X-Signature=" + "0123456789abcdef" * 300 + "&end=1"
+    for shown in _card_and_button(url):
+        assert shown["url"] == url
+
+
+@pytest.mark.parametrize(
+    "url", ["https://example.com/\u202ea\u200b", "https://example.com/?s=" + "a" * 20000]
+)
+def test_a_url_that_cannot_be_returned_exactly_is_marked(url):
+    for shown in _card_and_button(url):
+        assert "url" not in shown
+        assert shown["url_omitted"]
 
 
 def test_link_card_says_whether_it_has_a_picture():

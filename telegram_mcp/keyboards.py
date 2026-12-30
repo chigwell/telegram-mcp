@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from telethon.tl import types
 
-from sanitize import sanitize_user_content
+from sanitize import sanitize_user_content, url_field
 
 INLINE_KEYBOARD = "inline"
 REPLY_KEYBOARD = "reply"
@@ -103,7 +103,7 @@ def button_action(button_type) -> Dict[str, Any]:
     action = {"kind": kind}
     url = getattr(button_type, "url", None)
     if url:
-        action["url"] = sanitize_user_content(url, max_length=2048)
+        action.update(url_field(url))
     if kind == "callback" and getattr(button_type, "requires_password", False):
         action["requires_password"] = True
     if kind == "switch_inline":
