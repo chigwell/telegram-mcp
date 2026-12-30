@@ -514,15 +514,22 @@ async def test_group_wait_tells_a_reply_from_a_forum_topic(
         assert hit["topic"] == topic
 
 
+MIN_GROUP = types.Channel(id=100, title="G", photo=types.ChatPhotoEmpty(), date=None, min=True)
+FORBIDDEN_GROUP = types.ChannelForbidden(id=100, access_hash=1, title="G")
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chat", [None, MIN_GROUP, FORBIDDEN_GROUP], ids=["no chat", "min", "forbidden"]
+)
 @pytest.mark.parametrize(
     "header, reply_to", [(None, None), (dict(reply_to_msg_id=90), 90)], ids=["plain", "reply"]
 )
-async def test_group_wait_general_topic_without_chat_has_unknown_topic(
-    monkeypatch, header, reply_to
+async def test_group_wait_general_topic_without_complete_chat_has_unknown_topic(
+    monkeypatch, chat, header, reply_to
 ):
-    # Without event.chat, a message in General looks like one in a group without topics.
-    hit = await _wait_for_one(monkeypatch, SUPERGROUP_ID, None, header)
+    # Without the full chat, a message in General looks like one in a group without topics.
+    hit = await _wait_for_one(monkeypatch, SUPERGROUP_ID, chat, header)
 
     assert hit["reply_to"] == reply_to
     assert "topic" in hit

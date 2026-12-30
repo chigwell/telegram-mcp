@@ -298,9 +298,13 @@ def _enqueue_group_message(event, sender, account: Optional[str]) -> None:
     chat = getattr(event, "chat", None)
     forum = getattr(chat, "forum", False) or getattr(header, "forum_topic", False)
     topic_id = message_topic_id(msg, bool(forum))
+    # A min or forbidden chat does not show whether it is a forum either.
+    incomplete = (
+        chat is None or getattr(chat, "min", False) or isinstance(chat, types.ChannelForbidden)
+    )
     if topic_id:
         record["topic"] = topic_id
-    elif chat is None and utils.resolve_id(event.chat_id)[1] is types.PeerChannel:
+    elif incomplete and utils.resolve_id(event.chat_id)[1] is types.PeerChannel:
         # General of a forum or a group without topics; only supergroups can be forums.
         record["topic"] = None
     queue = _pending_group_msgs.setdefault((account, event.chat_id), [])
