@@ -683,6 +683,34 @@ async def test_batch_whole_chat_denial_preserves_cursor_without_history_rpc(clie
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "checkpoints, limit, reason",
+    [
+        (
+            [{"chat_id": index, "after_id": 0} for index in range(21)],
+            50,
+            "checkpoints must contain at most 20 peers.",
+        ),
+        ([{"chat_id": 7, "after_id": 0}], 0, "limit_per_chat must be a positive integer."),
+        ([{"chat_id": 7}], 50, "Each checkpoint requires chat_id and after_id."),
+        ([{"chat_id": 7, "after_id": -1}], 50, "after_id must not be negative."),
+        (
+            [{"chat_id": "@name", "after_id": 1}, {"chat_id": "name", "after_id": 2}],
+            50,
+            "Checkpoints must have non-negative IDs and unique chats.",
+        ),
+    ],
+    ids=["too-many", "limit", "missing-after-id", "negative-after-id", "same-chat-twice"],
+)
+async def test_batch_says_which_argument_is_wrong(client, checkpoints, limit, reason):
+    result = await events.get_messages_after_batch(
+        checkpoints, limit_per_chat=limit, account="test"
+    )
+    assert result == f"{reason} (code: VALIDATION-001)"
+    client.get_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_batch_enforces_peer_limit_and_caps_history_limit(client):
     too_many = [{"chat_id": index, "after_id": 0} for index in range(21)]
     assert "VALIDATION-001" in await events.get_messages_after_batch(too_many, account="test")

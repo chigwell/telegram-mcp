@@ -906,7 +906,10 @@ async def get_messages_after_batch(
     error = _batch_history_validation_error(checkpoints, limit_per_chat)
     if error is not None:
         return log_and_format_error(
-            "get_messages_after_batch", ValidationError(error), prefix="VALIDATION-001"
+            "get_messages_after_batch",
+            ValidationError(error),
+            prefix="VALIDATION-001",
+            user_message=f"{error} (code: VALIDATION-001)",
         )
     limit = min(limit_per_chat, _HISTORY_BATCH_MAX)
     label = (
