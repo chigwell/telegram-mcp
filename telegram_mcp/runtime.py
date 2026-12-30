@@ -3105,6 +3105,9 @@ async def match_dialog_title(reference: str, account: Optional[str] = None) -> O
     Case and runs of whitespace are ignored and nothing looser counts: a near miss
     could name a different chat. Two dialogs with the title also give None, so the
     caller asks the user instead of choosing.
+
+    A basic group that was upgraded to a supergroup does not count: Telegram keeps
+    its dialog under the same title, but new messages go to the supergroup.
     """
     try:
         client = get_client(account)
@@ -3116,6 +3119,7 @@ async def match_dialog_title(reference: str, account: Optional[str] = None) -> O
         get_marked_id(dialog.entity)
         for dialog in await client.get_dialogs()
         if " ".join((dialog.name or "").split()).casefold() == wanted
+        and getattr(dialog.entity, "migrated_to", None) is None
     }
     return matches.pop() if len(matches) == 1 else None
 
