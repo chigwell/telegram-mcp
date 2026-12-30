@@ -3617,6 +3617,12 @@ async def unpin_message(
         return log_and_format_error("unpin_message", e, chat_id=chat_id, message_id=message_id)
 
 
+# Telegram unpins a long list in batches: a positive offset in the
+# AffectedHistory result means the same request has to be sent again. The cap
+# bounds one call, also when the local rate budget is off.
+_UNPIN_ALL_MAX_BATCHES = 10
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Unpin All Messages",
@@ -3632,19 +3638,48 @@ async def unpin_all_messages(chat_id: Union[int, str], account: Optional[str] = 
     """
     Unpin all pinned messages in a chat.
 
+    Telegram unpins a long list in batches, one request each. One call sends at
+    most 10 requests, and each takes a slot of the local rate budget for sending.
+    If the result says "partly unpinned", call the tool again, after the wait it
+    names if it names one.
+
     Args:
         chat_id: Chat ID or username.
     """
+    batches = wait = 0
     try:
         cl = get_client(account)
         await ensure_connected(cl)
         entity = await resolve_entity(chat_id, cl)
-        await cl(functions.messages.UnpinAllMessagesRequest(peer=entity))
-        return f"All messages unpinned in chat {chat_id}."
+        while batches < _UNPIN_ALL_MAX_BATCHES:
+            # The tool call itself reserved the slot of the first request.
+            if batches:
+                wait = try_floodgate_budget_admission(_CURRENT_ACCOUNT.get(), "send")
+                if wait:
+                    break
+            result = await cl(functions.messages.UnpinAllMessagesRequest(peer=entity))
+            batches += 1
+            offset = getattr(result, "offset", 0)
+            if offset <= 0:
+                return f"All messages unpinned in chat {chat_id}."
+        reply = (
+            f"Chat {chat_id} is only partly unpinned: "
+            f"{batches} request{'s' if batches > 1 else ''} done, "
+            "more messages are still pinned."
+        )
+        if wait:
+            return reply + " " + _floodgate_rate_limited_message("unpin_all_messages", wait)
+        return reply + " Call unpin_all_messages again to continue."
     except telethon.errors.rpcerrorlist.ChatAdminRequiredError:
-        return "Cannot unpin messages: admin privileges are required."
+        reply = "Cannot unpin messages: admin privileges are required."
     except Exception as e:
-        return log_and_format_error("unpin_all_messages", e, chat_id=chat_id)
+        reply = log_and_format_error("unpin_all_messages", e, chat_id=chat_id)
+    if batches:
+        reply += (
+            f" Chat {chat_id} is only partly unpinned: "
+            f"{batches} request{'s' if batches > 1 else ''} done before this."
+        )
+    return reply
 
 
 # Telegram drops a typing indicator after ~5s, so anything longer has to be refreshed. The cap
