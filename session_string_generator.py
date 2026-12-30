@@ -9,6 +9,7 @@ without storing session files.
 Usage:
     python session_string_generator.py
     python session_string_generator.py --qr
+    python session_string_generator.py --bot
 
 Requirements:
     - telethon
@@ -56,6 +57,11 @@ def _parse_args() -> argparse.Namespace:
         "--phone",
         action="store_true",
         help="Use phone number + verification code login without prompting for a login method.",
+    )
+    login_group.add_argument(
+        "--bot",
+        action="store_true",
+        help="Use bot token login without prompting for a login method.",
     )
     return parser.parse_args()
 
@@ -174,18 +180,14 @@ def _code_delivery_hint(sent) -> str:
 
 
 def _phone_login(client: TelegramClient) -> None:
-    phone = input("Please enter your phone (or bot token): ")
+    phone = input("Please enter your phone: ")
 
     if ":" in phone:
-        # As in Telethon's start(): only a bot token contains a colon, and it needs no code.
-        try:
-            client.sign_in(bot_token=phone.strip())
-        except Exception as e:
-            # The error text could repeat the token, so name only the error type.
-            print(f"\nBot sign-in failed: {type(e).__name__}")
-            client.disconnect()
-            sys.exit(1)
-        return
+        # Only a bot token contains a colon. Do not send it as a phone number.
+        print("\nThis looks like a bot token. Run the generator again and choose")
+        print("bot token login (--bot), which hides what you type.")
+        client.disconnect()
+        sys.exit(1)
 
     try:
         sent = client.send_code_request(phone)
@@ -254,6 +256,24 @@ def _phone_login(client: TelegramClient) -> None:
         print("Password not accepted. Try again.")
 
 
+def _bot_login(client: TelegramClient) -> None:
+    print("\nPaste the bot token from @BotFather and press Enter.")
+    print("Input is hidden; this is normal.")
+    token = ""
+    while not token:
+        token = getpass.getpass("Bot token: ").strip()
+        if not token:
+            print("Bot token cannot be empty. Try again.")
+
+    try:
+        client.sign_in(bot_token=token)
+    except Exception as e:
+        # The error text could repeat the token, so name only the error type.
+        print(f"\nBot sign-in failed: {type(e).__name__}")
+        client.disconnect()
+        sys.exit(1)
+
+
 def main() -> None:
     _harden_stdio()
     args = _parse_args()
@@ -298,11 +318,14 @@ def main() -> None:
         method = "1"
     elif args.phone:
         method = "2"
+    elif args.bot:
+        method = "3"
     else:
         print("\nChoose login method:")
         print("  1) QR code login (recommended -- scan from your Telegram app)")
         print("  2) Phone number + verification code")
-        method = input("\nEnter 1 or 2 [default: 1]: ").strip() or "1"
+        print("  3) Bot token")
+        method = input("\nEnter 1, 2 or 3 [default: 1]: ").strip() or "1"
 
     try:
         client = TelegramClient(StringSession(), API_ID, API_HASH, **client_identity_kwargs())
@@ -311,6 +334,8 @@ def main() -> None:
         if not client.is_user_authorized():
             if method == "1":
                 _qr_login(client)
+            elif method == "3":
+                _bot_login(client)
             else:
                 _phone_login(client)
 
