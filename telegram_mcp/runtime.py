@@ -6,6 +6,7 @@ import sys
 import json
 import time
 import asyncio
+import contextvars
 import logging
 import math
 import unicodedata
@@ -1493,7 +1494,11 @@ async def _force_reconnect(cl: TelegramClient):
     except Exception:
         pass
     try:
-        await asyncio.wait_for(cl.connect(), timeout=_RECONNECT_TIMEOUT)
+        # connect() starts Telethon's update loop. Started in the context of a tool call, it
+        # would keep that call's state for later updates, such as an action tool's exemption
+        # from the blocklist.
+        connecting = asyncio.create_task(cl.connect(), context=contextvars.Context())
+        await asyncio.wait_for(connecting, timeout=_RECONNECT_TIMEOUT)
     except AuthKeyDuplicatedError as exc:
         # Telegram permanently invalidates an auth key used from two IPs at
         # once, so retrying here can never succeed — surface it instead of

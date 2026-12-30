@@ -388,3 +388,40 @@ async def test_shielded_disconnect_keeps_reconnect_lock(monkeypatch):
     assert not runtime._conn_locks[id(cl)].locked()
 
     cl.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readonly", [True, False])
+async def test_reconnect_in_a_tool_keeps_the_blocklist_for_later_updates(monkeypatch, readonly):
+    # An action tool may act on a blocked chat, so its own checks skip the blocklist.
+    monkeypatch.setattr(runtime, "_conn_locks", {})
+    monkeypatch.setattr(runtime, "_last_conn_verified", {})
+    monkeypatch.setattr(runtime, "_last_reconnect_failure", {})
+    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", None)
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@hidden")
+    updates = asyncio.Queue()
+    loops = []
+
+    async def update_loop():
+        return runtime.is_chat_allowed(42, await updates.get())
+
+    async def connect():
+        loops.append(asyncio.create_task(update_loop()))  # Telethon starts its own here.
+
+    cl = MagicMock()
+    cl.is_connected.return_value = False
+    cl.disconnect = AsyncMock()
+    cl.connect = connect
+    cl.is_user_authorized = AsyncMock(return_value=True)
+    cl.catch_up = AsyncMock()
+    monkeypatch.setattr(runtime, "clients", {"default": cl})
+
+    @runtime.with_account(readonly=readonly)
+    async def tool(account=None):
+        await runtime.ensure_connected(cl)
+        return runtime.is_chat_allowed(42, SimpleNamespace(username="hidden"))
+
+    assert await tool() is not readonly
+    updates.put_nowait(SimpleNamespace(username="hidden"))
+    assert await loops[0] is False
