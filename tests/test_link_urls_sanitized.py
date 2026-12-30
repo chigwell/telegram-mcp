@@ -56,3 +56,11 @@ def test_a_dirty_and_a_clean_copy_of_one_url_are_reported_once():
 def test_a_plain_url_is_untouched():
     msg = _msg(entities=[types.MessageEntityTextUrl(offset=0, length=3, url=CLEAN)])
     assert messages._link_urls(msg) == [CLEAN]
+
+
+def test_a_long_signed_url_is_returned_whole():
+    url = "https://files.example.com/a.mp4?X-Signature=" + "0123456789abcdef" * 300 + "&end=1"
+    msg = _msg(entities=[types.MessageEntityTextUrl(offset=0, length=3, url=url)])
+    assert runtime.get_link_metadata(msg) == {"links": [{"text": "see", "url": url}]}
+    assert messages._link_urls(msg) == [url]
+    assert messages._link_urls(_msg(rich_message=_rich_link(url))) == [url]
