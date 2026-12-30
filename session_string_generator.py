@@ -345,6 +345,8 @@ def main() -> None:
                         break
 
                 if not session_string_line_found:
+                    if env_contents and not env_contents[-1].endswith("\n"):
+                        env_contents[-1] += "\n"
                     env_contents.append(f"{env_var}={session_string}\n")
 
                 with open(".env", "w", encoding="utf-8") as file:
