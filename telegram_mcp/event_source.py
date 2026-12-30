@@ -177,8 +177,9 @@ async def _resolve_chat(chat_id, account):
     from telegram_mcp.tools import events
 
     entity = await rt.resolve_entity(rt.apply_alias(chat_id), rt.get_client(account))
-    if not rt.is_chat_allowed(chat_id, entity):
-        raise EventError("Chat access denied.", -32024)
+    with rt.as_account(account):
+        if not rt.is_chat_allowed(chat_id, entity):
+            raise EventError("Chat access denied.", -32024)
     if events._chat_kind(entity) is None:
         raise EventError("Only private chats, groups and supergroups are supported.")
     return rt.get_marked_id(entity), getattr(entity, "username", None)
@@ -204,8 +205,9 @@ def event_allowed(args, record):
     chat = record.get("_chat")
     if chat is None and any(isinstance(x, str) for x in rt.get_blocked_chat_ids()):
         return False
-    if not rt.is_chat_allowed(record["chat_id"], chat):
-        return False
+    with rt.as_account(args["account"]):
+        if not rt.is_chat_allowed(record["chat_id"], chat):
+            return False
     topics = rt.get_allowed_topics(record["chat_id"], chat)
     if reads:
         # A chat-wide read marker would reveal activity outside the allowed topics.
@@ -373,5 +375,6 @@ def require_scope(args):
         from types import SimpleNamespace
 
         identity = SimpleNamespace(username=args.get("_chat_username"))
-        if not rt.is_chat_allowed(args["chat_id"], identity):
-            raise EventError("Chat access revoked.", -32024)
+        with rt.as_account(args["account"]):
+            if not rt.is_chat_allowed(args["chat_id"], identity):
+                raise EventError("Chat access revoked.", -32024)

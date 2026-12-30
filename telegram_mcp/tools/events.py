@@ -210,7 +210,9 @@ def _start_feed(settle_ms: int) -> None:
     # Any explicit or implicit start consumes the env autostart, so a later
     # disable_incoming_feed cannot be resurrected by the next incoming message.
     _feed_autostart_done = True
-    _feed_task = asyncio.get_running_loop().create_task(_feed_loop(settle_ms))
+    # The feed is for all accounts, but an update of one account may start it.
+    with as_account(None):
+        _feed_task = asyncio.get_running_loop().create_task(_feed_loop(settle_ms))
 
 
 def _maybe_autostart_feed() -> None:
@@ -647,10 +649,10 @@ def _select_events(
             continue
         if account is not None and rec.get("account") not in (None, label):
             continue
-        if (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()) and not is_chat_allowed(
-            rec["chat_id"], rec.get("_chat")
-        ):
-            continue
+        if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+            with as_account(rec.get("account")):
+                if not is_chat_allowed(rec["chat_id"], rec.get("_chat")):
+                    continue
         picked.append(_public_event(rec) if public else rec)
         if len(picked) >= limit:
             break
@@ -974,21 +976,24 @@ async def get_messages_after_batch(
 
 def _message_event_handler(label: Optional[str]):
     async def handler(event) -> None:
-        await _on_message_event(event, label)
+        with as_account(label):
+            await _on_message_event(event, label)
 
     return handler
 
 
 def _incoming_handler(label: str):
     async def handler(event) -> None:
-        await _on_new_incoming(event, label)
+        with as_account(label):
+            await _on_new_incoming(event, label)
 
     return handler
 
 
 def _read_event_handler(label: Optional[str]):
     async def handler(event) -> None:
-        await _on_read_event(event, label)
+        with as_account(label):
+            await _on_read_event(event, label)
 
     return handler
 

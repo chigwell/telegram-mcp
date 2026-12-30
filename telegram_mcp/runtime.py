@@ -1081,6 +1081,21 @@ _floodgate_breaker: Optional[FloodCircuitBreaker] = None
 # The with_account wrapper knows the account label. Its error formatter
 # retrieves the label here without passing it through every tool.
 _CURRENT_ACCOUNT: ContextVar[Optional[str]] = ContextVar("current_account", default=None)
+
+
+@contextmanager
+def as_account(label: Optional[str]):
+    """Check chat access as this account outside of a tool that runs as one.
+
+    Without an account, TELEGRAM_ALLOWED_FOLDERS allows the chats of every account's folders.
+    """
+    token = _CURRENT_ACCOUNT.set(label)
+    try:
+        yield
+    finally:
+        _CURRENT_ACCOUNT.reset(token)
+
+
 # Set by _floodgate_report_flood when THIS completion hit a FloodWait;
 # consumed (and cleared) by _floodgate_settle. Sniffing result text instead
 # wedged the breaker on successful calls whose output merely quoted the
