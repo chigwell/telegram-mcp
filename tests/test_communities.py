@@ -229,6 +229,26 @@ async def test_get_community_chats_accepts_marked_and_bare_ids_and_titles(client
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "titles, wanted, expected",
+    [
+        (["Workshop", "Work"], "Work", "Work"),
+        (["Workshop", " WORK "], "  work ", "WORK"),
+        (["Work", "Workshop"], "Work", "Work"),
+        (["Homework", "Workshop"], "work", "Homework"),
+    ],
+    ids=["exact-second", "case-and-spaces", "exact-first", "substring-only"],
+)
+async def test_get_community_chats_prefers_an_exact_title(client, titles, wanted, expected):
+    client.joined = [community(id=10 + i, title=title) for i, title in enumerate(titles)]
+
+    result = parsed(await communities.get_community_chats(wanted, account="default"))
+
+    assert result["title"].strip() == expected
+    assert client.participant_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_get_community_chats_reports_unknown_community(client):
     result = await communities.get_community_chats("Нет такого сообщества", account="default")
     # Errors are redacted to stable codes, e.g. CHAT-ERR-225.
