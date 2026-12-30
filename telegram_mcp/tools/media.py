@@ -464,6 +464,17 @@ def _get_media_download_semaphore() -> asyncio.Semaphore:
     return _media_download_semaphore
 
 
+def _make_staging_dir(parent: Path, prefix: str) -> Path:
+    """A new directory next to the destination, with the destination's permissions.
+
+    Not tempfile.mkdtemp: on Windows its files get an owner-only ACL, which a move
+    keeps, so another user of the folder could not open the finished download.
+    """
+    path = parent / f"{prefix}{uuid4().hex}"
+    path.mkdir()
+    return path
+
+
 async def _perform_media_download(job: dict, root: Path, client, entity, message) -> None:
     job["status"] = "downloading"
     job["started_at"] = _utc_now()
@@ -480,7 +491,7 @@ async def _perform_media_download(job: dict, root: Path, client, entity, message
         _save_media_job(root, job)
         return
     output_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix=".telegram-mcp-job-", dir=str(output_dir)))
+    temp_dir = _make_staging_dir(output_dir, ".telegram-mcp-job-")
     limit = MAX_FILE_BYTES["download_media"]
     try:
         requested = temp_dir / job["output_stem"]
@@ -1055,7 +1066,7 @@ async def _staged_download(cl, target, *, file_path, default_name, ctx, tool_nam
         yield _StagedDownload(error=path_error)
         return
 
-    temp_dir = Path(tempfile.mkdtemp(prefix=".telegram-mcp-download-", dir=str(out_path.parent)))
+    temp_dir = _make_staging_dir(out_path.parent, ".telegram-mcp-download-")
     try:
         yield await _download_into(
             cl, target, temp_dir, out_path, default_name, ctx, tool_name, subject, too_large
