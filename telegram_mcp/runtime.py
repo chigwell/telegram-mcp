@@ -2328,8 +2328,9 @@ def validate_id(
                                     return AliasID(titled, value), None
                             # Unknown or ambiguous reference: hand the agent an
                             # instruction to ask the user instead of a dead end.
-                            shown = await shown_alias_ids(value, account=kwargs.get("account"))
-                            return None, alias_ask_payload(value, shown=shown)
+                            return None, await _alias_question(
+                                value, func.__name__, kwargs.get("account")
+                            )
 
                     # Handle other invalid types
                     return (
@@ -2391,8 +2392,7 @@ def validate_id(
                                     # does not turn into ValueError.
                                     titled = await match_dialog_title(item, account)
                                     if titled is None:
-                                        shown = await shown_alias_ids(item, account=account)
-                                        err = alias_ask_payload(item, shown=shown)
+                                        err = await _alias_question(item, func.__name__, account)
                                     else:
                                         item = AliasID(titled, item)
                                         if isinstance(target, list):
@@ -3008,25 +3008,9 @@ class AliasNeedsUser(Exception):
 # How many saved contacts one alias_ask_payload() answer lists.
 _ALIAS_CANDIDATES_LIMIT = 5
 _KNOWN_ALIASES_LIMIT = 20
-
-
-async def _alias_id_is_shown(contact_id: int, client) -> bool:
-    """Whether an answer may name a saved contact under the active chat policies.
-
-    The blocklist counts for action tools too: they may act on a blocked chat, but
-    not show who it is. Aliases store no username, so a rule that names one needs a
-    lookup. A blocked username cannot be ruled out without it.
-    """
-    blocked_names = any(isinstance(rule, str) for rule in get_blocked_chat_ids())
-    allowed_names = any(isinstance(r, str) for r in get_effective_allowed_chat_ids() or ())
-    entity = None
-    if blocked_names or allowed_names:
-        try:
-            entity = await resolve_entity(int(contact_id), client)
-        except Exception:
-            if blocked_names:
-                return False
-    return not is_chat_blocked(contact_id, entity) and is_chat_allowed(contact_id, entity)
+# Saved contacts checked at a time, and looked up for one answer.
+_ALIAS_CHECK_BATCH = 100
+_ALIAS_LOOKUPS_LIMIT = 500
 
 
 async def shown_alias_ids(
@@ -3037,33 +3021,62 @@ async def shown_alias_ids(
 ) -> Optional[set[int]]:
     """IDs of the saved contacts alias_ask_payload() may name, or None for all of them.
 
-    Each check may need a lookup, so this stops once an answer is full. Hidden
-    contacts do not count.
+    Hidden contacts do not count towards what an answer lists. A username rule needs
+    lookups, so this stops once an answer is full or _ALIAS_LOOKUPS_LIMIT contacts were
+    looked up; contacts it did not get to are not named. Raises on a flood wait and when
+    the floodgate budget is spent.
     """
     if not reference or not (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()):
         return None
+    # Imported lazily: policy_lookup imports this module.
+    from telegram_mcp import policy_lookup
+
     if client is None:
         try:
             client = get_client(account)
         except ValueError:
-            pass  # No account to look in; the lookups fail.
-    checked: Dict[int, bool] = {}
+            pass  # No account to look in, so a username rule cannot be checked.
+    checked: set[int] = set()
+    shown: set[int] = set()
+    lookups_left = _ALIAS_LOOKUPS_LIMIT
+
+    async def check(contact_ids: list[int]) -> None:
+        nonlocal lookups_left
+        new = []
+        for contact_id in contact_ids:
+            if contact_id in checked:
+                continue
+            checked.add(contact_id)
+            if policy_lookup.needs_username(contact_id):
+                if not lookups_left:
+                    continue
+                lookups_left -= 1
+            new.append(contact_id)
+        shown.update(await policy_lookup.shown_chat_ids(client, new, account))
+
     if stored_id is not None:
-        checked[stored_id] = await _alias_id_is_shown(stored_id, client)
+        await check([stored_id])
     matches = [record["id"] for _, record in match_aliases(reference)]
     known = [record["id"] for _, record in sorted(load_aliases().items())]
     for contact_ids, limit in (
         (matches, _ALIAS_CANDIDATES_LIMIT),
         (known, _KNOWN_ALIASES_LIMIT),
     ):
-        shown = 0
-        for contact_id in contact_ids:
-            if shown == limit:
+        for start in range(0, len(contact_ids), _ALIAS_CHECK_BATCH):
+            end = start + _ALIAS_CHECK_BATCH
+            await check(contact_ids[start:end])
+            if sum(contact_id in shown for contact_id in contact_ids[:end]) >= limit:
                 break
-            if contact_id not in checked:
-                checked[contact_id] = await _alias_id_is_shown(contact_id, client)
-            shown += checked[contact_id]
-    return {contact_id for contact_id, is_shown in checked.items() if is_shown}
+    return shown
+
+
+async def _alias_question(reference: str, tool_name: str, account: Optional[str]) -> str:
+    """alias_ask_payload() for validate_id, or the rate-limit reply if it cannot be built."""
+    try:
+        shown = await shown_alias_ids(reference, account=account)
+    except (TelegramRateLimitedError, *FLOOD_WAIT_ERRORS) as error:
+        return log_and_format_error(tool_name, error)
+    return alias_ask_payload(reference, shown=shown)
 
 
 def alias_ask_payload(

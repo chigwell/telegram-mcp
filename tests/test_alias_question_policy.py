@@ -4,7 +4,9 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from telethon.tl.types import User
+from telethon import functions, types
+from telethon.errors import FloodWaitError
+from telethon.sessions import MemorySession
 
 from telegram_mcp import folder_allowlist, runtime
 from telegram_mcp.tools import messages
@@ -19,20 +21,40 @@ HIDE_BOB = [
 
 
 class FakeClient:
-    """Knows the three contacts, except the IDs in ``unknown``."""
+    """Knows the contacts in USERNAMES, except the IDs in ``unknown``, and ``channels``."""
 
     def __init__(self):
         self.unknown = set()
+        self.channels = []
         self.lookups = []
+        self.requests = []
+        self.flood = None
         self.sent = []
+        self.session = MemorySession()
 
     async def get_entity(self, identifier):
-        self.lookups.append(identifier)
         if identifier not in USERNAMES or identifier in self.unknown:
             raise ValueError("not found")
-        return User(id=identifier, first_name="X", username=USERNAMES[identifier])
+        return types.User(id=identifier, first_name="X", username=USERNAMES[identifier])
 
     get_input_entity = get_entity
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        if self.flood and len(self.requests) >= 2:
+            raise self.flood
+        if isinstance(request, functions.channels.GetChannelsRequest):
+            return types.messages.Chats(chats=self.channels)
+        assert isinstance(request, functions.users.GetUsersRequest)
+        self.lookups += [user.user_id for user in request.id]
+        return [
+            (
+                types.UserEmpty(id=user.user_id)
+                if user.user_id in self.unknown or user.user_id not in USERNAMES
+                else await self.get_entity(user.user_id)
+            )
+            for user in request.id
+        ]
 
     async def get_dialogs(self):
         return []
@@ -173,15 +195,110 @@ async def test_stale_alias_of_a_hidden_contact_is_reported_as_unknown(monkeypatc
     assert json.loads(shown.value.payload)["error"] == "stale_contact"
 
 
-@pytest.mark.asyncio
-async def test_no_more_contacts_are_looked_up_than_the_answer_lists(monkeypatch, client):
-    runtime.save_aliases({f"friend {n:02}": {"id": 1000 + n} for n in range(50)})
-    for n in range(50):
+def _save_friends(monkeypatch, count):
+    runtime.save_aliases({f"friend {n:04}": {"id": 1000 + n} for n in range(count)})
+    for n in range(count):
         monkeypatch.setitem(USERNAMES, 1000 + n, f"friend{n}")
+
+
+@pytest.mark.asyncio
+async def test_lookups_stop_once_the_answer_is_full(monkeypatch, client):
+    _save_friends(monkeypatch, 1000)
     monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@friend3")
 
     answer = await _send("somebody new")
 
     assert len(answer["known_aliases"]) == 20
-    assert "friend 03" not in answer["known_aliases"]
-    assert len(client.lookups) == 21
+    assert "friend 0003" not in answer["known_aliases"]
+    assert len(client.requests) == 1
+    assert len(client.lookups) == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["somebody new", "friend"])
+async def test_lookups_are_bounded_in_a_large_hidden_list(monkeypatch, client, name):
+    _save_friends(monkeypatch, 1000)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "@friend999")
+
+    answer = await _send(name)
+
+    assert answer["candidates"] == answer["known_aliases"] == []
+    assert len(client.requests) == 5
+    assert len(client.lookups) == len(set(client.lookups)) == 500
+
+
+@pytest.mark.asyncio
+async def test_a_large_hidden_list_without_a_username_rule_is_searched_to_the_end(
+    monkeypatch, client
+):
+    _save_friends(monkeypatch, 1000)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "1999")
+
+    assert (await _send("somebody new"))["known_aliases"] == ["friend 0999"]
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [messages.send_message, messages.get_messages])
+async def test_flood_wait_stops_the_lookups_and_is_reported(monkeypatch, client, tool):
+    _save_friends(monkeypatch, 1000)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "@friend999")
+    client.flood = FloodWaitError(request=None, capture=600)
+    arguments = {"message": "hi"} if tool is messages.send_message else {}
+
+    answer = await tool(chat_id="somebody new", **arguments)
+
+    assert "FloodWait" in answer and "600 seconds" in answer
+    assert "friend" not in answer
+    assert len(client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_spent_budget_stops_the_lookups_and_is_reported(monkeypatch, client):
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@bob")
+    monkeypatch.setattr(runtime, "try_floodgate_budget_admission", lambda *args: 30.0)
+
+    answer = await messages.send_message(chat_id="boss", message="hi")
+
+    assert "FloodGate" in answer and "30 seconds" in answer
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_flood_wait_for_a_stale_alias_reaches_the_tool(monkeypatch, client):
+    client.unknown = {303}
+    client.flood = FloodWaitError(request=None, capture=600)
+    client.requests = [None]
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@bob")
+
+    with pytest.raises(FloodWaitError):
+        await runtime.resolve_entity(runtime.AliasID(303, "my dentist"), client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variable", "value", "named"),
+    [
+        ("TELEGRAM_BLOCKED_CHAT_IDS", "@team", "the person"),
+        ("TELEGRAM_BLOCKED_CHAT_IDS", "@bob", "the team"),
+        ("TELEGRAM_ALLOWED_CHAT_IDS", "@team", "the team"),
+        ("TELEGRAM_ALLOWED_CHAT_IDS", "@bob", "the person"),
+    ],
+)
+async def test_user_and_channel_with_the_same_bare_id_are_told_apart(
+    monkeypatch, client, variable, value, named
+):
+    channel = types.Channel(
+        id=202,
+        title="Team",
+        photo=types.ChatPhotoEmpty(),
+        date=None,
+        access_hash=1,
+        username="team",
+    )
+    client.channels = [channel]
+    client.session.process_entities([channel])
+    runtime.save_aliases({"the person": {"id": 202}, "the team": {"id": -1000000000202}})
+    monkeypatch.setenv(variable, value)
+
+    assert (await _send("somebody new"))["known_aliases"] == [named]
