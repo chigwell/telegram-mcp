@@ -1926,6 +1926,18 @@ def read_status_policy_error(chat_id: int) -> Optional[str]:
     return None
 
 
+def _entity_usernames(entity: Any) -> set[str]:
+    """Every username of a chat, lowercase and without "@".
+
+    A chat with a collectible username has them all in ``usernames`` and leaves
+    ``username`` empty (https://core.telegram.org/api/fragment). An inactive one
+    counts too: it stays assigned to this chat, so it cannot name another.
+    """
+    names = [getattr(entity, "username", None)]
+    names += [getattr(item, "username", None) for item in getattr(entity, "usernames", None) or []]
+    return {str(name).lstrip("@").lower() for name in names if name}
+
+
 def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
     blocked = get_blocked_chat_ids()
     if not blocked:
@@ -1945,8 +1957,7 @@ def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
                     return True
             except Exception:
                 pass
-        username = getattr(entity, "username", None)
-        if username and str(username).lstrip("@").lower() in blocked:
+        if not blocked.isdisjoint(_entity_usernames(entity)):
             return True
     return False
 
