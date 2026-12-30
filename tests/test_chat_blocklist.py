@@ -47,7 +47,7 @@ async def test_chat_blocked_by_one_of_its_usernames_is_not_resolved(monkeypatch,
     monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@first")
     monkeypatch.setattr(runtime, "get_client", lambda account=None: object())
 
-    async def resolve(getter, identifier, client, label, try_marked=True):
+    async def resolve(getter, identifier, client, label, try_marked=True, saved_id=False):
         return _user_with_usernames(42, ("first", True), ("second", True))
 
     monkeypatch.setattr(runtime, "_resolve_with_retries", resolve)
@@ -70,7 +70,7 @@ async def test_resolved_target_is_checked_before_call(monkeypatch, blocked, targ
     monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", blocked)
     monkeypatch.setattr(runtime, "get_client", lambda account=None: object())
 
-    async def resolve(getter, identifier, client, label, try_marked=True):
+    async def resolve(getter, identifier, client, label, try_marked=True, saved_id=False):
         return User(id=42, username="hidden")
 
     monkeypatch.setattr(runtime, "_resolve_with_retries", resolve)
@@ -158,7 +158,7 @@ async def test_positive_id_resolving_to_blocked_channel(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "-1000000000042")
     monkeypatch.setattr(runtime, "get_client", lambda account=None: object())
 
-    async def resolve(getter, identifier, client, label, try_marked=True):
+    async def resolve(getter, identifier, client, label, try_marked=True, saved_id=False):
         return Channel(id=42, title="Blocked", photo=None, date=None)
 
     monkeypatch.setattr(runtime, "_resolve_with_retries", resolve)

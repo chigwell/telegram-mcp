@@ -3272,6 +3272,43 @@ async def _warm_dialogs_for_resolution(client, identifier):
     await asyncio.shield(task)
 
 
+def _is_peer(entity: Any, marked_id: int) -> bool:
+    """Whether a resolved entity or input peer is the chat with this marked ID."""
+    try:
+        return utils.get_peer_id(entity) == marked_id
+    except TypeError:
+        return True  # No ID to compare, such as InputPeerSelf.
+
+
+async def _get_exact_peer(get: Any, client: Any, identifier: Any, saved_id: bool) -> Any:
+    """``get(identifier)``, but never the other chat that shares a numeric ID.
+
+    Telethon's entity cache goes by the bare ID, so of a user and a channel with the same
+    one it returns whichever it saw last. The session keeps them apart when it is given
+    the kind of peer. A positive ID that came from the caller may also be a channel's bare
+    ID (see _marked_id_candidates), so the channel stands if the dialogs have no such user.
+    """
+    entity = await get(identifier)
+    if not isinstance(identifier, int) or _is_peer(entity, identifier):
+        return entity
+    bare_id, kind = utils.resolve_id(identifier)
+    if kind is types.PeerChat:
+        peer = types.InputPeerChat(bare_id)
+    else:
+        peer = await _get_cached_input_peer(client, kind(bare_id))
+    if peer is None and identifier > 0 and not saved_id:
+        # The user may just not have been seen since the start.
+        await _warm_dialogs_for_resolution(client, identifier)
+        peer = await _get_cached_input_peer(client, kind(bare_id))
+        if peer is None:
+            return entity
+    if peer is not None:
+        exact = await get(peer)
+        if _is_peer(exact, identifier):
+            return exact
+    raise ValueError("Telegram knows another chat with this ID, but not the requested one.")
+
+
 async def _resolve_with_cache_warmup(
     getter: str, get: Any, client: Any, identifier: Union[int, str]
 ) -> Any:
@@ -3292,14 +3329,23 @@ async def _resolve_with_cache_warmup(
 
 
 async def _resolve_with_retries(
-    getter: str, identifier: Union[int, str], client, label: str, try_marked: bool = True
+    getter: str,
+    identifier: Union[int, str],
+    client,
+    label: str,
+    try_marked: bool = True,
+    saved_id: bool = False,
 ):
     """Cache warming, reconnect, and marked-ID fallback shared by both resolvers.
 
-    A bare positive ID may also need Telethon's marked chat/channel variants.
+    A bare positive ID may also need Telethon's marked chat/channel variants, unless it
+    is a ``saved_id``: that one is always marked.
     """
     await ensure_connected(client)
-    get = getattr(client, getter)
+
+    async def get(peer):
+        return await _get_exact_peer(getattr(client, getter), client, peer, saved_id)
+
     last_error = None
     try:
         return await _resolve_with_cache_warmup(getter, get, client, identifier)
@@ -3338,7 +3384,7 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
     try:
         # An id that came from a saved alias is exact; guessing marked variants of
         # it could deliver to a completely unrelated chat.
-        from_alias = identifier is not original
+        from_alias = identifier is not original or isinstance(original, AliasID)
         targets = _chat_policy_targets.get()
         checked_target = any(identifier == apply_alias(target) for target in targets)
         allowlist_applies = checked_target and is_chat_allowlist_enabled()
@@ -3348,6 +3394,7 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
             client,
             label,
             try_marked=not from_alias and not allowlist_applies,
+            saved_id=from_alias,
         )
         if not checked_target:
             return entity
