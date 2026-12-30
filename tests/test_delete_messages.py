@@ -33,6 +33,7 @@ class AccountServer(TelegramClient):
             for message_id, user_id in chat_of_message.items()
         }
         self.requests = []
+        self.channel_messages = set()
 
     async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
         batch = request if isinstance(request, list) else [request]
@@ -47,6 +48,10 @@ class AccountServer(TelegramClient):
             return types.messages.Messages(messages=found, topics=[], chats=[], users=[])
         if isinstance(request, functions.messages.DeleteMessagesRequest):
             gone = [i for i in request.id if self.server.pop(i, None)]
+            return types.messages.AffectedMessages(pts=1, pts_count=len(gone))
+        if isinstance(request, functions.channels.DeleteMessagesRequest):
+            gone = self.channel_messages.intersection(request.id)
+            self.channel_messages -= gone
             return types.messages.AffectedMessages(pts=1, pts_count=len(gone))
         raise AssertionError(f"unexpected request {type(request).__name__}")
 
@@ -120,6 +125,7 @@ async def test_delete_message_in_a_channel_skips_the_ownership_lookup(monkeypatc
 
         async def delete_messages(self, entity, message_ids):
             self.deleted = (entity, message_ids)
+            return [types.messages.AffectedMessages(pts=1, pts_count=1)]
 
     async def fake_resolve(chat_id, cl=None):
         return channel
@@ -137,6 +143,28 @@ async def test_delete_message_in_a_channel_skips_the_ownership_lookup(monkeypatc
 
     assert result == "Message 7 deleted."
     assert client.deleted == (channel, 7)
+
+
+@pytest.mark.asyncio
+async def test_delete_message_in_a_channel_says_when_nothing_was_there(account, monkeypatch):
+    channel = Channel(
+        id=1555000000, title="Team", photo=ChatPhotoEmpty(), date=NOW, access_hash=33
+    )
+    account.channel_messages = {7}
+
+    async def fake_resolve(chat_id, cl=None):
+        return channel
+
+    monkeypatch.setattr(messages, "resolve_entity", fake_resolve)
+
+    first = await messages.delete_message(chat_id=-1001555000000, message_id=7)
+    again = await messages.delete_message(chat_id=-1001555000000, message_id=7)
+
+    assert first == "Message 7 deleted."
+    assert again == (
+        "Telegram deleted nothing for message 7 in chat -1001555000000: "
+        "it may not exist there or be deleted already."
+    )
 
 
 @pytest.mark.asyncio

@@ -3261,14 +3261,21 @@ async def delete_message(
                 message_ids=[message_id],
             )
             return f"Message {message_id} is not in chat {chat_id}; nothing was deleted."
-        await cl.delete_messages(entity, message_id)
+        affected = await cl.delete_messages(entity, message_id)
+        # An ID with no message behind it raises nothing: Telegram answers pts_count=0.
+        deleted = any(part.pts_count for part in affected)
         record_audit_event(
             tool="delete_message",
             chat_id=chat_id,
-            outcome="deleted",
+            outcome="deleted" if deleted else "nothing deleted",
             account=account,
             message_ids=[message_id],
         )
+        if not deleted:
+            return (
+                f"Telegram deleted nothing for message {message_id} in chat {chat_id}: "
+                "it may not exist there or be deleted already."
+            )
         return f"Message {message_id} deleted."
     except Exception as e:
         record_audit_event(
