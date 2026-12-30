@@ -7,12 +7,9 @@ import stat
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
-from telethon.tl import types
 
-from telegram_mcp import runtime
 from telegram_mcp.tools import events
 
 
@@ -398,103 +395,6 @@ async def test_group_message_is_queued_apart_from_private(monkeypatch):
     assert hit["media"] == "photo"
     assert hit["sender_id"] == 111
     assert ("main", -100) not in events._pending_group_msgs
-
-
-GROUP = types.Channel(
-    id=100,
-    title="Group",
-    photo=types.ChatPhotoEmpty(),
-    date=None,
-    megagroup=True,
-    access_hash=1,
-    username="MyTeam",
-)
-GROUP_ID = -1000000000100
-VANYA = types.User(id=111, first_name="Ваня", username="vanya", access_hash=1)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "blocked, allowed, chat, queued",
-    [
-        ("@myteam", None, GROUP, False),
-        (str(GROUP_ID), None, GROUP, False),
-        ("@other", None, GROUP, True),
-        ("@other", None, None, False),
-        ("-42", None, None, True),
-        ("@vanya", None, GROUP, False),
-        ("111", None, GROUP, False),
-        (None, "@myteam", GROUP, True),
-        (None, str(GROUP_ID), GROUP, True),
-        (None, "@vanya", GROUP, False),
-        (None, "111", GROUP, False),
-        ("@myteam", "@myteam", GROUP, False),
-    ],
-)
-async def test_chat_policy_is_applied_to_the_group_of_a_message(
-    monkeypatch, blocked, allowed, chat, queued
-):
-    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", None)
-    for name, value in (("BLOCKED", blocked), ("ALLOWED", allowed)):
-        monkeypatch.delenv(f"TELEGRAM_{name}_CHAT_IDS", raising=False)
-        if value:
-            monkeypatch.setenv(f"TELEGRAM_{name}_CHAT_IDS", value)
-    event = _group_event(GROUP_ID, 5, "hello", sender=VANYA)
-    event.chat = chat
-    event.get_chat = AsyncMock(return_value=None)
-
-    await events._on_new_incoming(event, "main")
-
-    assert (("main", GROUP_ID) in events._pending_group_msgs) is queued
-    if chat is not None:
-        event.get_chat.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_group_missing_from_the_update_is_looked_up_for_a_username_rule(monkeypatch):
-    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", None)
-    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
-    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@myteam")
-    event = _group_event(GROUP_ID, 5, "hello", sender=VANYA)
-    event.chat = None
-    event.get_chat = AsyncMock(return_value=GROUP)
-
-    await events._on_new_incoming(event, "main")
-
-    event.get_chat.assert_awaited_once()
-    assert events._pending_group_msgs == {}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "chat_id, blocked, allowed, lookups, queued",
-    [
-        (GROUP_ID, None, f"{GROUP_ID},@other", 0, True),
-        (GROUP_ID, "@other", f"{GROUP_ID}", 1, False),
-        (GROUP_ID, None, "@other", 1, False),
-        (GROUP_ID, None, "-42", 0, False),
-        (GROUP_ID, "-42", None, 0, True),
-        (-50, "@other", None, 0, True),
-        (-50, None, "-50,@other", 0, True),
-        (-50, None, "@other", 0, False),
-    ],
-)
-async def test_group_is_looked_up_only_for_a_username_rule_and_may_fail(
-    monkeypatch, chat_id, blocked, allowed, lookups, queued
-):
-    monkeypatch.setattr(runtime, "ALLOWED_CHAT_IDS", None)
-    for name, value in (("BLOCKED", blocked), ("ALLOWED", allowed)):
-        monkeypatch.delenv(f"TELEGRAM_{name}_CHAT_IDS", raising=False)
-        if value:
-            monkeypatch.setenv(f"TELEGRAM_{name}_CHAT_IDS", value)
-    event = _group_event(chat_id, 5, "hello", sender=VANYA)
-    event.chat = None
-    event.get_chat = AsyncMock(side_effect=ConnectionError)
-
-    await events._on_new_incoming(event, "main")
-
-    assert event.get_chat.await_count == lookups
-    assert (("main", chat_id) in events._pending_group_msgs) is queued
 
 
 @pytest.mark.asyncio

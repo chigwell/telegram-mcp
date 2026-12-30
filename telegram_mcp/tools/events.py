@@ -30,11 +30,12 @@ from typing_extensions import TypedDict
 
 from telethon import events as _events
 from telethon import utils
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import InputPeerChannel
 
+from telegram_mcp import policy_lookup
 from telegram_mcp.account_labels import canonical_account_label
 from telegram_mcp.runtime import *  # mcp, clients, ToolAnnotations, log_and_format_error
-from telegram_mcp.runtime import _tool_timeout_seconds
+from telegram_mcp.runtime import _record_account_flood, _tool_timeout_seconds
 from telegram_mcp.runtime import try_floodgate_budget_admission
 from telegram_mcp.tools.messages import (
     in_allowed_topics,
@@ -52,6 +53,16 @@ _pending_msgs: Dict[int, Dict[str, Any]] = {}
 # Groups and supergroups only. Private waits never read this queue.
 _pending_group_msgs: Dict[Tuple[Optional[str], int], List[Dict[str, Any]]] = {}
 _GROUP_QUEUE_CAP = 200
+# Groups looked up for a username rule: (account, chat_id) -> (valid until, lookup). All
+# messages of a group share one lookup and its answer, also when it found nothing.
+_group_lookups: Dict[Tuple[Optional[str], int], Tuple[float, asyncio.Task]] = {}
+_GROUP_LOOKUP_SECONDS = 60.0
+# Per account: one lookup at a time, and none before this time after a flood wait or a
+# spent budget.
+_group_lookup_locks: Dict[Optional[str], asyncio.Lock] = {}
+_group_lookups_paused_until: Dict[Optional[str], float] = {}
+# Breaker key of this background read, so that a flood is not charged to an MCP tool.
+_GROUP_LOOKUP_OPERATION = "look_up_group"
 _activity_event: Optional[asyncio.Event] = None
 
 # --- Incoming event feed (callback mode) ---
@@ -232,6 +243,47 @@ def _maybe_autostart_feed() -> None:
         _start_feed(_feed_settle_ms)
 
 
+async def _look_up_group(client, peer, account: Optional[str]) -> Optional[Any]:
+    """The complete entity of one group, or None. Never raises."""
+    async with _group_lookup_locks.setdefault(account, asyncio.Lock()):
+        if _group_lookups_paused_until.get(account, 0.0) > time.monotonic():
+            return None
+        try:
+            found = await policy_lookup.look_up(client, [peer], account)
+            return next(iter(found.values()), None)
+        except policy_lookup.RATE_LIMIT_ERRORS as error:
+            if isinstance(error, FLOOD_WAIT_ERRORS):
+                seconds = getattr(error, "seconds", None) or 0
+                _record_account_flood(_GROUP_LOOKUP_OPERATION, account, seconds, error=error)
+            else:
+                seconds = error.retry_after_sec
+            _group_lookups_paused_until[account] = time.monotonic() + seconds
+        except Exception:
+            logging.getLogger("telegram_mcp").error("Could not look up a group for a chat policy")
+        return None
+
+
+async def _known_group(event, account: Optional[str]) -> Optional[Any]:
+    """The group a message came from, for a username rule, or None if it stays unknown."""
+    key = (account, event.chat_id)
+    now = time.monotonic()
+    complete = policy_lookup.is_complete(event.chat, event.chat_id)
+    valid_until, lookup = _group_lookups.get(key, (0.0, None))
+    if complete and (lookup is None or lookup.done()):
+        return event.chat
+    # A reconnect cancels the request that is under way, and the lookup with it.
+    if lookup is None or lookup.cancelled() or (lookup.done() and valid_until <= now):
+        peer = event.input_chat
+        if not isinstance(peer, InputPeerChannel) or utils.get_peer_id(peer) != event.chat_id:
+            peer = event.chat_id
+        lookup = asyncio.create_task(_look_up_group(get_client(account), peer, account))
+        _group_lookups[key] = (now + _GROUP_LOOKUP_SECONDS, lookup)
+    await asyncio.wait([lookup])
+    if complete:
+        return event.chat  # Waited only to stay behind earlier messages of the group.
+    return None if lookup.cancelled() else lookup.result()
+
+
 async def _on_new_incoming(event, account: Optional[str] = None) -> None:
     """Record incoming non-bot, non-self messages for the wait tools."""
     try:
@@ -250,18 +302,10 @@ async def _on_new_incoming(event, account: Optional[str] = None) -> None:
                 if is_chat_blocked(None, sender):
                     return
                 chat = event.chat
-                if chat is None and utils.resolve_id(chat_id)[1] is PeerChannel:
-                    # Only a username rule needs the entity; basic groups have no username.
-                    allowed = get_effective_allowed_chat_ids() or set()
-                    blocked_names = any(isinstance(x, str) for x in get_blocked_chat_ids())
-                    allowed_names = any(isinstance(x, str) for x in allowed)
-                    if blocked_names or (allowed_names and not is_chat_allowed(chat_id)):
-                        try:
-                            chat = await event.get_chat()
-                        except Exception:
-                            pass
-                        if chat is None and blocked_names:
-                            return
+                if policy_lookup.needs_username(chat_id):
+                    chat = await _known_group(event, account)
+                    if chat is None:
+                        return
             if not is_chat_allowed(chat_id, chat):
                 return
         if not event.is_private:
