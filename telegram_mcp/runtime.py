@@ -2445,7 +2445,8 @@ def format_entity(entity) -> Dict[str, Any]:
 
     if hasattr(entity, "title"):
         result["name"] = sanitize_name(entity.title)
-        result["type"] = "group" if isinstance(entity, Chat) else "channel"
+        # Supergroups are Channel objects too, so the class alone does not tell them apart.
+        result["type"] = get_entity_filter_type(entity) or "channel"
         if getattr(entity, "username", None):
             result["username"] = entity.username
     elif hasattr(entity, "first_name"):
