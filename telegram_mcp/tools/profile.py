@@ -368,19 +368,6 @@ def _business_profile(full_user) -> dict:
     return profile
 
 
-def _channel_username(channel) -> Optional[str]:
-    """Return the primary or first active collectible username on a channel."""
-    if channel is None:
-        return None
-    username = getattr(channel, "username", None)
-    if username:
-        return username
-    for entry in getattr(channel, "usernames", None) or ():
-        if getattr(entry, "active", True) and getattr(entry, "username", None):
-            return entry.username
-    return None
-
-
 async def _resolve_personal_channel(cl, full_user, chats=None) -> Optional[str]:
     """Return the public link, or the marked channel ID when the link is unavailable."""
     channel_id = getattr(full_user, "personal_channel_id", None)
@@ -401,8 +388,7 @@ async def _resolve_personal_channel(cl, full_user, chats=None) -> Optional[str]:
         except Exception:
             channel = None
 
-    username = _channel_username(channel)
-    if username:
+    if username := public_username(channel):
         return f"https://t.me/{username}"
     return str(utils.get_peer_id(peer)) if is_bare_id else str(channel_id)
 
@@ -495,7 +481,7 @@ async def get_bot_info(bot_username: str, account: Optional[str] = None) -> str:
         info = {
             "bot_info": {
                 "id": get_marked_id(entity),
-                "username": entity.username,
+                "username": public_username(entity),
                 "first_name": sanitize_name(entity.first_name),
                 "last_name": sanitize_name(getattr(entity, "last_name", "")),
                 "is_bot": getattr(entity, "bot", False),

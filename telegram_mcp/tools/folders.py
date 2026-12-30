@@ -560,8 +560,8 @@ async def _folder_chats(peers, cl, include_username=False):
                 ),
                 "type": get_entity_type(entity),
             }
-            if include_username and hasattr(entity, "username") and entity.username:
-                chat_info["username"] = entity.username
+            if include_username and (username := public_username(entity)):
+                chat_info["username"] = username
             chats.append(chat_info)
         except Exception:
             if not _hidden_unknown_peer(peer):
@@ -985,7 +985,7 @@ def _chatlist_entity_name(entity) -> str:
 def _chatlist_entity_line(entity, peer_id: int) -> str:
     if entity is None:
         return f"unknown | - | - | {peer_id}"
-    username = getattr(entity, "username", None)
+    username = public_username(entity)
     handle = f"@{sanitize_name(username)}" if username else "-"
     return (
         f"{_chatlist_entity_kind(entity)} | {_chatlist_entity_name(entity)} | {handle} | "
