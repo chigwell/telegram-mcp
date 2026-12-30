@@ -40,9 +40,15 @@ LINK_PREVIEW = types.MessageMediaWebPage(
 )
 
 
-async def _list(monkeypatch, text, media=None):
+async def _list(monkeypatch, text, media=None, rich_message=None):
     message = types.Message(
-        id=7, peer_id=types.PeerUser(22), date=DUE, message=text, out=True, media=media
+        id=7,
+        peer_id=types.PeerUser(22),
+        date=DUE,
+        message=text,
+        out=True,
+        media=media,
+        rich_message=rich_message,
     )
     client = AsyncMock(return_value=types.messages.Messages([message], [], [], []))
     monkeypatch.setattr(messages, "get_client", lambda account=None: client)
@@ -77,3 +83,16 @@ async def test_scheduled_text_line_does_not_change(monkeypatch, media):
     line = await _list(monkeypatch, "Hello", media)
 
     assert line == f"ID: 7 | Scheduled: {DUE.isoformat()} | Text: Hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, expected", [("", "Hello rich"), ("Plain", "Plain")])
+async def test_scheduled_preview_falls_back_to_rich_blocks(monkeypatch, text, expected):
+    rich = types.RichMessage(
+        blocks=[types.PageBlockParagraph(text=types.TextPlain(text="Hello rich"))],
+        photos=[],
+        documents=[],
+    )
+    line = await _list(monkeypatch, text, rich_message=rich)
+
+    assert line == f"ID: 7 | Scheduled: {DUE.isoformat()} | Text: {expected}"
