@@ -236,7 +236,8 @@ def _parse_tkhd(media_file, start: int, end: int):
         if len(data) < 84:
             return None
         matrix_at, width_at = 40, 76
-    matrix_a, _b, _c, matrix_d = struct.unpack_from(">4i", data, matrix_at)
+    # The matrix is stored as a, b, u, c, d, v, x, y, w.
+    matrix_a, _b, _u, _c, matrix_d = struct.unpack_from(">5i", data, matrix_at)
     width = struct.unpack_from(">I", data, width_at)[0] >> 16
     height = struct.unpack_from(">I", data, width_at + 4)[0] >> 16
     if not width or not height:
