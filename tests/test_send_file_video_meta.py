@@ -21,8 +21,10 @@ def _mvhd(duration: int, timescale: int = 1000, version: int = 0) -> bytes:
     return _box(b"mvhd", payload)
 
 
-def _tkhd(width: int, height: int, rotated: bool = False) -> bytes:
-    matrix = (0, 0x40000000, 0, 0) if rotated else (0x40000000, 0, 0, 0x40000000)
+def _tkhd(width: int, height: int, rotated: bool = False, clockwise: bool = True) -> bytes:
+    one = 0x00010000  # 1.0 in 16.16 fixed point
+    sine = one if clockwise else -one
+    matrix = (0, sine, -sine, 0) if rotated else (one, 0, 0, one)
     payload = struct.pack(">B3x", 0)  # version 0 + flags
     payload += struct.pack(">IIIII", 0, 0, 1, 0, 0)  # creation, modification, id, res, duration
     payload += struct.pack(">8x")  # reserved
@@ -55,6 +57,16 @@ def test_reads_duration_and_swaps_rotated_dimensions(tmp_path):
     assert (attributes.w, attributes.h) == (1080, 1920)
     assert attributes.duration == 42
     assert attributes.supports_streaming is True
+
+
+@pytest.mark.parametrize("clockwise", [True, False])
+def test_quarter_turns_either_way_swap_dimensions(tmp_path, clockwise):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(_mp4(_mvhd(5000), _trak(_tkhd(1920, 1080, True, clockwise))))
+
+    attributes = media._mp4_video_attributes(str(path))
+
+    assert (attributes.w, attributes.h) == (1080, 1920)
 
 
 def test_identity_matrix_keeps_dimensions(tmp_path):
