@@ -75,6 +75,9 @@ def test_record_audit_event_catches_io_errors(monkeypatch):
 async def test_delete_message_audit_logged_on_success(audit_log, mock_telethon, monkeypatch):
     """Successful delete_message writes a valid audit record."""
     monkeypatch.setattr(messages, "_ids_outside_chat", AsyncMock(return_value=[]))
+    mock_telethon.delete_messages.return_value = [
+        types.messages.AffectedMessages(pts=1, pts_count=1)
+    ]
 
     res = await messages.delete_message(chat_id=1001, message_id=55, account="user1")
     assert "Message 55 deleted." in res
@@ -87,6 +90,21 @@ async def test_delete_message_audit_logged_on_success(audit_log, mock_telethon, 
     assert entry["message_ids"] == [55]
     assert entry["account"] == "user1"
     assert entry["outcome"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_delete_message_audit_logged_when_telegram_deletes_nothing(
+    audit_log, mock_telethon, monkeypatch
+):
+    monkeypatch.setattr(messages, "_ids_outside_chat", AsyncMock(return_value=[]))
+    mock_telethon.delete_messages.return_value = [
+        types.messages.AffectedMessages(pts=1, pts_count=0)
+    ]
+
+    await messages.delete_message(chat_id=1001, message_id=55, account="user1")
+
+    entry = json.loads(audit_log.read_text(encoding="utf-8"))
+    assert entry["outcome"] == "nothing deleted"
 
 
 @pytest.mark.asyncio
