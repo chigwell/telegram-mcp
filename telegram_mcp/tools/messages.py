@@ -3586,6 +3586,8 @@ async def pin_message(
         notify: Notify chat members about the pin. Default False pins silently.
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer. Nothing was changed."
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
         await cl.pin_message(entity, message_id, notify=notify)
@@ -3609,6 +3611,8 @@ async def unpin_message(
     Unpin a message in a chat.
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer. Nothing was changed."
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
         await cl.unpin_message(entity, message_id)
@@ -3956,6 +3960,8 @@ async def get_read_status(
         message_id: The message ID to check.
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer."
         cl = get_client(account)
         await ensure_connected(cl)
         entity = await resolve_entity(chat_id, cl)
@@ -4047,6 +4053,8 @@ async def reply_to_message(
         silent: Send without a notification sound (default False).
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer. Nothing was sent."
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
         conflict = _plain_text_conflict(parse_mode, format_date, custom_emojis)
@@ -5200,6 +5208,8 @@ async def get_message_reactions(
         limit: Maximum number of users to return per reaction (default: 50)
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer."
         cl = get_client(account)
         from telethon.tl.types import ReactionEmoji, ReactionCustomEmoji
 
