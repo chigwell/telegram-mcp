@@ -28,6 +28,7 @@ dependencies = [
     "pypdf>=4.0.0",
     "python-dotenv>=1.2.2",
     "python-json-logger>=3.3.0",
+    "pywin32>=310; sys_platform == 'win32'",
     "qrcode>=8.2",
     "telethon>=1.45.0",
     "typing-extensions>=4.14.1",
