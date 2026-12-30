@@ -26,6 +26,7 @@ nav:
   - index.md
   - Getting started: getting-started.md
   - Configuration: configuration.md
+  - Send like a human: like-a-human.md
   - MCP tools: reference/index.md
   - Releases: releases/index.md
 

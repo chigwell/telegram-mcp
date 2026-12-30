@@ -7,7 +7,7 @@ by tools in different modules.
 
 import pytest
 
-from telegram_mcp.tools import chats, events, messages
+from telegram_mcp.tools import chats, events, humanize, messages
 
 REASON = "Access to chat '42' is restricted by privacy policy (TELEGRAM_ALLOWED_CHAT_IDS)."
 
@@ -36,6 +36,8 @@ def _no_policy_env(monkeypatch):
     [
         (messages, "get_messages", {}),
         (messages, "send_typing", {"seconds": 0.5}),
+        (humanize, "show_chat_status", {"seconds": 0.5}),
+        (humanize, "send_like_human", {"text": "hi"}),
         (chats, "get_chat", {}),
         (events, "get_messages_after", {}),
     ],
