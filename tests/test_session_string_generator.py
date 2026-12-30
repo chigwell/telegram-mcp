@@ -479,6 +479,30 @@ def test_env_update_keeps_utf8_file_under_windows_locale(monkeypatch, tmp_path):
     )
 
 
+def test_env_update_starts_a_new_line_after_an_unterminated_last_line(monkeypatch, tmp_path):
+    # Without the line break the session string would be glued to the API hash.
+    env_file = tmp_path / ".env"
+    env_file.write_text("TELEGRAM_API_ID=1\nTELEGRAM_API_HASH=hash", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["session_string_generator.py", "--qr"])
+    monkeypatch.setenv("TELEGRAM_API_ID", "1")
+    monkeypatch.setenv("TELEGRAM_API_HASH", "hash")
+    monkeypatch.setattr(session_string_generator, "_harden_stdio", lambda: None)
+    monkeypatch.setattr(session_string_generator, "_check_installation", lambda: None)
+    monkeypatch.setattr(session_string_generator, "client_identity_kwargs", dict)
+    monkeypatch.setattr(session_string_generator, "TelegramClient", _AuthorizedClient)
+    monkeypatch.setattr(session_string_generator, "StringSession", _FakeStringSession)
+    answers = iter(["", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    session_string_generator.main()
+
+    assert env_file.read_text(encoding="utf-8") == (
+        "TELEGRAM_API_ID=1\nTELEGRAM_API_HASH=hash\nTELEGRAM_SESSION_STRING=NEWSESSION\n"
+    )
+
+
 def test_dash_account_label_suggests_shell_safe_env_var(monkeypatch, capsys):
     # The suggested variable must be the one the migrator and the server read:
     # `export TELEGRAM_SESSION_STRING_MY-WORK=...` is not valid shell syntax.
