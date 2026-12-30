@@ -64,7 +64,6 @@ class Button:
 
     def record(self) -> Dict[str, Any]:
         """JSON record of the button. User-controlled text is sanitized."""
-        button_type = self.raw.type
         record = {
             "index": self.index,
             "row": self.row,
@@ -74,26 +73,7 @@ class Button:
             # Kept from earlier releases: callback data is present.
             "has_callback": self.kind == "callback",
         }
-        url = getattr(button_type, "url", None)
-        if url:
-            record["url"] = url
-        if self.kind == "callback" and self.requires_password:
-            record["requires_password"] = True
-        if self.kind == "switch_inline":
-            record["query"] = sanitize_user_content(
-                button_type.query or "", max_length=_TEXT_LIMIT
-            )
-            record["same_peer"] = bool(button_type.same_peer)
-        if self.kind == "copy":
-            record["copy_text"] = sanitize_user_content(
-                button_type.copy_text, max_length=_TEXT_LIMIT
-            )
-        if self.kind == "user_profile":
-            record["user_id"] = button_type.user_id
-        if self.kind == "request_poll" and button_type.quiz is not None:
-            record["quiz"] = bool(button_type.quiz)
-        if self.kind == "unknown":
-            record["type"] = type(button_type).__name__
+        record.update(button_action(self.raw.type))
         record.update(_style_fields(getattr(self.raw, "style", None)))
         return record
 
@@ -115,6 +95,29 @@ class Keyboard:
                 fields["placeholder"] = sanitize_user_content(placeholder, max_length=_TEXT_LIMIT)
             fields["single_use"] = bool(getattr(self.markup, "single_use", False))
         return fields
+
+
+def button_action(button_type) -> Dict[str, Any]:
+    """What a press does: the kind and its target. Also fits a block-format post's buttons."""
+    kind = _KINDS.get(type(button_type), "unknown")
+    action = {"kind": kind}
+    url = getattr(button_type, "url", None)
+    if url:
+        action["url"] = sanitize_user_content(url, max_length=2048)
+    if kind == "callback" and getattr(button_type, "requires_password", False):
+        action["requires_password"] = True
+    if kind == "switch_inline":
+        action["query"] = sanitize_user_content(button_type.query or "", max_length=_TEXT_LIMIT)
+        action["same_peer"] = bool(button_type.same_peer)
+    if kind == "copy":
+        action["copy_text"] = sanitize_user_content(button_type.copy_text, max_length=_TEXT_LIMIT)
+    if kind == "user_profile":
+        action["user_id"] = button_type.user_id
+    if kind == "request_poll" and button_type.quiz is not None:
+        action["quiz"] = bool(button_type.quiz)
+    if kind == "unknown":
+        action["type"] = type(button_type).__name__
+    return action
 
 
 def _style_fields(style) -> Dict[str, Any]:
