@@ -61,12 +61,12 @@ async def set_quick_reply(
     Args:
         shortcut: Name typed after "/", without the slash.
         message: Full message text.
-        parse_mode: 'html' or 'md' to format the text; plain text when omitted.
+        parse_mode: 'html' or 'md' to format the text; 'plain' or omitted sends it as written.
     """
     try:
         cl = get_client(account)
         name = shortcut.lstrip("/")
-        mode = utils.sanitize_parse_mode(parse_mode) if parse_mode else None
+        mode = utils.sanitize_parse_mode(classic_parse_mode(parse_mode))
         text, entities = mode.parse(message) if mode else (message, [])
         result = await _quick_replies(cl)
         existing = next(

@@ -1213,7 +1213,7 @@ async def send_message(
             parse_mode unset. Combines with format_date.
         parse_mode: Optional formatting mode. Use 'html' for HTML tags (<b>, <i>, <code>, <pre>,
             <a href="...">), 'md' or 'markdown' for Markdown (**bold**, __italic__, `code`,
-            ```pre```), or omit for plain text. Use 'rich'/'rich_markdown' for full
+            ```pre```), or omit (or 'plain') for plain text. Use 'rich'/'rich_markdown' for full
             server-side Markdown (tables, #headings, $formulas$, footnotes, collapsible
             sections) or 'rich_html' for full HTML — rich modes REQUIRE Telegram Premium
             on the account: without it nothing is sent and a structured
@@ -1259,7 +1259,11 @@ async def send_message(
             )
             return _sent_result(_first_sent_message_id(result))
         sent = await cl.send_message(
-            entity, message, parse_mode=parse_mode, reply_to=reply_to, silent=silent
+            entity,
+            message,
+            parse_mode=classic_parse_mode(parse_mode),
+            reply_to=reply_to,
+            silent=silent,
         )
         return _sent_result(sent)
     except Exception as e:
@@ -1358,7 +1362,7 @@ async def send_scheduled_message(
         if parse_mode is not None:
             # Omitted parse_mode keeps Telethon's client default (Markdown) for
             # backward compatibility; 'plain' maps to None, which disables parsing.
-            kwargs["parse_mode"] = None if parse_mode.lower() == "plain" else parse_mode
+            kwargs["parse_mode"] = classic_parse_mode(parse_mode)
         result = await cl.send_message(entity, message, **kwargs)
         message_id = getattr(result, "id", None)
         return f"Scheduled message {message_id} for {dt.isoformat()} in chat {chat_id}."
@@ -3180,7 +3184,8 @@ async def edit_message(
             is not in the text is an error. Plain-text messages only — leave
             parse_mode unset. Combines with format_date.
         parse_mode: Optional formatting mode — same values as send_message: 'md'/'markdown',
-            'html', or 'rich'/'rich_markdown'/'rich_html' for full server-side formatting
+            'html', 'plain' to keep the text as written, or
+            'rich'/'rich_markdown'/'rich_html' for full server-side formatting
             (tables, headings, formulas; REQUIRES Telegram Premium — without it nothing is
             changed and a structured telegram_premium_required result is returned).
             Omitting it keeps the previous behavior of this tool: Telethon's client
@@ -3211,7 +3216,7 @@ async def edit_message(
         # None as "disable parsing", while omitting the argument uses its default
         # parser. Passing None unconditionally would turn previously formatted
         # edits into literal text.
-        extra = {"parse_mode": parse_mode} if parse_mode is not None else {}
+        extra = {"parse_mode": classic_parse_mode(parse_mode)} if parse_mode is not None else {}
         await cl.edit_message(entity, message_id, new_text, **extra)
         return f"Message {message_id} edited."
     except telethon.errors.MessageNotModifiedError:
@@ -4058,7 +4063,8 @@ async def reply_to_message(
             is not in the text is an error. Plain-text messages only — leave
             parse_mode unset. Combines with format_date.
         parse_mode: Optional formatting mode — same values as send_message: 'md'/'markdown',
-            'html', or 'rich'/'rich_markdown'/'rich_html' for full server-side formatting
+            'html', 'plain' to send the text as written, or
+            'rich'/'rich_markdown'/'rich_html' for full server-side formatting
             (tables, headings, formulas; REQUIRES Telegram Premium — without it nothing is
             sent and a structured telegram_premium_required result is returned).
         silent: Send without a notification sound (default False).
@@ -4093,7 +4099,11 @@ async def reply_to_message(
             )
             return f"Replied to message {message_id} in chat {chat_id}."
         await cl.send_message(
-            entity, text, reply_to=message_id, parse_mode=parse_mode, silent=silent
+            entity,
+            text,
+            reply_to=message_id,
+            parse_mode=classic_parse_mode(parse_mode),
+            silent=silent,
         )
         return f"Replied to message {message_id} in chat {chat_id}."
     except Exception as e:
