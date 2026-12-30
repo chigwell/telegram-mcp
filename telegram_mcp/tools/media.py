@@ -1,6 +1,7 @@
 """Media MCP tools."""
 
 import asyncio
+import math
 import weakref
 from telegram_mcp.media_transfer import MediaSaveRestricted, download_media_file
 import hashlib
@@ -11,6 +12,7 @@ import os
 import shutil
 import struct
 import tempfile
+from array import array
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from uuid import uuid4
@@ -1572,6 +1574,44 @@ async def get_media_download(
         )
 
 
+VOICE_SAMPLE_RATE = 8000
+VOICE_WAVEFORM_BARS = 100
+VOICE_SCAN_SECONDS = 20.0
+
+
+async def _voice_attributes(path: str):
+    """Length and waveform of a voice note; without them clients show 0:00 and a flat line.
+
+    Returns None when ffmpeg is missing or cannot read the file: the note then goes out as
+    before, without them.
+    """
+    try:
+        ffmpeg, _ = video_tools.binaries()
+        code, pcm, _ = await video_tools._run(
+            [ffmpeg, "-nostdin", "-loglevel", "error", *video_tools._ffmpeg_input_args(path, 0)]
+            + ["-vn", "-ac", "1", "-ar", str(VOICE_SAMPLE_RATE), "-f", "s16le", "pipe:1"],
+            VOICE_SCAN_SECONDS,
+        )
+    except (video_tools.VideoToolUnavailable, video_tools.OutputTooLarge, asyncio.TimeoutError):
+        return None
+    samples = array("h", pcm[: len(pcm) // 2 * 2])
+    if code != 0 or not samples:
+        return None
+    if sys.byteorder == "big":
+        samples.byteswap()
+    step = math.ceil(len(samples) / VOICE_WAVEFORM_BARS)
+    parts = [samples[i : i + step] for i in range(0, len(samples), step)]
+    peaks = [max(max(part), -min(part)) for part in parts]
+    loudest = max(peaks) or 1
+    return [
+        types.DocumentAttributeAudio(
+            duration=max(1, round(len(samples) / VOICE_SAMPLE_RATE)),
+            voice=True,
+            waveform=utils.encode_waveform(bytes(peak * 31 // loudest for peak in peaks)),
+        )
+    ]
+
+
 @mcp.tool(
     annotations=ToolAnnotations(title="Send Voice", openWorldHint=True, destructiveHint=True)
 )
@@ -1588,6 +1628,7 @@ async def send_voice(
 ) -> str:
     """
     Send a voice message to a chat. File must be an OGG/OPUS voice note.
+    It shows its length and waveform when ffmpeg is on the server's PATH, else 0:00.
     On success, the status line is followed by MessageIDs with the sent message's ID
     (null when Telegram's answer does not name it).
 
@@ -1621,7 +1662,12 @@ async def send_voice(
 
         entity = await resolve_entity(chat_id, cl)
         sent = await cl.send_file(
-            entity, str(safe_path), voice_note=True, reply_to=topic_id, silent=silent
+            entity,
+            str(safe_path),
+            voice_note=True,
+            attributes=await _voice_attributes(str(safe_path)),
+            reply_to=topic_id,
+            silent=silent,
         )
         return _append_message_ids(f"Voice message sent to chat {chat_id} from {safe_path}.", sent)
     except Exception as e:
