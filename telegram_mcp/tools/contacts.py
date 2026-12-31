@@ -633,6 +633,9 @@ async def unblock_user(user_id: Union[int, str], account: Optional[str] = None) 
 async def import_contacts(contacts: list, account: Optional[str] = None) -> str:
     """
     Import a list of contacts. Each contact should be a dict with phone, first_name, last_name.
+
+    The reply lists the phone numbers for which Telegram returned no user, and separately
+    those it did not import because of a limit and wants to be sent again later.
     """
     try:
         if not all(
@@ -651,7 +654,25 @@ async def import_contacts(contacts: list, account: Optional[str] = None) -> str:
             for i, c in enumerate(contacts)
         ]
         result = await cl(functions.contacts.ImportContactsRequest(contacts=input_contacts))
-        return f"Imported {len(result.imported)} contacts."
+        imported = {entry.client_id for entry in result.imported}
+        postponed = set(result.retry_contacts)
+        retry, missing = [], []
+        for contact in input_contacts:
+            if contact.client_id in postponed:
+                retry.append(contact.phone)
+            elif contact.client_id not in imported:
+                missing.append(contact.phone)
+        reply = f"Imported {len(result.imported)} contacts."
+        if missing:
+            reply += (
+                " No Telegram user returned for (no account, or hidden by privacy settings): "
+                f"{', '.join(missing)}."
+            )
+        if retry:
+            reply += (
+                f" Not imported due to a Telegram limit, import again later: {', '.join(retry)}."
+            )
+        return reply
     except Exception as e:
         return log_and_format_error("import_contacts", e, contacts=contacts)
 
