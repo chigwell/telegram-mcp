@@ -131,6 +131,30 @@ async def test_promote_admin_fills_only_missing_rights(install, arguments):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rights", "expected"),
+    [
+        ({"can_delete_messages": False, "ban_users": False}, "unknown admin rights: can_delete_"),
+        ({"post_stories": True}, "unknown admin rights: post_stories."),
+        ({"ban_users": "false", "pin_messages": True}, "must be true or false: ban_users."),
+    ],
+    ids=["misspelled", "unsupported", "not-a-boolean"],
+)
+async def test_promote_admin_refuses_rights_it_would_misread(install, rights, expected):
+    client = install(FakeClient())
+
+    _, response = await groups.mcp.call_tool(
+        "promote_admin", {"group_id": CHAT_ID, "user_id": USER_ID, "rights": rights}
+    )
+
+    # Ignored, a misspelled False would leave the right granted by default.
+    assert client.requests == []
+    assert response["result"].startswith("Error: ")
+    assert expected in response["result"]
+    assert response["result"].endswith("Nothing was changed.")
+
+
+@pytest.mark.asyncio
 async def test_promote_admin_reports_that_the_user_is_not_a_mutual_contact(install):
     client = install(FakeClient(edit_error=UserNotMutualContactError(None)))
 
