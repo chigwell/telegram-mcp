@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from telethon.tl.types import User
+from telethon.tl.types import User, Username
 
 from telegram_mcp import runtime
 
@@ -23,6 +23,41 @@ def test_marked_ids_and_username_take_precedence(monkeypatch):
     assert not runtime.is_chat_allowed(-1000000000042)
     assert not runtime.is_chat_allowed(42, User(id=42, username="blocked"))
     assert "TELEGRAM_BLOCKED_CHAT_IDS" in runtime.check_chat_access("@BLOCKED")
+
+
+def _user_with_usernames(user_id, *names):
+    """A user with collectible usernames: Telegram then leaves `username` empty."""
+    return User(id=user_id, usernames=[Username(name, active=active) for name, active in names])
+
+
+@pytest.mark.parametrize("blocked", ["@First", "second", "@parked"])
+def test_every_username_of_a_chat_is_blocked(monkeypatch, blocked):
+    entity = _user_with_usernames(42, ("first", True), ("Second", True), ("parked", False))
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", blocked)
+
+    assert runtime.is_chat_blocked(42, entity)
+    assert not runtime.is_chat_allowed("@other", entity)
+    assert "TELEGRAM_BLOCKED_CHAT_IDS" in runtime.check_chat_access(42, entity)
+    assert not runtime.is_chat_blocked(43, _user_with_usernames(43, ("firsts", True)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [42, "@second"], ids=["numeric-target", "other-username"])
+async def test_chat_blocked_by_one_of_its_usernames_is_not_resolved(monkeypatch, target):
+    monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@first")
+    monkeypatch.setattr(runtime, "get_client", lambda account=None: object())
+
+    async def resolve(getter, identifier, client, label, try_marked=True):
+        return _user_with_usernames(42, ("first", True), ("second", True))
+
+    monkeypatch.setattr(runtime, "_resolve_with_retries", resolve)
+
+    @runtime.validate_id("chat_id")
+    async def tool(chat_id, account=None):
+        return await runtime.resolve_entity(chat_id, object())
+
+    with pytest.raises(runtime.ChatAccessDeniedError):
+        await tool(chat_id=target)
 
 
 @pytest.mark.asyncio
@@ -54,11 +89,17 @@ async def test_resolved_target_is_checked_before_call(monkeypatch, blocked, targ
 
 
 @pytest.mark.asyncio
-async def test_list_chats_hides_blocked_username_for_each_account(monkeypatch):
+@pytest.mark.parametrize(
+    "hidden",
+    [User(id=1, username="hidden"), _user_with_usernames(1, ("other", True), ("hidden", True))],
+    ids=["username", "usernames"],
+)
+async def test_list_chats_hides_blocked_username_for_each_account(monkeypatch, hidden):
     from telegram_mcp.tools import chats
 
+    hidden.first_name = "Secret"
     monkeypatch.setenv("TELEGRAM_BLOCKED_CHAT_IDS", "@hidden")
-    entities = [User(id=1, username="hidden"), User(id=2, username="visible")]
+    entities = [hidden, User(id=2, username="visible")]
     dialogs = [SimpleNamespace(entity=e, unread_count=0, archived=False) for e in entities]
 
     class Client:
@@ -77,6 +118,7 @@ async def test_list_chats_hides_blocked_username_for_each_account(monkeypatch):
     for account in ("work", "personal"):
         result = await chats.list_chats(account=account)
         assert "hidden" not in result
+        assert "Secret" not in result
         assert "visible" in result
 
 

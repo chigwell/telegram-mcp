@@ -154,7 +154,9 @@ def _folder_state(f, self_id=None):
     shared = isinstance(f, DialogFilterChatlist)
     definition = {
         "title": _folder_title_text(f.title),
-        "title_entities": [entity.to_dict() for entity in getattr(f.title, "entities", [])],
+        "title_entities": [
+            stringify_large_ints(entity.to_dict()) for entity in getattr(f.title, "entities", [])
+        ],
         **{name: getattr(f, name, None) for name in _FOLDER_DISPLAY_OPTIONS},
     }
     for name, field in _PEER_FIELDS.items():
@@ -323,6 +325,8 @@ def _title_entities(data, text):
         ):
             raise _FolderValidationError("Error: title entity is outside the UTF-16 text range.")
         try:
+            if "document_id" in values:
+                values["document_id"] = parse_large_id(values["document_id"])
             result.append(cls(**values))
         except (TypeError, ValueError):
             raise _FolderValidationError("Error: invalid title entity fields.")
@@ -410,6 +414,7 @@ async def update_folder(
     patch fields: title, title_entities (TL entity dictionaries), emoticon, color,
     title_noanimate, contacts, non_contacts, groups, broadcasts, bots, exclude_muted,
     exclude_read, exclude_archived, include_chat_ids, pinned_chat_ids, exclude_chat_ids.
+    Pass a custom emoji's document_id as the string get_folder_snapshot returns.
     Peer lists REPLACE that list; [] clears it. Use exact marked integer peer IDs.
     null clears optional display/flag fields. exclude_archived=false includes archived
     dialogs by folder rules; it does not unarchive any chat. title changes clear entities
@@ -551,12 +556,12 @@ async def _folder_chats(peers, cl, include_username=False):
             chat_info = {
                 "id": get_marked_id(entity),
                 "name": sanitize_name(
-                    getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
+                    getattr(entity, "title", None) or person_name(entity) or "Unknown"
                 ),
                 "type": get_entity_type(entity),
             }
-            if include_username and hasattr(entity, "username") and entity.username:
-                chat_info["username"] = entity.username
+            if include_username and (username := public_username(entity)):
+                chat_info["username"] = username
             chats.append(chat_info)
         except Exception:
             if not _hidden_unknown_peer(peer):
@@ -980,7 +985,7 @@ def _chatlist_entity_name(entity) -> str:
 def _chatlist_entity_line(entity, peer_id: int) -> str:
     if entity is None:
         return f"unknown | - | - | {peer_id}"
-    username = getattr(entity, "username", None)
+    username = public_username(entity)
     handle = f"@{sanitize_name(username)}" if username else "-"
     return (
         f"{_chatlist_entity_kind(entity)} | {_chatlist_entity_name(entity)} | {handle} | "

@@ -1,6 +1,8 @@
 import datetime
 
 import pytest
+from telethon import TelegramClient
+from telethon.sessions import StringSession
 from telethon.tl import types
 
 from telegram_mcp import photo_source
@@ -14,8 +16,9 @@ class _Photo:
 
 
 class _Size:
-    def __init__(self, width):
+    def __init__(self, width, size_type=None):
         self.w = width
+        self.type = size_type
 
 
 class _EntityPhoto:
@@ -274,18 +277,66 @@ async def test_empty_history_returns_no_references_rather_than_raising():
 @pytest.mark.asyncio
 async def test_thumbnail_download_picks_the_largest_size_within_target():
     client = _Client()
-    photo = _Photo(1, sizes=[_Size(90), _Size(320), _Size(1280)])
+    photo = _Photo(1, sizes=[_Size(90, "s"), _Size(320, "m"), _Size(1280, "y")])
     reference = photo_source.PhotoReference(identifier=1, photo=photo, is_current=True)
 
     await photo_source.download_photo_bytes(client, reference, thumbnail=True)
 
-    assert client.requested_thumb == 1
+    assert client.requested_thumb == "m"
 
 
 def test_thumbnail_selection_uses_last_matching_size_in_original_order():
-    photo = _Photo(1, sizes=[_Size(320), _Size(1280), _Size(90), _Size(0)])
+    photo = _Photo(1, sizes=[_Size(320, "m"), _Size(1280, "y"), _Size(90, "s"), _Size(0, "i")])
 
-    assert photo_source._thumbnail_size_index(photo) == 2
+    assert photo_source._thumbnail_size_type(photo) == "s"
+
+
+_STRIPPED = types.PhotoStrippedSize("i", bytes(40))
+_SIZES = [
+    types.PhotoSize("m", 320, 240, 20_000),
+    types.PhotoSize("x", 800, 600, 90_000),
+    types.PhotoSizeProgressive("y", 1280, 960, [30_000, 200_000]),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sizes, video_sizes",
+    [
+        ([_STRIPPED, *_SIZES], None),
+        ([*_SIZES, _STRIPPED], None),
+        ([*reversed(_SIZES), _STRIPPED], None),
+        ([_STRIPPED, *_SIZES], [types.VideoSizeEmojiMarkup(5, [1, 2])]),
+    ],
+    ids=["stripped-first", "stripped-last", "largest-first", "emoji-profile-photo"],
+)
+async def test_thumbnail_is_the_selected_size_whatever_order_telethon_uses(
+    monkeypatch, sizes, video_sizes
+):
+    # Telethon adds the video sizes and sorts all of them before it applies `thumb`.
+    client = TelegramClient(StringSession(), 1, "hash")
+    requested = []
+
+    async def _download_file(location, *args, **kwargs):
+        requested.append(location.thumb_size)
+        return b"jpeg"
+
+    monkeypatch.setattr(client, "download_file", _download_file)
+    photo = types.Photo(
+        id=1,
+        access_hash=2,
+        file_reference=b"",
+        date=None,
+        sizes=sizes,
+        dc_id=2,
+        video_sizes=video_sizes,
+    )
+    reference = photo_source.PhotoReference(identifier=1, photo=photo, is_current=True)
+
+    downloaded = await photo_source.download_photo_bytes(client, reference, thumbnail=True)
+
+    assert downloaded == b"jpeg"
+    assert requested == ["m"]
 
 
 @pytest.mark.asyncio

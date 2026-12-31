@@ -159,14 +159,15 @@ async def find_photo_reference(
     return next((each for each in references if each.identifier == identifier), None)
 
 
-def _thumbnail_size_index(photo: Any) -> Optional[int]:
+def _thumbnail_size_type(photo: Any) -> Optional[str]:
+    """Type of the size to download, not its index: Telethon sorts the sizes first."""
     available_sizes = getattr(photo, "sizes", None) or []
-    selected_index = None
-    for index, size in enumerate(available_sizes):
+    selected_type = None
+    for size in available_sizes:
         width = getattr(size, "w", 0) or 0
         if 0 < width <= THUMBNAIL_TARGET_PIXELS:
-            selected_index = index
-    return selected_index
+            selected_type = size.type
+    return selected_type
 
 
 async def download_photo_bytes(
@@ -174,9 +175,9 @@ async def download_photo_bytes(
 ) -> bytes:
     """Download one referenced photo straight to memory, never to disk."""
     if thumbnail:
-        size_index = _thumbnail_size_index(reference.photo)
-        if size_index is not None:
-            downloaded = await client.download_media(reference.photo, file=bytes, thumb=size_index)
+        size_type = _thumbnail_size_type(reference.photo)
+        if size_type is not None:
+            downloaded = await client.download_media(reference.photo, file=bytes, thumb=size_type)
             if downloaded:
                 return downloaded
     return await client.download_media(reference.photo, file=bytes)

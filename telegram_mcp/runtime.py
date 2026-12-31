@@ -6,6 +6,7 @@ import sys
 import json
 import time
 import asyncio
+import contextvars
 import logging
 import math
 import unicodedata
@@ -147,6 +148,20 @@ def parse_large_id(value: Union[int, str]) -> int:
     them, so tools also take the digits as a string. Raises ValueError otherwise.
     """
     return int(str(value).strip().strip("\"'"))
+
+
+def stringify_large_ints(data: Any) -> Any:
+    """Copy a raw Telegram dump with every integer of 2^53 or more as a string.
+
+    For to_dict() output, where the 64-bit fields are not picked one by one.
+    """
+    if isinstance(data, dict):
+        return {key: stringify_large_ints(value) for key, value in data.items()}
+    if isinstance(data, list):
+        return [stringify_large_ints(value) for value in data]
+    if isinstance(data, int) and abs(data) >= 2**53:
+        return str(data)
+    return data
 
 
 def get_marked_id(entity: Any) -> int:
@@ -1479,7 +1494,11 @@ async def _force_reconnect(cl: TelegramClient):
     except Exception:
         pass
     try:
-        await asyncio.wait_for(cl.connect(), timeout=_RECONNECT_TIMEOUT)
+        # connect() starts Telethon's update loop. Started in the context of a tool call, it
+        # would keep that call's state for later updates, such as an action tool's exemption
+        # from the blocklist.
+        connecting = asyncio.create_task(cl.connect(), context=contextvars.Context())
+        await asyncio.wait_for(connecting, timeout=_RECONNECT_TIMEOUT)
     except AuthKeyDuplicatedError as exc:
         # Telegram permanently invalidates an auth key used from two IPs at
         # once, so retrying here can never succeed — surface it instead of
@@ -1912,6 +1931,18 @@ def read_status_policy_error(chat_id: int) -> Optional[str]:
     return None
 
 
+def _entity_usernames(entity: Any) -> set[str]:
+    """Every username of a chat, lowercase and without "@".
+
+    A chat with a collectible username has them all in ``usernames`` and leaves
+    ``username`` empty (https://core.telegram.org/api/fragment). An inactive one
+    counts too: it stays assigned to this chat, so it cannot name another.
+    """
+    names = [getattr(entity, "username", None)]
+    names += [getattr(item, "username", None) for item in getattr(entity, "usernames", None) or []]
+    return {str(name).lstrip("@").lower() for name in names if name}
+
+
 def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
     blocked = get_blocked_chat_ids()
     if not blocked:
@@ -1931,8 +1962,7 @@ def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
                     return True
             except Exception:
                 pass
-        username = getattr(entity, "username", None)
-        if username and str(username).lstrip("@").lower() in blocked:
+        if not blocked.isdisjoint(_entity_usernames(entity)):
             return True
     return False
 
@@ -1982,16 +2012,24 @@ def is_chat_allowed(chat_identifier: Any, entity: Any = None) -> bool:
     return False
 
 
-def check_chat_access(chat_identifier: Any, entity: Any = None) -> Optional[str]:
-    """Return an error message if chat access is restricted, or None if allowed."""
+def check_chat_access(
+    chat_identifier: Any, entity: Any = None, shown_as: Optional[str] = None
+) -> Optional[str]:
+    """Return an error message if chat access is restricted, or None if allowed.
+
+    The message names the chat the way the caller did: by the alias or title an ID was
+    resolved from, or by ``shown_as``. The ID of a restricted chat must not appear in it
+    unless the caller gave that ID.
+    """
+    shown = shown_as or alias_wording(chat_identifier) or chat_identifier
     if _chat_policy_action.get() is None and is_chat_blocked(chat_identifier, entity):
         return (
-            f"Access to chat '{chat_identifier}' is restricted by privacy policy "
+            f"Access to chat '{shown}' is restricted by privacy policy "
             "(TELEGRAM_BLOCKED_CHAT_IDS)."
         )
     if not is_chat_allowed(chat_identifier, entity):
         return (
-            f"Access to chat '{chat_identifier}' is restricted by privacy policy "
+            f"Access to chat '{shown}' is restricted by privacy policy "
             "(TELEGRAM_ALLOWED_CHAT_IDS)."
         )
     return None
@@ -2420,19 +2458,15 @@ def format_entity(entity) -> Dict[str, Any]:
 
     if hasattr(entity, "title"):
         result["name"] = sanitize_name(entity.title)
-        result["type"] = "group" if isinstance(entity, Chat) else "channel"
-        if getattr(entity, "username", None):
-            result["username"] = entity.username
+        # Supergroups are Channel objects too, so the class alone does not tell them apart.
+        result["type"] = get_entity_filter_type(entity) or "channel"
+        if username := public_username(entity):
+            result["username"] = username
     elif hasattr(entity, "first_name"):
-        name_parts = []
-        if entity.first_name:
-            name_parts.append(entity.first_name)
-        if hasattr(entity, "last_name") and entity.last_name:
-            name_parts.append(entity.last_name)
-        result["name"] = sanitize_name(" ".join(name_parts))
+        result["name"] = sanitize_name(person_name(entity))
         result["type"] = "user"
-        if hasattr(entity, "username") and entity.username:
-            result["username"] = entity.username
+        if username := public_username(entity):
+            result["username"] = username
         if hasattr(entity, "phone") and entity.phone:
             result["phone"] = entity.phone
 
@@ -2443,6 +2477,16 @@ def format_entity(entity) -> Dict[str, Any]:
 # formulas, collapsible sections — the June 2026 "Rich Messages" feature).
 # Sending rich messages requires Telegram Premium on the account.
 RICH_PARSE_MODES = {"rich", "rich_md", "rich_markdown", "rich_html"}
+
+
+def classic_parse_mode(parse_mode: Optional[str]) -> Optional[str]:
+    """Return parse_mode as Telethon takes it.
+
+    Telethon has no 'plain' mode and raises for the word; None keeps the text as written.
+    """
+    if parse_mode and parse_mode.lower() == "plain":
+        return None
+    return parse_mode
 
 
 async def account_is_premium(client) -> bool:
@@ -3341,8 +3385,11 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
         if is_chat_blocked(resolved_id, policy_entity) or is_chat_blocked(identifier):
             redaction = _chat_policy_action.get()
             if redaction is None:
+                # Some tools return this message as it is.
+                shown_as = alias_wording(original) or str(original)
                 raise ChatAccessDeniedError(
-                    check_chat_access(resolved_id, policy_entity) or check_chat_access(identifier)
+                    check_chat_access(resolved_id, policy_entity, shown_as=shown_as)
+                    or check_chat_access(identifier, shown_as=shown_as)
                 )
             redaction[0] = True
         if allowlist_applies:
@@ -3409,6 +3456,21 @@ def person_name(entity) -> str:
     return name
 
 
+def public_username(entity) -> Optional[str]:
+    """The username to show for a user or chat, and to build its t.me links with.
+
+    With a collectible username Telegram leaves ``username`` empty and lists every
+    name in ``usernames``, the main one first (https://core.telegram.org/api/fragment).
+    """
+    username = getattr(entity, "username", None)
+    if username:
+        return username
+    for item in getattr(entity, "usernames", None) or ():
+        if getattr(item, "active", False):
+            return item.username
+    return None
+
+
 def get_sender_name(message) -> str:
     """Helper function to get sender name from a message.
 
@@ -3432,7 +3494,7 @@ def get_sender_name(message) -> str:
 def get_sender_username(message) -> Optional[str]:
     """Public @username of the message sender, if any (sanitized)."""
     sender = getattr(message, "sender", None)
-    username = getattr(sender, "username", None) if sender else None
+    username = public_username(sender)
     return sanitize_name(username) if username else None
 
 
