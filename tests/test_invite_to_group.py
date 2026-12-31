@@ -293,3 +293,70 @@ async def test_channel_invite_error_is_reported_after_one_request(
     assert isinstance(requests[0], functions.channels.InviteToChannelRequest)
     assert requests[0].channel is channel
     assert requests[0].users == [user]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_start"),
+    [
+        (rpcerrorlist.InputUserDeactivatedError(request=None), "An error occurred"),
+        (rpcerrorlist.FloodWaitError(request=None, capture=30), "Rate limit exceeded (FloodWait)"),
+        (ConnectionError("lost"), "An error occurred"),
+    ],
+    ids=["refused-user", "flood-wait", "connection"],
+)
+async def test_basic_group_error_reports_progress(monkeypatch, error, expected_start):
+    group = SimpleNamespace(id=555, title="Basic\nGroup\x00")
+    users = {user_id: SimpleNamespace(id=user_id) for user_id in range(41, 48)}
+    client = FakeInviteClient(
+        add_user_errors={
+            42: rpcerrorlist.UserAlreadyParticipantError(request=None),
+            43: rpcerrorlist.UserPrivacyRestrictedError(request=None),
+            45: error,
+        },
+        missing={44},
+    )
+    _patch(monkeypatch, client, {555: group, **users})
+
+    result = await groups.invite_to_group(group_id=555, user_ids=list(users))
+
+    # The loop stops at the error: a flood wait must not be followed by more requests.
+    assert [r.user_id.id for r in client.requests] == [41, 42, 43, 44, 45]
+    assert result.startswith(expected_start)
+    assert result.endswith(
+        " Before that, invited 1 users to Basic Group (1 already a participant) "
+        "(failed: 43: UserPrivacyRestrictedError) (not added: 44). "
+        "Stopped at user 45, whose invitation is not confirmed. Not attempted: 46, 47."
+    )
+
+
+@pytest.mark.asyncio
+async def test_basic_group_error_on_last_user_lists_nothing_unattempted(monkeypatch):
+    group = SimpleNamespace(id=555, title="Basic Group")
+    client = FakeInviteClient(
+        add_user_errors={42: rpcerrorlist.ChatAdminRequiredError(request=None)}
+    )
+    _patch(
+        monkeypatch,
+        client,
+        {555: group, 41: SimpleNamespace(id=41), 42: SimpleNamespace(id=42)},
+    )
+
+    result = await groups.invite_to_group(group_id=555, user_ids=[41, 42])
+
+    assert result.endswith(
+        " Before that, invited 1 users to Basic Group. "
+        "Stopped at user 42, whose invitation is not confirmed."
+    )
+
+
+@pytest.mark.asyncio
+async def test_basic_group_error_on_only_user_stays_plain(monkeypatch):
+    group = SimpleNamespace(id=555, title="Basic Group")
+    error = rpcerrorlist.InputUserDeactivatedError(request=None)
+    client = FakeInviteClient(add_user_errors={41: error})
+    _patch(monkeypatch, client, {555: group, 41: SimpleNamespace(id=41)})
+
+    result = await groups.invite_to_group(group_id=555, user_ids=[41])
+
+    assert result == groups.log_and_format_error("invite_to_group", error)
