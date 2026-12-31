@@ -3604,14 +3604,6 @@ def _path_is_within_any_root(candidate: Path, roots: List[Path]) -> bool:
     return any(_path_is_within_root(candidate, root) for root in roots)
 
 
-def _path_within_effective_and_server_roots(candidate: Path, roots: List[Path]) -> bool:
-    if not _path_is_within_any_root(candidate, roots):
-        return False
-    if SERVER_ALLOWED_ROOTS and not _path_is_within_any_root(candidate, SERVER_ALLOWED_ROOTS):
-        return False
-    return True
-
-
 def _constrain_client_roots(client_roots: List[Path], server_roots: List[Path]) -> List[Path]:
     """Intersect client-supplied roots with operator-configured server roots.
 
@@ -3930,9 +3922,7 @@ async def _resolve_readable_file_path(
     except FileNotFoundError:
         return None, f"File not found: {raw_path}"
 
-    if not _path_within_effective_and_server_roots(candidate, roots) or _is_local_transfer_grant(
-        candidate
-    ):
+    if not _path_is_within_any_root(candidate, roots) or _is_local_transfer_grant(candidate):
         return None, "Path is outside allowed roots."
     if not candidate.is_file():
         return None, f"Path is not a file: {candidate}"
@@ -3983,8 +3973,8 @@ async def _resolve_writable_file_path(
     candidate = candidate.resolve(strict=False)
     parent = candidate.parent.resolve(strict=False)
     if (
-        not _path_within_effective_and_server_roots(candidate, roots)
-        or not _path_within_effective_and_server_roots(parent, roots)
+        not _path_is_within_any_root(candidate, roots)
+        or not _path_is_within_any_root(parent, roots)
         or _is_local_transfer_grant(candidate)
     ):
         return None, "Path is outside allowed roots."
