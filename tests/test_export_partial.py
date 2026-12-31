@@ -1,6 +1,7 @@
 """A history export that fails on a later chat keeps the chats it already finished."""
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -112,6 +113,46 @@ async def test_failed_write_is_reported(export, monkeypatch, tmp_path, tool):
 
     assert result.startswith("An error occurred")
     assert result.endswith(" The 3 chat(s) exported before this could not be saved.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [3, None], ids=["partial", "complete"])
+@pytest.mark.parametrize("tool", TOOLS)
+async def test_write_failing_midway_keeps_the_existing_file(
+    export, monkeypatch, tmp_path, tool, failing
+):
+    out = tmp_path / "export.json"
+    before = '{"chats": {"9": {"messages": [{"id": 90}]}}}'
+    out.write_text(before, encoding="utf-8")
+    written = []
+
+    def fail_midway(obj, fh, **kwargs):
+        fh.write('{"chats": {')
+        fh.flush()
+        written.append(fh.name)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(messages.json, "dump", fail_midway)
+
+    result = await export(tool, Client(failing=failing))
+
+    assert written
+    assert "could not be saved" in result
+    assert out.read_text(encoding="utf-8") == before
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+async def test_export_keeps_the_mode_of_the_existing_file(export, tmp_path):
+    out = tmp_path / "export.json"
+    out.write_text('{"chats": {}}', encoding="utf-8")
+    out.chmod(0o600)
+
+    await export("export_chat_history", Client())
+
+    assert out.stat().st_mode & 0o777 == 0o600
+    assert set(_saved(tmp_path)) == {"1", "2", "3"}
 
 
 @pytest.mark.asyncio

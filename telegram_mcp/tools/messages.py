@@ -2,6 +2,8 @@
 
 import base64
 import math
+import shutil
+from uuid import uuid4
 
 from telegram_mcp.runtime import *
 from telegram_mcp import transcription
@@ -5643,8 +5645,18 @@ def _record_export_chat(chats, stats, numeric_id, records, **metadata):
 def _write_export(out, result, stats):
     """Write the export file and build the summary both history exports return."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
+    # Write next to the target and rename, so a failed write keeps the existing file.
+    partial = out.with_name(f".{uuid4().hex}.tmp")
+    try:
+        with open(partial, "x", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if out.exists():
+            shutil.copymode(out, partial)
+        os.replace(partial, out)
+    finally:
+        partial.unlink(missing_ok=True)
 
     return json.dumps(
         {
