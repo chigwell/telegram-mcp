@@ -73,7 +73,7 @@ docs = [
     "pygments>=2.20",
 ]
 dev = [
-    "black>=25.9.0",
+    "black>=26.10.1",
     "flake8>=7.3.0",
     "httpx2>=2.14.0",
     "pre-commit>=4.6.0",
