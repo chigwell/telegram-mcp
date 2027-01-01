@@ -3105,6 +3105,9 @@ async def match_dialog_title(reference: str, account: Optional[str] = None) -> O
     Case and runs of whitespace are ignored and nothing looser counts: a near miss
     could name a different chat. Two dialogs with the title also give None, so the
     caller asks the user instead of choosing.
+
+    A basic group that was upgraded gives way to its own supergroup: Telegram keeps
+    the old dialog under the same title, but new messages go to the supergroup.
     """
     try:
         client = get_client(account)
@@ -3113,11 +3116,15 @@ async def match_dialog_title(reference: str, account: Optional[str] = None) -> O
     await ensure_connected(client)
     wanted = " ".join(reference.split()).casefold()
     matches = {
-        get_marked_id(dialog.entity)
+        get_marked_id(dialog.entity): dialog.entity
         for dialog in await client.get_dialogs()
         if " ".join((dialog.name or "").split()).casefold() == wanted
     }
-    return matches.pop() if len(matches) == 1 else None
+    for chat_id, entity in list(matches.items()):
+        new_id = getattr(getattr(entity, "migrated_to", None), "channel_id", None)
+        if new_id and utils.get_peer_id(types.PeerChannel(new_id)) in matches:
+            del matches[chat_id]
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def alias_failure(original: Any, identifier: Any) -> Optional[AliasNeedsUser]:

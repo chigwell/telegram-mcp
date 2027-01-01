@@ -432,6 +432,69 @@ async def test_validate_id_denies_a_titled_chat_outside_the_allowlist(
     assert "read:" not in denied
 
 
+def _upgraded_group(chat_id: int, title: str) -> Chat:
+    """What Telegram keeps of a basic group after it became supergroup 1234567890."""
+    group = _typed_basic_group(chat_id, title)
+    group.deactivated = True
+    group.migrated_to = types.InputChannel(channel_id=1234567890, access_hash=1)
+    return group
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reference, allowlist",
+    [("Dev News", ""), ("Dev News", DEV_NEWS_ID), ("Dev_News", DEV_NEWS_ID)],
+)
+async def test_validate_id_title_names_the_supergroup_not_the_upgraded_group(
+    monkeypatch, tmp_path, reference, allowlist
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(allowlist))
+    _titled_dialogs(
+        monkeypatch,
+        FakeDialog(_typed_channel(1234567890, reference)),
+        FakeDialog(_upgraded_group(777, reference)),
+    )
+
+    assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement",
+    [[], ["Dev 2027"], ["Dev News"]],
+    ids=["replacement absent", "replacement renamed", "replacement has the title too"],
+)
+async def test_validate_id_asks_when_an_unrelated_chat_shares_the_upgraded_groups_title(
+    monkeypatch, tmp_path, replacement
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    _titled_dialogs(
+        monkeypatch,
+        FakeDialog(_typed_channel(5550001, "Dev News")),
+        *[FakeDialog(_typed_channel(1234567890, title)) for title in replacement],
+        FakeDialog(_upgraded_group(777, "Dev News")),
+    )
+
+    payload = json.loads(await _read_chat(chat_id="Dev News"))
+    assert payload["error"] == "unknown_contact"
+    assert payload["nothing_sent"] is True
+
+
+@pytest.mark.asyncio
+async def test_validate_id_still_finds_an_upgraded_group_that_alone_has_the_title(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    _titled_dialogs(
+        monkeypatch,
+        FakeDialog(_typed_channel(1234567890, "Dev 2027")),
+        FakeDialog(_upgraded_group(777, "Dev News")),
+    )
+
+    assert await _read_chat(chat_id="Dev News") == "read:-777"
+
+
 # ==============================================================================
 # 4. list_chats & get_chats Filtering Tests
 # ==============================================================================
