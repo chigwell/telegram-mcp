@@ -288,7 +288,9 @@ def _enqueue_group_message(event, sender, account: Optional[str]) -> None:
         "sender_id": getattr(sender, "id", None),
         "sender": sanitize_name(utils.get_display_name(sender) or str(event.chat_id)),
         "username": public_username(sender),
-        "text": sanitize_user_content(getattr(msg, "message", None) or "", max_length=500),
+        "text": sanitize_user_content(
+            getattr(msg, "message", None) or rich_message_text(msg), max_length=500
+        ),
         "reply_to": reply_to,
         "date": date.isoformat() if date is not None else None,
     }

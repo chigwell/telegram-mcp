@@ -1,6 +1,7 @@
 """Telegram Business quick reply tools."""
 
 from telegram_mcp.runtime import *
+from sanitize import MESSAGE_BODY_MAX_LENGTH
 from telegram_mcp.tools.messages import get_custom_emoji_metadata, get_media_label
 
 
@@ -36,7 +37,9 @@ async def get_quick_replies(account: Optional[str] = None) -> str:
             msg = top_messages.get(reply.top_message)
             if msg is not None:
                 record["message_id"] = msg.id
-                record["text"] = sanitize_user_content(msg.message)
+                record["text"] = sanitize_user_content(
+                    msg.message or rich_message_text(msg), max_length=MESSAGE_BODY_MAX_LENGTH
+                )
                 if media := get_media_label(msg):
                     record["media"] = media
                 record.update(get_custom_emoji_metadata(msg))
