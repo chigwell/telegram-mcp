@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -144,15 +145,38 @@ async def test_write_failing_midway_keeps_the_existing_file(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
-async def test_export_keeps_the_mode_of_the_existing_file(export, tmp_path):
+@pytest.mark.parametrize("failing", [3, None], ids=["partial", "complete"])
+@pytest.mark.parametrize(
+    "existing_mode, final_mode", [(None, 0o644), (0o600, 0o600), (0o664, 0o664)]
+)
+async def test_temporary_file_is_private_until_the_export_is_written(
+    export, monkeypatch, tmp_path, failing, existing_mode, final_mode
+):
     out = tmp_path / "export.json"
-    out.write_text('{"chats": {}}', encoding="utf-8")
-    out.chmod(0o600)
+    if existing_mode is not None:
+        out.write_text('{"chats": {}}', encoding="utf-8")
+        out.chmod(existing_mode)
+    dump = json.dump
+    modes = []
 
-    await export("export_chat_history", Client())
+    def recording_dump(obj, fh, **kwargs):
+        modes.append(stat.S_IMODE(os.fstat(fh.fileno()).st_mode))
+        dump(obj, fh, **kwargs)
+        fh.flush()
+        modes.append(stat.S_IMODE(os.fstat(fh.fileno()).st_mode))
 
-    assert out.stat().st_mode & 0o777 == 0o600
-    assert set(_saved(tmp_path)) == {"1", "2", "3"}
+    monkeypatch.setattr(messages.json, "dump", recording_dump)
+    previous_umask = os.umask(0o022)
+    try:
+        await export("export_chat_history", Client(failing=failing))
+        assert os.umask(0o022) == 0o022
+    finally:
+        os.umask(previous_umask)
+
+    assert modes == [0o600, 0o600]
+    assert stat.S_IMODE(out.stat().st_mode) == final_mode
+    assert list(tmp_path.iterdir()) == [out]
+    assert set(_saved(tmp_path)) == ({"1", "2"} if failing else {"1", "2", "3"})
 
 
 @pytest.mark.asyncio

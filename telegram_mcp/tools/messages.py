@@ -2,8 +2,8 @@
 
 import base64
 import math
-import shutil
-from uuid import uuid4
+import stat
+import tempfile
 
 from telegram_mcp.runtime import *
 from telegram_mcp import transcription
@@ -5645,18 +5645,26 @@ def _record_export_chat(chats, stats, numeric_id, records, **metadata):
 def _write_export(out, result, stats):
     """Write the export file and build the summary both history exports return."""
     out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        mode = stat.S_IMODE(out.stat().st_mode)
+    else:
+        umask = os.umask(0o077)  # the umask can only be read by setting it
+        os.umask(umask)
+        mode = 0o666 & ~umask
     # Write next to the target and rename, so a failed write keeps the existing file.
-    partial = out.with_name(f".{uuid4().hex}.tmp")
+    # mkstemp creates the file as 0600; it gets its final mode once it is complete.
+    fd, partial = tempfile.mkstemp(dir=out.parent, prefix=".export-", suffix=".tmp")
     try:
-        with open(partial, "x", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=2, default=json_serializer, ensure_ascii=False)
             fh.flush()
+            if os.name != "nt":
+                os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
-        if out.exists():
-            shutil.copymode(out, partial)
         os.replace(partial, out)
-    finally:
-        partial.unlink(missing_ok=True)
+    except BaseException:
+        os.unlink(partial)
+        raise
 
     return json.dumps(
         {
