@@ -460,23 +460,37 @@ async def test_validate_id_title_names_the_supergroup_not_the_upgraded_group(
 
 
 @pytest.mark.asyncio
-async def test_validate_id_title_of_an_upgraded_group_alone_is_not_used(monkeypatch, tmp_path):
-    # The supergroup was renamed later; the old title must not lead to the dead group.
+@pytest.mark.parametrize(
+    "replacement",
+    [[], ["Dev 2027"], ["Dev News"]],
+    ids=["replacement absent", "replacement renamed", "replacement has the title too"],
+)
+async def test_validate_id_asks_when_an_unrelated_chat_shares_the_upgraded_groups_title(
+    monkeypatch, tmp_path, replacement
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    _titled_dialogs(
+        monkeypatch,
+        FakeDialog(_typed_channel(5550001, "Dev News")),
+        *[FakeDialog(_typed_channel(1234567890, title)) for title in replacement],
+        FakeDialog(_upgraded_group(777, "Dev News")),
+    )
+
+    payload = json.loads(await _read_chat(chat_id="Dev News"))
+    assert payload["error"] == "unknown_contact"
+    assert payload["nothing_sent"] is True
+
+
+@pytest.mark.asyncio
+async def test_validate_id_still_finds_an_upgraded_group_that_alone_has_the_title(
+    monkeypatch, tmp_path
+):
     monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
     _titled_dialogs(
         monkeypatch,
         FakeDialog(_typed_channel(1234567890, "Dev 2027")),
         FakeDialog(_upgraded_group(777, "Dev News")),
     )
-
-    payload = json.loads(await _read_chat(chat_id="Dev News"))
-    assert payload["error"] == "unknown_contact"
-
-
-@pytest.mark.asyncio
-async def test_validate_id_resolves_a_basic_group_by_its_title(monkeypatch, tmp_path):
-    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
-    _titled_dialogs(monkeypatch, FakeDialog(_typed_basic_group(777, "Dev News")))
 
     assert await _read_chat(chat_id="Dev News") == "read:-777"
 
