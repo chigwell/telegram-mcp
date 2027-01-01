@@ -125,6 +125,17 @@ Two jobs can transfer concurrently. Documents of at least 1 MiB use up to
 four simultaneous part requests shared by the jobs. The existing synchronous
 `download_media` workflow is unchanged.
 
+### Rich message Markdown
+
+`get_messages` accepts `rich_format="markdown"` for structured rich messages.
+The default `plain` mode and existing responses are unchanged. The
+reconstructed body uses the same per-message line, with `rich`, `partial`,
+`truncated` and `unsupported=...` markers when relevant. Check those markers
+before treating the text as complete, and request fewer messages when the
+response is truncated. Rich content is rendered locally from Telegram's
+blocks without extra requests; normal message text and media captions keep
+their existing priority over rich blocks.
+
 ## Development
 
 Install the Git hooks once with `uv run --locked pre-commit install`. Commits check staged Python files with the locked versions of Black and Flake8. Dockerfile and Compose edits run their own checks. To check the whole tree, run `uv run --locked pre-commit run --all-files`.

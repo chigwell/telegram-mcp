@@ -1,10 +1,12 @@
 """Messages MCP tools."""
 
 import base64
+import functools
+import inspect
 import math
 
 from telegram_mcp.runtime import *
-from telegram_mcp import transcription
+from telegram_mcp import transcription, rich_format as rich_renderer
 from sanitize import MESSAGE_BODY_MAX_LENGTH
 from telegram_mcp.keyboards import CALLBACK_KINDS, keyboard_of
 from telegram_mcp.audit import record_audit_event
@@ -687,12 +689,29 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
     return d
 
 
-def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False) -> str:
+def format_message_line(
+    msg, chat_id: Optional[int] = None, forum: bool = False, *, markdown: bool = False
+) -> str:
     """Single-line human-readable message representation with ALL key flags.
 
     chat_id enables voice/video-note transcript enrichment via the cache -
     see message_to_dict for why it's optional.
     """
+    raw = (
+        sanitize_user_content(msg.message, max_length=MESSAGE_BODY_MAX_LENGTH)
+        if getattr(msg, "message", None)
+        else ""
+    )
+    rendered = None
+    if markdown and getattr(msg, "rich_message", None) is not None:
+        if (
+            not raw
+            or raw == "[empty]"
+            and not sanitize_user_content(msg.message, preserve_layout=True).strip()
+        ):
+            rendered = rich_renderer.render_rich(msg)
+    # Don't re-enter an over-budget tree through the legacy metadata walkers.
+    skip_tree = rendered is not None and rendered["truncated"]
     parts = [f"ID: {msg.id}", get_sender_info(msg), f"Date: {msg.date}"]
 
     topic_id = message_topic_id(msg, forum)
@@ -709,7 +728,7 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
         parts.append(f'quoting "{preview}"')
 
     flags = []
-    media_label = get_media_label(msg)
+    media_label = "" if skip_tree else get_media_label(msg)
     if media_label:
         flags.append(f"📎 {media_label}")
     grouped_id = getattr(msg, "grouped_id", None)
@@ -736,7 +755,7 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
     if engagement_info:
         parts.append(engagement_info)
 
-    custom_emojis = get_custom_emoji_metadata(msg)
+    custom_emojis = {} if skip_tree else get_custom_emoji_metadata(msg)
     if custom_emojis:
         parts.append(
             f"custom_emojis: {json.dumps(custom_emojis['custom_emojis'], ensure_ascii=False)}"
@@ -745,12 +764,12 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
     if links_part:
         parts.append(links_part)
 
-    raw = (
-        sanitize_user_content(msg.message, max_length=MESSAGE_BODY_MAX_LENGTH)
-        if getattr(msg, "message", None)
-        else ""
-    )
-    if not raw:
+    if rendered is not None:
+        raw = rendered["text"]
+        parts.extend(key for key in ("rich", "partial", "truncated") if rendered[key])
+        if rendered["unsupported_blocks"]:
+            parts.append("unsupported=" + ",".join(rendered["unsupported_blocks"]))
+    elif not raw:
         rich_text = rich_message_text(msg)
         if rich_text:
             raw = sanitize_user_content(rich_text, max_length=MESSAGE_BODY_MAX_LENGTH)
@@ -768,7 +787,22 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
     return " | ".join(parts) + f" | Message: {safe_text}"
 
 
+def _check_rich_format(fn):
+    """Reject invalid modes before validate_id can resolve an unknown username."""
+    signature = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    async def checked(*args, **kwargs):
+        mode = signature.bind_partial(*args, **kwargs).arguments.get("rich_format", "plain")
+        if mode not in ("plain", "markdown"):
+            return "Invalid rich_format: expected plain or markdown."
+        return await fn(*args, **kwargs)
+
+    return checked
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Get Messages", openWorldHint=True, readOnlyHint=True))
+@_check_rich_format
 @with_account(readonly=True)
 @validate_id("chat_id", topic_aware=True)
 @flood_category("history")
@@ -779,6 +813,7 @@ async def get_messages(
     account: Optional[str] = None,
     topic_id: Union[int, str, None] = None,
     message_ids: Optional[List[int]] = None,
+    rich_format: str = "plain",
 ) -> str:
     """
     Get paginated messages from a specific chat, or exact messages by ID.
@@ -789,6 +824,8 @@ async def get_messages(
     Lines include custom_emojis when present: unique {emoji, id} pairs, with IDs
     as strings. Reuse them with send_message/reply_to_message and parse_mode='html'.
     Args:
+        rich_format: plain (default) or markdown for structured posts. Check partial,
+                     truncated and unsupported markers before interpreting the result.
         chat_id: The ID or username of the chat.
         page: Page number (1-indexed).
         page_size: Number of messages per page (at least 1).
@@ -848,18 +885,24 @@ async def get_messages(
             messages = keep_allowed_topics(messages, effective)
         if not messages:
             if missing:
-                return f"Not found: {missing}"
+                line = f"Not found: {missing}"
+                return rich_renderer.response([line]) if rich_format == "markdown" else line
             return "No messages found for this page."
         numeric_chat_id = get_marked_id(entity)
         await transcription.prefetch_transcripts(cl, entity, numeric_chat_id, messages)
         forum = bool(getattr(entity, "forum", False))
-        lines = [format_message_line(msg, numeric_chat_id, forum) for msg in messages]
+        if rich_format == "markdown":
+            lines = [
+                format_message_line(msg, numeric_chat_id, forum, markdown=True) for msg in messages
+            ]
+        else:
+            lines = [format_message_line(msg, numeric_chat_id, forum) for msg in messages]
         topics = await topics_for_messages(cl, entity, messages)
         if topics:
             lines.append("Topics: " + json.dumps(topics, ensure_ascii=False))
         if missing:
             lines.append(f"Not found: {missing}")
-        return "\n".join(lines)
+        return rich_renderer.response(lines) if rich_format == "markdown" else "\n".join(lines)
     except Exception as e:
         return log_and_format_error(
             "get_messages",
