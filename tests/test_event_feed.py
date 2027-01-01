@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from telethon.tl import types
 
 from telegram_mcp.tools import events
 
@@ -462,3 +463,81 @@ async def test_group_queues_are_isolated_and_shared_only_on_request(monkeypatch)
     assert shared["account"] == "second"
     empty = json.loads(await events.wait_for_chat_message(-100, account="second", timeout=0))
     assert empty["event"] is False
+
+
+FORUM = SimpleNamespace(forum=True)
+GROUP = SimpleNamespace(forum=False)
+SUPERGROUP_ID = -1000000000100
+BASIC_GROUP_ID = -100
+
+
+async def _wait_for_one(monkeypatch, chat_id, chat, header):
+    client = object()
+    monkeypatch.setattr(events, "clients", {"main": client})
+    monkeypatch.setattr(events, "get_client", lambda account=None: client)
+    monkeypatch.setattr(events, "_wait_target", _target(chat_id))
+    event = _group_event(chat_id, 95, "hi")
+    event.chat = chat
+    event.message.reply_to = types.MessageReplyHeader(**header) if header else None
+    await events._on_new_incoming(event, "main")
+
+    hit = json.loads(await events.wait_for_chat_message(chat_id=chat_id, timeout=0.2))
+    assert hit["message_id"] == 95
+    return hit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chat, header, reply_to, topic",
+    [
+        # A message that only sits in topic 77 names the topic's id as the reply target.
+        (FORUM, dict(forum_topic=True, reply_to_msg_id=77), None, 77),
+        (FORUM, dict(forum_topic=True, reply_to_msg_id=90, reply_to_top_id=77), 90, 77),
+        (FORUM, None, None, 1),
+        (FORUM, dict(reply_to_msg_id=90), 90, 1),
+        (GROUP, dict(reply_to_msg_id=90), 90, None),
+        (GROUP, None, None, None),
+        # The chat did not come with the update.
+        (None, dict(forum_topic=True, reply_to_msg_id=77), None, 77),
+        (None, dict(forum_topic=True, reply_to_msg_id=90, reply_to_top_id=77), 90, 77),
+    ],
+)
+async def test_group_wait_tells_a_reply_from_a_forum_topic(
+    monkeypatch, chat, header, reply_to, topic
+):
+    hit = await _wait_for_one(monkeypatch, SUPERGROUP_ID, chat, header)
+
+    assert hit["reply_to"] == reply_to
+    if topic is None:
+        assert "topic" not in hit
+    else:
+        assert hit["topic"] == topic
+
+
+MIN_GROUP = types.Channel(id=100, title="G", photo=types.ChatPhotoEmpty(), date=None, min=True)
+FORBIDDEN_GROUP = types.ChannelForbidden(id=100, access_hash=1, title="G")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chat", [None, MIN_GROUP, FORBIDDEN_GROUP], ids=["no chat", "min", "forbidden"]
+)
+@pytest.mark.parametrize(
+    "header, reply_to", [(None, None), (dict(reply_to_msg_id=90), 90)], ids=["plain", "reply"]
+)
+async def test_group_wait_general_topic_without_complete_chat_has_unknown_topic(
+    monkeypatch, chat, header, reply_to
+):
+    # Without the full chat, a message in General looks like one in a group without topics.
+    hit = await _wait_for_one(monkeypatch, SUPERGROUP_ID, chat, header)
+
+    assert hit["reply_to"] == reply_to
+    assert "topic" in hit
+    assert hit["topic"] is None
+
+
+@pytest.mark.asyncio
+async def test_group_wait_basic_group_without_chat_has_no_topic(monkeypatch):
+    hit = await _wait_for_one(monkeypatch, BASIC_GROUP_ID, None, None)
+
+    assert "topic" not in hit
