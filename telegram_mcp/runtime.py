@@ -2560,8 +2560,12 @@ def _page_lines(node) -> List[str]:
         return [text] if text else []
     cells = getattr(node, "cells", None)
     if cells is not None:  # a table row reads as one line, not one line per cell
-        row = " | ".join(line for cell in cells for line in _page_lines(cell))
-        return [row] if row else []
+        values = [" ".join(_page_lines(cell)) for cell in cells]
+        # An empty cell before a value holds its column, or that value moves left.
+        # Empty cells after the last value move nothing and stay out.
+        while values and not values[-1]:
+            values.pop()
+        return [" | ".join(values)] if values else []
     return [line for f in _PAGE_TEXT_FIELDS for line in _page_lines(getattr(node, f, None))]
 
 
