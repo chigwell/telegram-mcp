@@ -1,7 +1,7 @@
 httpx>=0.28.1
 mcp[cli]>=1.30.0,<2
 pillow>=13.0.0
-pypdf>=4.0.0
+pypdf>=7.2.0
 python-dotenv>=1.2.2
 python-json-logger>=3.3.0
 qrcode>=8.2
