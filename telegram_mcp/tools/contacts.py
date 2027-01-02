@@ -1,6 +1,7 @@
 """Contacts MCP tools."""
 
 from telegram_mcp.runtime import *
+from sanitize import MESSAGE_BODY_MAX_LENGTH
 from typing import Final, Optional
 import weakref
 
@@ -320,7 +321,10 @@ async def get_last_interaction(contact_id: Union[int, str], account: Optional[st
                 {
                     "date": msg.date,
                     "from": "You" if msg.out else contact_name,
-                    "text": sanitize_user_content(msg.message),
+                    "text": sanitize_user_content(
+                        msg.message or rich_message_text(msg),
+                        max_length=MESSAGE_BODY_MAX_LENGTH,
+                    ),
                     **({"media": media_label} if media_label else {}),
                     **get_link_metadata(msg),
                 }
