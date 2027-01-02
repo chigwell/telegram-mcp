@@ -137,6 +137,26 @@ def sanitize_user_content(
     return result
 
 
+# The flags of England, Scotland and Wales are spelled with invisible tag letters. They are
+# the only such sequences Unicode recommends, so any other word behind a flag is hidden text.
+_SUBDIVISION_FLAGS = re.compile(
+    "\U0001f3f4(?:%s)\U000e007f"
+    % "|".join(
+        "".join(chr(0xE0000 + ord(ch)) for ch in code) for code in ("gbeng", "gbsct", "gbwls")
+    )
+)
+
+
+def hidden_character_count(text: str) -> int:
+    """How many letters of text are invisible Unicode tag characters.
+
+    U+E0020-U+E007E are an invisible copy of ASCII: people see nothing, a model can read
+    them. sanitize_user_content drops them. Only their number is reported, because the
+    words may be instructions for the model.
+    """
+    return len(re.findall("[\U000e0020-\U000e007e]", _SUBDIVISION_FLAGS.sub("", text)))
+
+
 def sanitize_name(text: Optional[str], max_length: int = 256) -> str:
     """Sanitize a display name (username, chat title, sender name).
 

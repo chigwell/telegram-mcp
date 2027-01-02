@@ -106,6 +106,7 @@ from sanitize import (
     sanitize_name,
 )
 from sanitize import (  # noqa: F401 - shared helpers exported to tool modules
+    hidden_character_count,
     sanitize_dict,
     format_tool_result,
 )
@@ -3439,6 +3440,9 @@ def format_message(message) -> Dict[str, Any]:
         "date": message.date.isoformat(),
         "text": sanitize_user_content(message.message, max_length=MESSAGE_BODY_MAX_LENGTH),
     }
+    hidden = hidden_character_count(message.message or "")
+    if hidden:
+        result["hidden_characters"] = hidden
 
     if message.from_id:
         result["from_id"] = utils.get_peer_id(message.from_id)
