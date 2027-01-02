@@ -87,7 +87,11 @@ def _joiner_glues_text(text: str, index: int) -> bool:
 
 
 def sanitize_user_content(
-    text: Optional[str], max_length: int = 4096, *, preserve_emoji: bool = False
+    text: Optional[str],
+    max_length: int = 4096,
+    *,
+    preserve_emoji: bool = False,
+    preserve_layout: bool = False,
 ) -> str:
     """Sanitize user-controlled text content before returning in tool results.
 
@@ -103,7 +107,7 @@ def sanitize_user_content(
     The real defence is the structural JSON boundary in tool results.
     """
     if not text:
-        return "[empty]"
+        return "" if preserve_layout else "[empty]"
 
     cleaned = []
     for i, ch in enumerate(text):
@@ -120,6 +124,9 @@ def sanitize_user_content(
             # Zero-width / invisible characters outside Cc/Cf (line/paragraph separators)
             cleaned.append(ch)
     result = "".join(cleaned)
+
+    if preserve_layout:
+        return result[:max_length]
 
     # Collapse excessive newlines
     result = _EXCESSIVE_NEWLINES.sub("\n\n", result)
