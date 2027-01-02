@@ -1961,19 +1961,26 @@ async def test_server_roots_only_keeps_client_roots_without_server_roots(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_client_roots_still_replace_server_roots_by_default(tmp_path, monkeypatch):
+async def test_client_roots_narrow_server_roots_by_default(tmp_path, monkeypatch):
     server_root = tmp_path / "server"
-    client_root = tmp_path / "client"
-    server_root.mkdir()
-    client_root.mkdir()
+    client_sub = server_root / "sub"
+    outside_root = tmp_path / "outside"
+    client_sub.mkdir(parents=True)
+    outside_root.mkdir()
     monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [server_root.resolve()])
     monkeypatch.delenv("TELEGRAM_SERVER_ROOTS_ONLY", raising=False)
 
     roots, status = await runtime._get_effective_allowed_roots_with_status(
-        _ctx_with_roots([SimpleNamespace(uri=client_root.as_uri())])
+        _ctx_with_roots([SimpleNamespace(uri=client_sub.as_uri())])
     )
     assert status == runtime.ROOTS_STATUS_READY
-    assert roots == [client_root.resolve()]
+    assert roots == [client_sub.resolve()]
+
+    roots, status = await runtime._get_effective_allowed_roots_with_status(
+        _ctx_with_roots([SimpleNamespace(uri=outside_root.as_uri())])
+    )
+    assert status == runtime.ROOTS_STATUS_CLIENT_OUTSIDE_SERVER_ROOTS
+    assert roots == []
 
 
 def test_get_file_extension_overrides_rejects_duplicate_tool_name():

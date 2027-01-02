@@ -1690,6 +1690,7 @@ ROOTS_STATUS_READY = "ready"
 ROOTS_STATUS_NOT_CONFIGURED = "not_configured"
 ROOTS_STATUS_UNSUPPORTED_FALLBACK = "unsupported_fallback"
 ROOTS_STATUS_CLIENT_DENY_ALL = "client_deny_all"
+ROOTS_STATUS_CLIENT_OUTSIDE_SERVER_ROOTS = "client_outside_server_roots"
 ROOTS_STATUS_SERVER_FALLBACK = "server_fallback"
 ROOTS_STATUS_SERVER_ONLY = "server_only"
 ROOTS_STATUS_ERROR = "error"
@@ -3610,6 +3611,41 @@ def _path_is_within_any_root(candidate: Path, roots: List[Path]) -> bool:
     return any(_path_is_within_root(candidate, root) for root in roots)
 
 
+def _constrain_client_roots(client_roots: List[Path], server_roots: List[Path]) -> List[Path]:
+    """Intersect client-supplied roots with operator-configured server roots.
+
+    When server roots are configured, client MCP Roots may narrow access but
+    must never widen it beyond the server roots.
+    """
+    deduped_client = _dedupe_paths(client_roots)
+    if not server_roots:
+        return deduped_client
+
+    resolved_server = _dedupe_paths([root.resolve() for root in server_roots])
+    constrained: List[Path] = []
+    for client_root in deduped_client:
+        resolved_client = client_root.resolve()
+        for server_root in resolved_server:
+            if _path_is_within_root(resolved_client, server_root):
+                constrained.append(resolved_client)
+            elif _path_is_within_root(server_root, resolved_client):
+                constrained.append(server_root)
+    return _dedupe_paths(constrained)
+
+
+def _apply_server_root_bounds(
+    client_roots: List[Path], server_roots: List[Path]
+) -> tuple[List[Path], str]:
+    constrained = _constrain_client_roots(client_roots, server_roots)
+    if constrained:
+        return constrained, ROOTS_STATUS_READY
+    logger.warning(
+        "Client MCP Roots do not intersect configured server allowed roots; "
+        "disabling file-path tools."
+    )
+    return [], ROOTS_STATUS_CLIENT_OUTSIDE_SERVER_ROOTS
+
+
 def _is_local_transfer_grant(candidate: Path) -> bool:
     """Client-supplied roots cannot make the operator's grant a regular file target."""
     config = os.getenv("TELEGRAM_LOCAL_STREAM_GRANT")
@@ -3783,7 +3819,7 @@ async def _get_effective_allowed_roots_with_status(
         recovered_roots = _coerce_paths_from_list_roots_validation_error(error)
         if recovered_roots:
             logger.warning("MCP client returned non-URI roots; recovered validated paths.")
-            return recovered_roots, ROOTS_STATUS_READY
+            return _apply_server_root_bounds(recovered_roots, fallback_roots)
         if _is_roots_unsupported_error(error):
             if fallback_roots:
                 return fallback_roots, ROOTS_STATUS_UNSUPPORTED_FALLBACK
@@ -3808,7 +3844,7 @@ async def _get_effective_allowed_roots_with_status(
             continue
 
     if client_roots:
-        return _dedupe_paths(client_roots), ROOTS_STATUS_READY
+        return _apply_server_root_bounds(client_roots, fallback_roots)
 
     # Roots API succeeded but returned an empty list. By default this is an
     # explicit deny-all. Some clients (e.g. ones that implement the Roots
@@ -3831,6 +3867,14 @@ async def _ensure_allowed_roots(
                 (
                     f"{tool_name} is disabled because the client provided an empty "
                     "MCP Roots list (deny-all)."
+                ),
+            )
+        if status == ROOTS_STATUS_CLIENT_OUTSIDE_SERVER_ROOTS:
+            return (
+                [],
+                (
+                    f"{tool_name} is disabled because none of the client MCP Roots "
+                    "fall within the server allowed roots."
                 ),
             )
         if status == ROOTS_STATUS_ERROR:
