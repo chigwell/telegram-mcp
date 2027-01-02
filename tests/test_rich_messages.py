@@ -308,6 +308,33 @@ def test_rich_message_text_adds_nothing_for_an_empty_value_that_moves_nothing():
     assert runtime.rich_message_text(_msg(rich_message=rich)) == "Export | no\n\none\ntwo"
 
 
+def test_rich_message_text_reads_a_display_formula():
+    rich = _rich(
+        types.PageBlockParagraph(text=_plain("Energy:")),
+        types.PageBlockMath(source=" E = mc^2 "),
+        types.PageBlockDetails(
+            blocks=[types.PageBlockMath(source="p = mv")],
+            title=_plain("and momentum"),
+        ),
+    )
+
+    text = runtime.rich_message_text(_msg(rich_message=rich))
+
+    assert text == "Energy:\n\nE = mc^2\n\nand momentum\np = mv"
+
+
+def test_rich_message_text_adds_nothing_for_a_blank_formula_or_a_name():
+    # An anchor name and a code language are plain strings like a formula, but
+    # they are not words of the message.
+    rich = _rich(
+        types.PageBlockMath(source="  "),
+        types.PageBlockAnchor(name="top"),
+        types.PageBlockPreformatted(text=_plain("print(1)"), language="python"),
+    )
+
+    assert runtime.rich_message_text(_msg(rich_message=rich)) == "print(1)"
+
+
 def test_rich_message_text_skips_unknown_blocks_instead_of_failing():
     rich = _rich(
         SimpleNamespace(),  # a block type Telegram adds after this telethon build
