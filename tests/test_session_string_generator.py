@@ -309,6 +309,83 @@ def test_phone_login_gives_up_after_three_invalid_codes(monkeypatch):
     assert [call["code"] for call in client.code_calls] == ["00000", "00001", "00002"]
 
 
+class _BotClient(_PhoneClient):
+    def __init__(self, error=None):
+        super().__init__()
+        self.error = error
+        self.bot_tokens = []
+
+    def sign_in(self, *, bot_token):
+        self.bot_tokens.append(bot_token)
+        if self.error:
+            raise self.error
+        self._authorized = True
+
+
+def _no_visible_input(prompt=""):
+    pytest.fail(f"visible input used for {prompt!r}")
+
+
+def test_bot_login_asks_for_the_token_with_hidden_input(monkeypatch, capsys):
+    client = _BotClient()
+    prompted = []
+    monkeypatch.setattr("builtins.input", _no_visible_input)
+    monkeypatch.setattr(
+        "getpass.getpass", lambda prompt: prompted.append(prompt) or " 123456:ABC-DEF "
+    )
+
+    session_string_generator._bot_login(client)
+
+    captured = capsys.readouterr()
+    assert prompted == ["Bot token: "]
+    assert client.bot_tokens == ["123456:ABC-DEF"]
+    assert client.phone is None  # no login code was requested
+    assert "ABC-DEF" not in captured.out + captured.err
+
+
+def test_bot_login_asks_again_when_the_token_is_empty(monkeypatch, capsys):
+    client = _BotClient()
+    entered = iter(["", "  ", "123456:ABC-DEF"])
+    monkeypatch.setattr("getpass.getpass", lambda prompt: next(entered))
+
+    session_string_generator._bot_login(client)
+
+    assert client.bot_tokens == ["123456:ABC-DEF"]
+    assert capsys.readouterr().out.count("cannot be empty") == 2
+
+
+def test_bot_login_hides_the_token_when_sign_in_fails(monkeypatch, capsys):
+    client = _BotClient(error=ValueError("bad token 123456:ABC-DEF"))
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "123456:ABC-DEF")
+
+    with pytest.raises(SystemExit):
+        session_string_generator._bot_login(client)
+
+    captured = capsys.readouterr()
+    assert "Bot sign-in failed: ValueError" in captured.out
+    assert "ABC-DEF" not in captured.out + captured.err
+    assert client.disconnected is True
+
+
+def test_phone_login_does_not_send_a_bot_token_as_a_phone_number(monkeypatch, capsys):
+    client = _BotClient()
+    prompted = []
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt="": prompted.append(prompt) or "123456:ABC-DEF"
+    )
+
+    with pytest.raises(SystemExit):
+        session_string_generator._phone_login(client)
+
+    captured = capsys.readouterr()
+    assert prompted == ["Please enter your phone: "]
+    assert client.phone is None
+    assert client.bot_tokens == []
+    assert "--bot" in captured.out
+    assert "ABC-DEF" not in captured.out + captured.err
+    assert client.disconnected is True
+
+
 def _bytes_stdout(encoding):
     """A strict TextIOWrapper standing in for a redirected console stream."""
     return io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict", write_through=True)
@@ -373,6 +450,16 @@ def test_parse_args_phone_selects_phone_login(monkeypatch):
     assert args.phone is True
 
 
+def test_parse_args_bot_selects_bot_login(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["session_string_generator.py", "--bot"])
+
+    args = session_string_generator._parse_args()
+
+    assert args.bot is True
+    assert args.qr is False
+    assert args.phone is False
+
+
 def test_parse_args_without_flags_keeps_interactive_login_choice(monkeypatch):
     monkeypatch.setattr("sys.argv", ["session_string_generator.py"])
 
@@ -422,6 +509,43 @@ class _UnauthorizedClient(_AuthorizedClient):
 
     def get_me(self):
         return None
+
+
+@pytest.mark.parametrize(
+    ("argv", "choice", "expected"),
+    [
+        (["--bot"], None, "bot"),
+        ([], "3", "bot"),
+        ([], "2", "phone"),
+        ([], "1", "qr"),
+        ([], "", "qr"),
+    ],
+)
+def test_main_selects_the_login_method_before_asking_for_credentials(
+    monkeypatch, argv, choice, expected
+):
+    monkeypatch.setattr("sys.argv", ["session_string_generator.py", *argv])
+    monkeypatch.setenv("TELEGRAM_API_ID", "1")
+    monkeypatch.setenv("TELEGRAM_API_HASH", "hash")
+    monkeypatch.setattr(session_string_generator, "_harden_stdio", lambda: None)
+    monkeypatch.setattr(session_string_generator, "_check_installation", lambda: None)
+    monkeypatch.setattr(session_string_generator, "client_identity_kwargs", dict)
+    monkeypatch.setattr(session_string_generator, "TelegramClient", _UnauthorizedClient)
+    monkeypatch.setattr(session_string_generator, "StringSession", _FakeStringSession)
+    answers = iter([""] if choice is None else ["", choice])  # account label, login method
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    used = []
+    for name in ("qr", "phone", "bot"):
+        login = f"_{name}_login"
+        monkeypatch.setattr(
+            session_string_generator, login, lambda _client, name=name: used.append(name)
+        )
+
+    # The fake client never becomes authorized, so main() stops after the login step.
+    with pytest.raises(SystemExit):
+        session_string_generator.main()
+
+    assert used == [expected]
 
 
 def test_main_refuses_to_save_session_when_login_did_not_authorize(monkeypatch, capsys):
