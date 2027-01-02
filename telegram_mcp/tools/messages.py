@@ -1354,6 +1354,9 @@ async def send_scheduled_message(
         dt, schedule_error = parse_schedule_date(schedule_date)
         if schedule_error:
             return schedule_error
+        lead_error = _schedule_lead_error(dt)
+        if lead_error:
+            return lead_error
 
         entity = await resolve_entity(chat_id, cl)
         kwargs = {"schedule": dt, "silent": silent}
@@ -1363,8 +1366,17 @@ async def send_scheduled_message(
             # Omitted parse_mode keeps Telethon's client default (Markdown) for
             # backward compatibility; 'plain' maps to None, which disables parsing.
             kwargs["parse_mode"] = classic_parse_mode(parse_mode)
+        # Resolving the chat can consume the remaining scheduling window.
+        lead_error = _schedule_lead_error(dt)
+        if lead_error:
+            return lead_error
         result = await cl.send_message(entity, message, **kwargs)
         message_id = getattr(result, "id", None)
+        # Telethon returns a Message for both outcomes. A queued message echoes
+        # the requested date in whole seconds, even if the request took time.
+        returned_date = getattr(result, "date", None)
+        if isinstance(returned_date, datetime) and returned_date < dt.replace(microsecond=0):
+            return f"Message {message_id} was sent immediately in chat {chat_id}."
         return f"Scheduled message {message_id} for {dt.isoformat()} in chat {chat_id}."
     except telethon.errors.rpcerrorlist.ChatAdminRequiredError as e:
         return log_and_format_error(

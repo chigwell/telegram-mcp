@@ -1,7 +1,7 @@
-"""send_scheduled_message: explicit parse_mode, backward-compatible default."""
+"""Offline tests for send_scheduled_message."""
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -37,6 +37,63 @@ def client(monkeypatch):
 
 def _future():
     return (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_too_close_is_rejected_before_resolving(client, monkeypatch):
+    due = datetime.fromisoformat(_future())
+    monkeypatch.setattr(messages, "_utcnow", lambda: due - timedelta(seconds=5))
+    resolve = AsyncMock()
+    monkeypatch.setattr(messages, "resolve_entity", resolve)
+
+    result = await messages.send_scheduled_message(123, "Reminder", due.isoformat())
+
+    assert "at least 10 seconds in the future" in result
+    resolve.assert_not_awaited()
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_recheck_after_resolving_chat(client, monkeypatch):
+    due = datetime.fromisoformat(_future())
+    now = due - timedelta(seconds=12)
+
+    async def resolve(chat_id, cl):
+        nonlocal now
+        now += timedelta(seconds=3)
+        return "entity"
+
+    monkeypatch.setattr(messages, "_utcnow", lambda: now)
+    monkeypatch.setattr(messages, "resolve_entity", resolve)
+    result = await messages.send_scheduled_message(123, "Reminder", due.isoformat())
+
+    assert "at least 10 seconds in the future" in result
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_report_immediate_delivery_after_client_delay(client, monkeypatch):
+    due = datetime.fromisoformat(_future()).replace(microsecond=0)
+    monkeypatch.setattr(messages, "_utcnow", lambda: due - timedelta(seconds=11))
+    delivered = MagicMock(id=42, date=due - timedelta(seconds=8))
+    client.send_message = AsyncMock(return_value=delivered)
+
+    result = await messages.send_scheduled_message(123, "Reminder", due.isoformat())
+
+    assert "42" in result
+    assert "sent immediately" in result
+
+
+@pytest.mark.asyncio
+async def test_ten_seconds_and_whole_second_response(client, monkeypatch):
+    due = datetime.fromisoformat(_future()).replace(microsecond=500000)
+    monkeypatch.setattr(messages, "_utcnow", lambda: due - timedelta(seconds=10))
+    scheduled = MagicMock(id=42, date=due.replace(microsecond=0))
+    client.send_message = AsyncMock(return_value=scheduled)
+
+    result = await messages.send_scheduled_message(123, "Reminder", due.isoformat())
+
+    assert result.startswith("Scheduled message 42 for ")
 
 
 @pytest.mark.asyncio
