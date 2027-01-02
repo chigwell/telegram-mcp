@@ -5,13 +5,12 @@ stories.readStories and stories.incrementStoryViews, and no tool here calls them
 """
 
 import math
-import os
 import time
 from typing import Tuple
 from uuid import uuid4
 
 from telegram_mcp.runtime import *
-from telegram_mcp.tools.media import _saved_media_reply, _staged_download
+from telegram_mcp.tools.media import _publish_download, _saved_media_reply, _staged_download
 
 ACTIVE_SOURCE = "active"
 PINNED_SOURCE = "pinned"
@@ -394,7 +393,7 @@ async def download_story(
         ) as staged:
             if staged.error:
                 return staged.error
-            os.replace(staged.path, staged.final_path)
+            _publish_download(staged.path, staged.final_path)
             return _saved_media_reply("Story", staged.final_path)
     except Exception as e:
         return log_and_format_error(

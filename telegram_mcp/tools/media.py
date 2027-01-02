@@ -464,6 +464,56 @@ def _get_media_download_semaphore() -> asyncio.Semaphore:
     return _media_download_semaphore
 
 
+def _publish_download(staged: Path, final_path: Path) -> None:
+    """Move a finished download out of its private staging directory.
+
+    A move on Windows keeps the owner-only ACL the file got there, so other users of the
+    destination could not open it. The handle is opened before the move: in a shared
+    folder final_path may already name someone else's file when the ACL is changed.
+    """
+    if os.name != "nt":
+        os.replace(staged, final_path)
+        return
+
+    import pywintypes
+    import win32con
+    import win32file
+    import win32security
+
+    try:
+        handle = win32file.CreateFile(
+            str(staged),
+            win32con.READ_CONTROL | win32con.WRITE_DAC,
+            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+            None,
+            win32con.OPEN_EXISTING,
+            win32con.FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    except pywintypes.error:
+        logger.warning("Could not apply the folder permissions to a finished download")
+        os.replace(staged, final_path)
+        return
+    try:
+        os.replace(staged, final_path)
+        # An empty, unprotected DACL leaves only what the folder passes on.
+        win32security.SetSecurityInfo(
+            handle,
+            win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION
+            | win32security.UNPROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            win32security.ACL(),
+            None,
+        )
+    except pywintypes.error:
+        # For example a file system without ACLs. The download itself is complete.
+        logger.warning("Could not apply the folder permissions to a finished download")
+    finally:
+        handle.Close()
+
+
 async def _perform_media_download(job: dict, root: Path, client, entity, message) -> None:
     job["status"] = "downloading"
     job["started_at"] = _utc_now()
@@ -524,7 +574,7 @@ async def _perform_media_download(job: dict, root: Path, client, entity, message
             raise ValueError("Invalid download destination")
         if not _path_is_within_any_root(final_path, [root]):
             raise RuntimeError("invalid final path")
-        os.replace(staged, final_path)
+        _publish_download(staged, final_path)
         job.update(
             {
                 "status": "downloaded",
@@ -1229,7 +1279,7 @@ async def download_media(
                     "sha256": await asyncio.to_thread(_sha256_file, staged.path),
                 }
 
-            os.replace(staged.path, staged.final_path)
+            _publish_download(staged.path, staged.final_path)
             if metadata is not None:
                 url = media_links.download_url(staged.final_path, _first_server_root())
                 if url:
