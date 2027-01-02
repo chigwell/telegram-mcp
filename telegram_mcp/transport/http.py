@@ -109,7 +109,14 @@ class ProtocolNegotiationMiddleware:
             await self.app(scope, receive, send)
             return
 
-        await self._negotiate(scope, receive, send, cors_origin_headers)
+        from telegram_mcp.event_protocol import CHATGPT_EVENTS
+
+        subscriptions = getattr(getattr(self.app, "state", None), "telegram_webhooks", None)
+        token = CHATGPT_EVENTS.set(bool(subscriptions and subscriptions.chatgpt_compat))
+        try:
+            await self._negotiate(scope, receive, send, cors_origin_headers)
+        finally:
+            CHATGPT_EVENTS.reset(token)
 
     async def _negotiate(
         self,
