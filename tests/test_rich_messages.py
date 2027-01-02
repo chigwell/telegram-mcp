@@ -267,6 +267,47 @@ def test_rich_message_text_reaches_captions_lists_tables_and_details():
     )
 
 
+def _table(*rows):
+    return types.PageBlockTable(
+        title=types.TextEmpty(),
+        rows=[types.PageTableRow(cells=list(cells)) for cells in rows],
+        bordered=False,
+        striped=False,
+    )
+
+
+@pytest.mark.parametrize("blank", [None, types.TextEmpty(), types.TextPlain(text="  ")])
+def test_rich_message_text_keeps_an_empty_table_cell_in_its_column(blank):
+    empty = types.PageTableCell(text=blank)
+    table = _table(
+        [empty, _cell("Free"), _cell("Pro")],
+        [_cell("Export"), empty, _cell("yes")],
+    )
+
+    text = runtime.rich_message_text(_msg(rich_message=_rich(table)))
+
+    columns = [[value.strip() for value in line.split("|")] for line in text.split("\n")]
+    assert columns == [["", "Free", "Pro"], ["Export", "", "yes"]]
+
+
+def test_rich_message_text_adds_nothing_for_an_empty_value_that_moves_nothing():
+    # Only a table cell with a value after it holds a position: trailing empty
+    # cells, a row with no text and an empty list item stay out.
+    empty = types.PageTableCell()
+    rich = _rich(
+        _table([_cell("Export"), _cell("no"), empty], [empty, empty, empty]),
+        types.PageBlockList(
+            items=[
+                types.PageListItemText(text=_plain("one")),
+                types.PageListItemText(text=types.TextEmpty()),
+                types.PageListItemText(text=_plain("two")),
+            ]
+        ),
+    )
+
+    assert runtime.rich_message_text(_msg(rich_message=rich)) == "Export | no\n\none\ntwo"
+
+
 def test_rich_message_text_skips_unknown_blocks_instead_of_failing():
     rich = _rich(
         SimpleNamespace(),  # a block type Telegram adds after this telethon build
