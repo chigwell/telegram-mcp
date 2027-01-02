@@ -264,6 +264,8 @@ async def show_chat_status(
     try:
         if not 0.5 <= seconds <= STATUS_MAX_SECONDS:
             return f"seconds must be between 0.5 and {STATUS_MAX_SECONDS:g}."
+        if topic_id is not None and topic_id <= 0:
+            return "Error: topic_id must be a positive integer."
         cl = get_client(account)
         _, peer, refusal = await _peer(chat_id, cl, "show_chat_status")
         if refusal:
@@ -280,7 +282,10 @@ async def show_chat_status(
         return log_and_format_error("show_chat_status", e, chat_id=chat_id, status=status)
 
 
-def _argument_error(kind, text, file_path, gif_id, sticker) -> Optional[str]:
+def _argument_error(kind, text, file_path, gif_id, sticker, reply_to, topic_id) -> Optional[str]:
+    for name, value in (("reply_to", reply_to), ("topic_id", topic_id)):
+        if value is not None and value <= 0:
+            return f"Error: {name} must be a positive integer. Nothing was sent."
     needs_file = kind in ("voice", "round", "photo", "video", "file")
     if needs_file != bool(file_path) and not (kind == "sticker" and file_path):
         return f"kind '{kind}' {'needs' if needs_file else 'takes no'} file_path."
@@ -404,7 +409,7 @@ async def send_like_human(
     try:
         pace = _Pace(ctx)
         sticker = sticker_id is not None or sticker_pack is not None or sticker_index is not None
-        if error := _argument_error(kind, text, file_path, gif_id, sticker):
+        if error := _argument_error(kind, text, file_path, gif_id, sticker, reply_to, topic_id):
             return error
         cl = get_client(account)
         recording = uploading = 0.0

@@ -320,6 +320,9 @@ async def test_a_sticker_is_chosen_first(client):
         ({"kind": "sticker"}, "needs sticker_id"),
         ({"text": "hi", "gif_id": 1}, "gif_id"),
         ({"kind": "voice", "file_path": "a.ogg", "text": "hi"}, "takes no text"),
+        ({"text": "hi", "reply_to": 0}, "reply_to must be a positive integer"),
+        ({"text": "hi", "reply_to": -5}, "reply_to must be a positive integer"),
+        ({"text": "hi", "topic_id": 0}, "topic_id must be a positive integer"),
     ],
 )
 async def test_wrong_arguments_show_nothing(client, arguments, error):
@@ -349,3 +352,11 @@ async def test_show_chat_status_reports_a_refused_status(install):
     install(FakeClient(accept_status=False))
 
     assert "Showed" not in await humanize.show_chat_status(CHAT, "typing", 5)
+
+
+@pytest.mark.asyncio
+async def test_show_chat_status_rejects_an_invalid_topic(client):
+    result = await humanize.show_chat_status(CHAT, "typing", 1, topic_id=0)
+
+    assert result == "Error: topic_id must be a positive integer."
+    assert client.seen == []
