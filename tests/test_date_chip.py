@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock
 
 import pytest
+from telethon.extensions import BinaryReader
 from telethon.tl import functions, types
 
 from telegram_mcp import runtime
@@ -89,11 +90,35 @@ def test_missing_format_date_is_reported(message, format_date):
         "13/13",
         "13/09 25:00",
         "13/09 17:61",
+        "13/09/26",
+        "13/09/26 17:00",
+        "13/09/126",
     ],
 )
 def test_malformed_format_date_is_reported(format_date):
     error = _chip_error("Lunch " + format_date, format_date)
     assert "valid date" in error or "must look like" in error
+
+
+@pytest.mark.parametrize("format_date", ["13/09/1900", "13/09/2038", "13/09/2040 17:00"])
+def test_date_outside_telegrams_range_is_reported(format_date):
+    assert "outside Telegram's range" in _chip_error("Due " + format_date, format_date)
+
+
+@pytest.mark.parametrize("format_date", ["13/09/2026", "01/01/2038", "31/12/1901"])
+def test_chip_date_survives_serialization(format_date):
+    entity = _chip("Due " + format_date, format_date)
+    assert BinaryReader(bytes(entity)).tgread_object().date == entity.date
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("format_date", ["13/09/26", "13/09/2040"])
+async def test_wrong_chip_date_is_not_sent(client, format_date):
+    result = await messages.send_message(
+        42, f"Due {format_date}", format_date=format_date, account="test"
+    )
+    assert result.startswith(f"format_date '{format_date}'")
+    client.assert_not_awaited()
 
 
 @pytest.fixture

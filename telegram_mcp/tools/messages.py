@@ -947,7 +947,11 @@ def _date_entity(message: str, format_date: str):
         return None, f"format_date '{format_date}' was not found in the message text."
     tokens = format_date.split()
     parts = tokens[0].split("/")
-    if len(parts) not in (2, 3) or any(not p.isdigit() for p in parts):
+    if (
+        len(parts) not in (2, 3)
+        or any(not p.isdigit() for p in parts)
+        or (len(parts) == 3 and len(parts[2]) != 4)  # "26" would be the year 26
+    ):
         return (
             None,
             f"format_date '{format_date}' must look like 13/09, 13/09/2026 or 13/09 17:00.",
@@ -972,6 +976,9 @@ def _date_entity(message: str, format_date: str):
         date = datetime(year, month, day, hour, minute).astimezone()
     except ValueError:
         return None, f"format_date '{format_date}' is not a valid date."
+    if not -(2**31) <= date.timestamp() < 2**31:
+        # Telethon wraps a date past 32 bits, so the chip would show another one.
+        return None, f"format_date '{format_date}' is outside Telegram's range (1901 to 2038)."
     entity = types.MessageEntityFormattedDate(
         offset=_utf16_len(message[:idx]),
         length=_utf16_len(format_date),
