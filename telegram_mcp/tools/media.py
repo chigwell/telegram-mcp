@@ -8,6 +8,7 @@ import io
 import json
 import mimetypes
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -1064,11 +1065,26 @@ async def _staged_download(cl, target, *, file_path, default_name, ctx, tool_nam
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+# No dot in it, so the extension of the staged file is always the detected one.
+_STAGED_NAME = "media"
+_FILE_EXTENSION = re.compile(r"\.(?=[0-9]*[a-z])[a-z0-9]+", re.IGNORECASE)
+
+
+def _with_detected_extension(path: Path, extension: str) -> Path:
+    """Give ``path`` the detected extension, replacing the one it has.
+
+    A dot can also be part of the name, as in ``notes v1.2``; then the extension
+    is added and the name stays whole.
+    """
+    if _FILE_EXTENSION.fullmatch(path.suffix):
+        return path.with_suffix(extension)
+    return path.with_name(path.name + extension)
+
+
 async def _download_into(
     cl, target, temp_dir, out_path, default_name, ctx, tool_name, subject, too_large
 ) -> _StagedDownload:
     limit = MAX_FILE_BYTES[tool_name]
-    staged_name = out_path.with_suffix("").name if out_path.suffix else out_path.name
 
     def enforce_download_limit(received: int, total: int) -> None:
         if received > limit or (total and total > limit):
@@ -1077,7 +1093,7 @@ async def _download_into(
 
     try:
         downloaded = await download_media_to_path(
-            cl, target, str(temp_dir / staged_name), enforce_download_limit
+            cl, target, str(temp_dir / _STAGED_NAME), enforce_download_limit
         )
     except _DownloadLimitExceeded:
         return _StagedDownload(error=too_large)
@@ -1095,7 +1111,7 @@ async def _download_into(
     final_path = out_path
     if staged_path.suffix:
         final_path, path_error = await _resolve_writable_file_path(
-            raw_path=str(out_path.with_suffix(staged_path.suffix)),
+            raw_path=str(_with_detected_extension(out_path, staged_path.suffix)),
             default_filename=default_name,
             ctx=ctx,
             tool_name=tool_name,
