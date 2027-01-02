@@ -116,19 +116,33 @@ def _stable_peer_id(peer, self_id=None):
     return utils.get_peer_id(peer)
 
 
-async def _snapshot_self_id(cl, filters):
-    if any(
-        isinstance(peer, types.InputPeerSelf)
-        for f in filters
-        for field in _PEER_FIELDS.values()
-        for peer in getattr(f, field, [])
-    ):
-        me = await cl.get_me()
-        if me is None:
+async def _own_account_id(cl) -> Optional[int]:
+    """ID of the logged-in account, or None if the session is not authorized.
+
+    Telethon keeps the ID after the first lookup. Only a lookup that is sent to
+    Telegram reserves a slot of the request budget.
+    """
+    if not cl._self_id:
+        label = _CURRENT_ACCOUNT.get()
+        wait = try_floodgate_budget_admission(label, "default")
+        if wait:
+            raise TelegramRateLimitedError(label, "default", wait)
+    me = await cl.get_me(input_peer=True)
+    return None if me is None else me.user_id
+
+
+async def _snapshot_self_id(cl, filters, extra_peers=()):
+    """Account ID for _stable_peer_id, read only when a peer is Saved Messages."""
+    folder_peers = (
+        peer for f in filters for field in _PEER_FIELDS.values() for peer in getattr(f, field, [])
+    )
+    if any(isinstance(peer, types.InputPeerSelf) for peer in (*extra_peers, *folder_peers)):
+        self_id = await _own_account_id(cl)
+        if self_id is None:
             raise _FolderValidationError(
                 "Account identity is unavailable; snapshot would be incomplete."
             )
-        return me.id
+        return self_id
     return None
 
 
@@ -384,10 +398,9 @@ async def _apply_folder_patch(target, patch, self_id, cl):
             if peer is None:
                 peer = await resolve_input_entity(peer_id, cl)
             if isinstance(peer, types.InputPeerSelf) and self_id is None:
-                me = await cl.get_me()
-                if me is None:
+                self_id = await _own_account_id(cl)
+                if self_id is None:
                     raise _FolderValidationError("Error: account identity is unavailable.")
-                self_id = me.id
             if _stable_peer_id(peer, self_id) != peer_id:
                 raise _FolderValidationError(
                     "Error: resolved peer identity differs from requested ID."
@@ -778,9 +791,10 @@ async def add_chat_to_folder(
         pinned_peers = list(getattr(target_folder, "pinned_peers", []))
 
         # Get peer ID for comparison
-        peer_id = utils.get_peer_id(peer)
-        already_included = any(utils.get_peer_id(p) == peer_id for p in include_peers)
-        already_pinned = any(utils.get_peer_id(p) == peer_id for p in pinned_peers)
+        self_id = await _snapshot_self_id(cl, [target_folder], [peer])
+        peer_id = _stable_peer_id(peer, self_id)
+        already_included = any(_stable_peer_id(p, self_id) == peer_id for p in include_peers)
+        already_pinned = any(_stable_peer_id(p, self_id) == peer_id for p in pinned_peers)
 
         if already_included and (not pinned or already_pinned):
             return f"Chat {chat_id} is already in folder {folder_id}."
@@ -834,14 +848,17 @@ async def remove_chat_from_folder(
         # Resolve chat to get peer ID
         try:
             peer = await resolve_input_entity(chat_id, cl)
-            peer_id = utils.get_peer_id(peer)
         except Exception:
             return "Failed to resolve a requested chat."
 
+        self_id = await _snapshot_self_id(cl, [target_folder], [peer])
+        peer_id = _stable_peer_id(peer, self_id)
         original_include_peers = getattr(target_folder, "include_peers", [])
         original_pinned_peers = getattr(target_folder, "pinned_peers", [])
-        include_peers = [p for p in original_include_peers if utils.get_peer_id(p) != peer_id]
-        pinned_peers = [p for p in original_pinned_peers if utils.get_peer_id(p) != peer_id]
+        include_peers = [
+            p for p in original_include_peers if _stable_peer_id(p, self_id) != peer_id
+        ]
+        pinned_peers = [p for p in original_pinned_peers if _stable_peer_id(p, self_id) != peer_id]
 
         # Check if anything was removed (idempotent)
         if len(include_peers) == len(original_include_peers) and len(pinned_peers) == len(
