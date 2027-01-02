@@ -5,8 +5,8 @@ import math
 
 from telegram_mcp.runtime import *
 from telegram_mcp import transcription
-from sanitize import MESSAGE_BODY_MAX_LENGTH
-from telegram_mcp.keyboards import CALLBACK_KINDS, keyboard_of
+from sanitize import MESSAGE_BODY_MAX_LENGTH, url_field
+from telegram_mcp.keyboards import CALLBACK_KINDS, button_action, keyboard_of
 from telegram_mcp.audit import record_audit_event
 from pydantic import StrictInt
 
@@ -181,11 +181,11 @@ def _link_urls(msg):
         for e in getattr(msg, "entities", None) or []:
             u = getattr(e, "url", None)
             if u:
-                out.append(sanitize_user_content(u, max_length=2048))
+                out.append(sanitize_user_content(u, max_length=MESSAGE_BODY_MAX_LENGTH))
     except Exception:
         pass
     for u in rich_message_link_urls(msg):
-        u = sanitize_user_content(u, max_length=2048)
+        u = sanitize_user_content(u, max_length=MESSAGE_BODY_MAX_LENGTH)
         if u not in out:
             out.append(u)
     return out
@@ -199,14 +199,143 @@ def _links_line_part(msg) -> str:
     return "links: " + json.dumps(links["links"], ensure_ascii=False)
 
 
+# Formatting kinds a message line already shows as links, emoji or plain words.
+_KINDS_SHOWN_ELSEWHERE = {
+    *("url", "text_url", "email", "phone", "mention", "mention_name", "hashtag"),
+    *("cashtag", "bot_command", "custom_emoji", "plain", "concat", "empty", "anchor"),
+    *("auto_url", "auto_email", "auto_phone", "bank_card", "paragraph"),
+}
+
+
+def _entity_kind(entity, prefix: str = "MessageEntity") -> str:
+    name = type(entity).__name__.removeprefix(prefix) or "unknown"
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def _formatting_item(kind: str, text: str, flags: dict) -> dict:
+    if not text:  # a divider or a photo without a caption
+        return {"type": kind, **flags}
+    text = sanitize_user_content(text, max_length=MESSAGE_BODY_MAX_LENGTH)
+    if len(text) > 60:
+        text = f"{text[:35]} … {text[-20:]}"
+    return {"type": kind, "text": text, **flags}
+
+
+def _rich_flags(node) -> dict:
+    """Set switches (collapsed, bordered, header...), code language and cell spans."""
+    flags = {k: v for k, v in vars(node).items() if v is True}
+    if getattr(node, "language", None):
+        flags["language"] = sanitize_user_content(node.language, max_length=64)
+    for span in ("colspan", "rowspan"):
+        if (getattr(node, span, None) or 1) > 1:
+            flags[span] = getattr(node, span)
+    return flags
+
+
+def rich_message_formatting(msg) -> list:
+    """Blocks and inline styles of a block-format message, outer before inner."""
+    items = []
+
+    def _walk(node):
+        if isinstance(node, (list, tuple)):
+            for child in node:
+                _walk(child)
+            return
+        if not hasattr(node, "__dict__"):
+            return
+        name = type(node).__name__
+        flags = _rich_flags(node)
+        if name.startswith("PageBlock"):
+            kind = _entity_kind(node, "PageBlock")
+            if kind == "preformatted":
+                kind = "pre"  # the name message entities use
+        elif name.startswith("Text"):
+            kind = {"fixed": "code"}.get(_entity_kind(node, "Text"), _entity_kind(node, "Text"))
+        elif isinstance(node, types.PageTableCell):
+            # Alignment alone would list every cell of a table.
+            kind = "cell" if flags.keys() & {"header", "colspan", "rowspan"} else None
+        elif isinstance(node, types.PageButton):
+            kind = "button"
+        else:
+            kind = "list_item" if "checkbox" in flags else None
+        if kind and kind not in _KINDS_SHOWN_ELSEWHERE:
+            if name.startswith("Text"):
+                text = rich_text_to_str(node)
+            elif kind == "button":
+                text = rich_text_to_str(node.text)
+            else:
+                text = "\n".join(_page_lines(node))
+            if kind == "button":
+                flags.update(button_action(node.type))
+                flags.pop("type", None)  # an unknown button names its class there
+            if getattr(node, "style", None):
+                flags.update(_rich_flags(node.style))
+            items.append(_formatting_item(kind, text, flags))
+        for child in vars(node).values():
+            _walk(child)
+
+    _walk(getattr(getattr(msg, "rich_message", None), "blocks", None))
+    return items
+
+
+def _button_rows(msg) -> list:
+    """The buttons of a message, row by row: text and what a press does."""
+    keyboard = keyboard_of(msg)
+    rows = {}
+    for button in keyboard.buttons if keyboard else ():
+        record = button.record()
+        for field in ("index", "row", "col", "has_callback"):
+            del record[field]
+        rows.setdefault(button.row, []).append(record)
+    return list(rows.values())
+
+
+def _web_preview(msg):
+    """The link card under a message and its picture, None without a card."""
+    page = getattr(msg, "web_preview", None)
+    if page is None or not getattr(page, "url", None):
+        return None
+    preview = url_field(page.url)
+    preview.update(
+        (k, sanitize_user_content(v, max_length=2048))
+        for k in ("site_name", "title", "description")
+        if (v := getattr(page, k, None))
+    )
+    mime = getattr(getattr(page, "document", None), "mime_type", None) or ""
+    if mime.startswith(("video/", "image/")):
+        preview["image"] = mime.split("/")[0]
+    elif getattr(page, "photo", None) is not None:
+        preview["image"] = "photo"
+    for size in ("large", "small"):  # unset: the reader's app picks the size
+        if getattr(msg.media, f"force_{size}_media", None):
+            preview["image_size"] = size
+    if getattr(msg, "invert_media", None):
+        preview["above_text"] = True
+    return preview
+
+
 def message_formatting(msg):
     """Sorted entity kinds of a message ("blockquote", "code", "text_url"...),
     [] for plain text. Kinds only: offsets would not match sanitized text."""
-    kinds = set()
-    for e in getattr(msg, "entities", None) or []:
-        name = type(e).__name__.removeprefix("MessageEntity") or "unknown"
-        kinds.add(re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower())
-    return sorted(kinds)
+    return sorted({_entity_kind(e) for e in getattr(msg, "entities", None) or []})
+
+
+def _formatting_line_part(msg) -> str:
+    """'formatting: [...]' fragment for one-line message renderings, '' if none.
+
+    One item per entity with the start and end of its text, so two adjacent
+    quotes stay two. Kinds the line already shows (links, emoji, tags) are left out.
+    """
+    entities = getattr(msg, "entities", None) or []
+    items = [
+        _formatting_item(
+            _entity_kind(e), inner, {"collapsed": True} if getattr(e, "collapsed", None) else {}
+        )
+        for e, inner in zip(entities, utils.get_inner_text(msg.message or "", entities))
+        if _entity_kind(e) not in _KINDS_SHOWN_ELSEWHERE
+    ]
+    items += rich_message_formatting(msg)
+    return "formatting: " + json.dumps(items, ensure_ascii=False) if items else ""
 
 
 def _rich_custom_emojis(node):
@@ -526,6 +655,9 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
     formatting = message_formatting(msg)
     if formatting:
         d["formatting"] = formatting
+    rich_formatting = rich_message_formatting(msg)
+    if rich_formatting:
+        d["rich_formatting"] = rich_formatting
 
     media_label = get_media_label(msg)
     if media_label:
@@ -537,13 +669,9 @@ def message_to_dict(msg, chat_id: Optional[int] = None, forum: bool = False) -> 
         # 2^53, so a client parsing JSON numbers into doubles would round them.
         d["rich_media"] = [{"type": m["type"], "id": str(m["id"])} for m in rich_media]
 
-    page = getattr(msg, "web_preview", None)
-    if page is not None and getattr(page, "url", None):
-        d["web_preview"] = {
-            k: sanitize_user_content(v) if k != "url" else v
-            for k in ("url", "site_name", "title", "description")
-            if (v := getattr(page, k, None))
-        }
+    web_preview = _web_preview(msg)
+    if web_preview:
+        d["web_preview"] = web_preview
 
     poll = getattr(msg, "poll", None)
     if poll is not None and getattr(poll, "poll", None) is not None:
@@ -744,6 +872,16 @@ def format_message_line(msg, chat_id: Optional[int] = None, forum: bool = False)
     links_part = _links_line_part(msg)
     if links_part:
         parts.append(links_part)
+    formatting_part = _formatting_line_part(msg)
+    if formatting_part:
+        parts.append(formatting_part)
+    button_rows = _button_rows(msg)
+    if button_rows:
+        parts.append(f"button_rows: {json.dumps(button_rows, ensure_ascii=False)}")
+    web_preview = _web_preview(msg)
+    if web_preview:
+        web_preview.pop("description", None)  # long; get_history has it
+        parts.append(f"web_preview: {json.dumps(web_preview, ensure_ascii=False)}")
 
     raw = (
         sanitize_user_content(msg.message, max_length=MESSAGE_BODY_MAX_LENGTH)
@@ -788,6 +926,13 @@ async def get_messages(
     explicit URLs, {text, user_id} for mentions of users without a username.
     Lines include custom_emojis when present: unique {emoji, id} pairs, with IDs
     as strings. Reuse them with send_message/reply_to_message and parse_mode='html'.
+    Lines include formatting when present: one {type, text} per quote, bold, code...
+    with long text shortened. "Message" itself is plain text. "rich" lines list blocks
+    too (heading, table, details...), each before what is inside it.
+    button_rows says what each button does (kind, url, copied text...).
+    url_omitted replaces a url that cannot be returned exactly.
+    web_preview is the link card: image is its picture (download_media saves it),
+    image_size and above_text are set only when the author chose them.
     Args:
         chat_id: The ID or username of the chat.
         page: Page number (1-indexed).

@@ -198,3 +198,13 @@ def format_tool_result(
     if metadata:
         payload.update(metadata)
     return json.dumps(payload, ensure_ascii=False, default=_json_default)
+
+
+def url_field(url: str) -> Dict[str, str]:
+    """{"url": ...} with the exact address, or {"url_omitted": why} when it is not safe to show.
+
+    A shortened or cleaned address leads somewhere else, so it is never returned as the url.
+    """
+    if sanitize_user_content(url, max_length=MESSAGE_BODY_MAX_LENGTH) == url:
+        return {"url": url}
+    return {"url_omitted": "contains hidden characters or is too long"}

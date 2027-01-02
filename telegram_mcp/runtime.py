@@ -2641,7 +2641,8 @@ def get_link_metadata(msg) -> dict:
             url = getattr(entity, "url", None) or inner
             if not url:
                 continue
-            link = {"text": link_text, "url": sanitize_user_content(url, max_length=2048)}
+            url = sanitize_user_content(url, max_length=MESSAGE_BODY_MAX_LENGTH)
+            link = {"text": link_text, "url": url}
         if link not in links:
             links.append(link)
     return {"links": links} if links else {}
