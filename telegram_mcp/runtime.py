@@ -3250,6 +3250,7 @@ _DIALOG_WARM_RETRY_SECONDS = 600
 _RECENT_DIALOG_WARM_SECONDS = 60
 _dialog_warm_attempts = weakref.WeakKeyDictionary()
 _recent_dialog_warm = weakref.WeakKeyDictionary()
+_dialog_warm_scans = weakref.WeakKeyDictionary()
 
 
 def record_dialog_warm(client):
@@ -3257,41 +3258,51 @@ def record_dialog_warm(client):
     _recent_dialog_warm[client] = time.monotonic() + _RECENT_DIALOG_WARM_SECONDS
 
 
+def _check_dialog_scan_floodgate() -> None:
+    """Take a ``dialogs`` slot for a full dialog scan, or raise before it starts."""
+    label = _CURRENT_ACCOUNT.get()
+    if not label:
+        return
+    wait = try_floodgate_budget_admission(label, "dialogs")
+    if wait:
+        raise TelegramRateLimitedError(label, "dialogs", wait)
+
+
 async def _warm_dialogs_for_resolution(client, identifier):
-    """Coalesce and pace full dialog scans for an unresolved numeric peer."""
+    """Coalesce and pace full dialog scans for unresolved numeric peers.
+
+    One scan fills the cache for every peer, so all IDs of a client share it.
+    """
     if type(identifier) is not int:
         await client.get_dialogs()
         return
     attempts = _dialog_warm_attempts.setdefault(client, {})
     current = time.monotonic()
-    if len(attempts) >= 512 and identifier not in attempts:
-        oldest = next((key for key, (_, task) in attempts.items() if task is None), None)
-        if oldest is not None:
-            attempts.pop(oldest)
-    attempt = attempts.get(identifier)
-    if attempt and (attempt[1] is not None or attempt[0] > current):
-        if attempt[1] is not None:
-            await asyncio.shield(attempt[1])
+    if attempts.get(identifier, 0) > current:
         return
-    if _recent_dialog_warm.get(client, 0) > current:
-        return
+    scan_task = _dialog_warm_scans.get(client)
+    if scan_task is None:
+        if _recent_dialog_warm.get(client, 0) > current:
+            return
+        _check_dialog_scan_floodgate()
 
-    async def scan():
-        try:
-            await client.get_dialogs()
-            record_dialog_warm(client)
-        except asyncio.CancelledError:
-            attempts.pop(identifier, None)
-            raise
-        except Exception:
-            # A failed scan tells us nothing about the missing peer.
-            attempts.pop(identifier, None)
-        else:
-            attempts[identifier] = (time.monotonic() + _DIALOG_WARM_RETRY_SECONDS, None)
+        async def scan():
+            try:
+                await client.get_dialogs()
+                record_dialog_warm(client)
+                return True
+            except Exception:
+                # A failed scan tells us nothing about the missing peers.
+                return False
+            finally:
+                _dialog_warm_scans.pop(client, None)
 
-    task = asyncio.create_task(scan())
-    attempts[identifier] = (current + _DIALOG_WARM_RETRY_SECONDS, task)
-    await asyncio.shield(task)
+        scan_task = asyncio.create_task(scan())
+        _dialog_warm_scans[client] = scan_task
+    if await asyncio.shield(scan_task):
+        if len(attempts) >= 512 and identifier not in attempts:
+            attempts.pop(next(iter(attempts)))
+        attempts[identifier] = time.monotonic() + _DIALOG_WARM_RETRY_SECONDS
 
 
 async def _resolve_with_cache_warmup(
@@ -3308,6 +3319,8 @@ async def _resolve_with_cache_warmup(
     except ValueError:
         try:
             await _warm_dialogs_for_resolution(client, identifier)
+        except TelegramRateLimitedError as deferred:
+            raise ValueError("The dialog scan was deferred.") from deferred
         except (BotMethodInvalidError, Exception):
             pass
         return await _call_resolver_for_identifier(getter, get, client, identifier)
@@ -3334,6 +3347,7 @@ async def _resolve_with_retries(
     except ValueError as error:
         last_error = error
 
+    deferred = last_error.__cause__
     if try_marked:
         for candidate in _marked_id_candidates(identifier):
             try:
@@ -3341,6 +3355,9 @@ async def _resolve_with_retries(
             except ValueError as error:
                 last_error = error
 
+    # Without the scan the peer is not known to be missing: report the wait instead.
+    if isinstance(deferred, TelegramRateLimitedError):
+        raise deferred
     raise ValueError(
         f"Could not resolve {label} for {identifier!r}, "
         f"including marked variants {_marked_id_candidates(identifier)}"

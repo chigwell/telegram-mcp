@@ -1164,7 +1164,7 @@ async def test_missing_numeric_entity_does_not_reload_all_dialogs_on_every_call(
     assert client.dialogs_loaded == 2
 
     client.available = False
-    runtime._dialog_warm_attempts[client][10001] = (0, None)
+    runtime._dialog_warm_attempts[client][10001] = 0
     runtime._recent_dialog_warm[client] = 0
     with pytest.raises(ValueError, match="Could not resolve"):
         await runtime.resolve_entity(10001, client)
