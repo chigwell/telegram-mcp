@@ -7,6 +7,7 @@ import weakref
 
 from telethon.errors import PhoneNotOccupiedError, PhoneNumberInvalidError
 
+from telegram_mcp import policy_lookup
 from telegram_mcp.resolve_phone_limit import ResolvePhoneLimiter
 from telegram_mcp.tools.messages import append_first_sent_message_id, get_media_label
 
@@ -957,6 +958,11 @@ async def list_contact_aliases(account: Optional[str] = None) -> str:
     """
     try:
         aliases = load_aliases()
+        if aliases and (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()):
+            # Aliases store no username, so a rule that names one needs a lookup.
+            contact_ids = {record["id"] for record in aliases.values()}
+            shown = await policy_lookup.shown_chat_ids(get_client(account), contact_ids)
+            aliases = {key: record for key, record in aliases.items() if record["id"] in shown}
         if not aliases:
             return "No aliases saved."
         by_contact: Dict[int, Dict[str, Any]] = {}
