@@ -2555,6 +2555,8 @@ def _page_lines(node) -> List[str]:
         return []
     if isinstance(node, (list, tuple)):
         return [line for item in node for line in _page_lines(item)]
+    if isinstance(node, types.PageBlockMath):  # a display formula reads like an inline one
+        node = types.TextMath(source=node.source)
     if isinstance(node, _RICH_TEXT_TYPES):
         text = rich_text_to_str(node).strip()
         return [text] if text else []
