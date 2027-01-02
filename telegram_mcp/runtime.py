@@ -2341,7 +2341,9 @@ def validate_id(
                                     return AliasID(titled, value), None
                             # Unknown or ambiguous reference: hand the agent an
                             # instruction to ask the user instead of a dead end.
-                            return None, alias_ask_payload(value)
+                            return None, await _alias_question(
+                                value, func.__name__, kwargs.get("account")
+                            )
 
                     # Handle other invalid types
                     return (
@@ -2403,7 +2405,7 @@ def validate_id(
                                     # does not turn into ValueError.
                                     titled = await match_dialog_title(item, account)
                                     if titled is None:
-                                        err = alias_ask_payload(item)
+                                        err = await _alias_question(item, func.__name__, account)
                                     else:
                                         item = AliasID(titled, item)
                                         if isinstance(target, list):
@@ -3026,17 +3028,103 @@ class AliasNeedsUser(Exception):
         self.payload = payload
 
 
-def alias_ask_payload(reference: str, kind: str = "unknown", stored_id: Optional[int] = None):
+# How many saved contacts one alias_ask_payload() answer lists.
+_ALIAS_CANDIDATES_LIMIT = 5
+_KNOWN_ALIASES_LIMIT = 20
+# Saved contacts checked at a time, and looked up for one answer.
+_ALIAS_CHECK_BATCH = 100
+_ALIAS_LOOKUPS_LIMIT = 500
+
+
+async def shown_alias_ids(
+    reference: Optional[str],
+    client=None,
+    account: Optional[str] = None,
+    stored_id: Optional[int] = None,
+) -> Optional[set[int]]:
+    """IDs of the saved contacts alias_ask_payload() may name, or None for all of them.
+
+    Hidden contacts do not count towards what an answer lists. A username rule needs
+    lookups, so this stops once an answer is full or _ALIAS_LOOKUPS_LIMIT contacts were
+    looked up; contacts it did not get to are not named. Raises on a flood wait and when
+    the floodgate budget is spent.
+    """
+    if not reference or not (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()):
+        return None
+    # Imported lazily: policy_lookup imports this module.
+    from telegram_mcp import policy_lookup
+
+    if client is None:
+        try:
+            client = get_client(account)
+        except ValueError:
+            pass  # No account to look in, so a username rule cannot be checked.
+    checked: set[int] = set()
+    shown: set[int] = set()
+    lookups_left = _ALIAS_LOOKUPS_LIMIT
+
+    async def check(contact_ids: list[int]) -> None:
+        nonlocal lookups_left
+        new = []
+        for contact_id in contact_ids:
+            if contact_id in checked:
+                continue
+            checked.add(contact_id)
+            if policy_lookup.needs_username(contact_id):
+                if not lookups_left:
+                    continue
+                lookups_left -= 1
+            new.append(contact_id)
+        shown.update(await policy_lookup.shown_chat_ids(client, new, account))
+
+    if stored_id is not None:
+        await check([stored_id])
+    matches = [record["id"] for _, record in match_aliases(reference)]
+    known = [record["id"] for _, record in sorted(load_aliases().items())]
+    for contact_ids, limit in (
+        (matches, _ALIAS_CANDIDATES_LIMIT),
+        (known, _KNOWN_ALIASES_LIMIT),
+    ):
+        for start in range(0, len(contact_ids), _ALIAS_CHECK_BATCH):
+            end = start + _ALIAS_CHECK_BATCH
+            await check(contact_ids[start:end])
+            if sum(contact_id in shown for contact_id in contact_ids[:end]) >= limit:
+                break
+    return shown
+
+
+async def _alias_question(reference: str, tool_name: str, account: Optional[str]) -> str:
+    """alias_ask_payload() for validate_id, or the rate-limit reply if it cannot be built."""
+    try:
+        shown = await shown_alias_ids(reference, account=account)
+    except (TelegramRateLimitedError, *FLOOD_WAIT_ERRORS) as error:
+        return log_and_format_error(tool_name, error)
+    return alias_ask_payload(reference, shown=shown)
+
+
+def alias_ask_payload(
+    reference: str,
+    kind: str = "unknown",
+    stored_id: Optional[int] = None,
+    shown: Optional[set[int]] = None,
+):
     """Build the ask-the-user instruction returned instead of a blind send.
 
     Server-authored text interpolating only the caller's own reference; any
-    Telegram-supplied name stays quarantined inside the candidates list.
+    Telegram-supplied name stays quarantined inside the candidates list. With
+    ``shown``, contacts outside it are treated as if they were not saved.
     """
     matches = match_aliases(reference)
-    known = sorted(load_aliases())[:20]
+    aliases = load_aliases()
+    if shown is not None:
+        matches = [(alias, record) for alias, record in matches if record["id"] in shown]
+        aliases = {alias: record for alias, record in aliases.items() if record["id"] in shown}
+        if kind == "stale" and stored_id not in shown:
+            kind = "unknown"
+    known = sorted(aliases)[:_KNOWN_ALIASES_LIMIT]
     candidates = [
         {"alias": alias, "id": record["id"], "name": record.get("name")}
-        for alias, record in matches[:5]
+        for alias, record in matches[:_ALIAS_CANDIDATES_LIMIT]
     ]
     if kind == "unknown" and candidates:
         # It resembled something saved: one lookalike is a yes/no confirmation,
@@ -3127,7 +3215,9 @@ async def match_dialog_title(reference: str, account: Optional[str] = None) -> O
     return next(iter(matches)) if len(matches) == 1 else None
 
 
-def alias_failure(original: Any, identifier: Any) -> Optional[AliasNeedsUser]:
+def alias_failure(
+    original: Any, identifier: Any, shown: Optional[set[int]] = None
+) -> Optional[AliasNeedsUser]:
     """Ask-the-user error for a reference that failed to resolve, or None."""
     wording = alias_wording(original)
     if not wording:
@@ -3138,6 +3228,7 @@ def alias_failure(original: Any, identifier: Any) -> Optional[AliasNeedsUser]:
             wording,
             kind="stale" if stale else "unknown",
             stored_id=int(identifier) if stale else None,
+            shown=shown,
         )
     )
 
@@ -3410,7 +3501,12 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
     except (ValueError, *_PEER_ERRORS) as error:
         # An unknown or stale nickname is a question for the user, not a dead end:
         # report the wording they used, never the opaque stored id.
-        needs_user = alias_failure(original, identifier)
+        shown = await shown_alias_ids(
+            alias_wording(original),
+            client,
+            stored_id=int(identifier) if isinstance(identifier, int) else None,
+        )
+        needs_user = alias_failure(original, identifier, shown)
         if needs_user:
             raise needs_user from error
         raise
