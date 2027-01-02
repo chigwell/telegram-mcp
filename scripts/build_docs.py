@@ -49,6 +49,36 @@ def json_block(schema: dict[str, Any]) -> str:
     return "````json\n" + json.dumps(schema, indent=2, ensure_ascii=False) + "\n````"
 
 
+# Markdown escapes code spans itself. Only a complete pair of backtick
+# runs of the same length protects its contents from HTML escaping here.
+DESCRIPTION_TOKEN = re.compile(
+    r"""
+    \\[\\`]                      # Escaped backslash or backtick
+    | (?P<ticks>`+)(?!`)         # Opening delimiter
+      (?:[^\n]|\n(?![ \t]*\n))*? # Allow line breaks within a paragraph
+      (?<!`)(?P=ticks)(?!`)      # Matching closing delimiter
+    | (?P<unmatched>`+)
+    | (?P<html>[&<>])
+    """,
+    re.VERBOSE,
+)
+
+
+def tool_description(tool: dict[str, Any], *, summary: bool = False) -> str:
+    text = cleandoc(tool.get("description", ""))
+    if summary:
+        # A span closed on a later line is incomplete in the one-line index.
+        text = text.partition("\n")[0]
+
+    def render(match: re.Match[str]) -> str:
+        if match["unmatched"]:
+            # Prevent Python-Markdown from pairing just part of this run.
+            return "&#96;" * len(match[0])
+        return escape(match[0]) if match["html"] else match[0]
+
+    return DESCRIPTION_TOKEN.sub(render, text)
+
+
 def render_tool(tool: dict[str, Any]) -> str:
     name = tool["name"]
     schema = tool["inputSchema"]
@@ -56,7 +86,7 @@ def render_tool(tool: dict[str, Any]) -> str:
     sections = [
         f"# `{name}`",
         "[← All MCP tools](index.md)",
-        cleandoc(tool.get("description", "")),
+        tool_description(tool),
     ]
 
     annotations = tool.get("annotations", {})
@@ -114,7 +144,7 @@ def write_reference(docs: Path, tools: list[dict[str, Any]], tag: str, commit: s
         if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
             raise ValueError(f"Unexpected MCP tool name: {name!r}")
         (reference / f"{name}.md").write_text(render_tool(tool), encoding="utf-8")
-        description = cleandoc(tool.get("description", "")).partition("\n")[0]
+        description = tool_description(tool, summary=True)
         index.append(f"- [`{name}`]({name}.md) {description}")
     (reference / "index.md").write_text("\n".join(index) + "\n", encoding="utf-8")
     (reference / "tools.json").write_text(
